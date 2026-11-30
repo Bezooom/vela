@@ -44,7 +44,9 @@ ok = True
 for name, marker, pref, tol in (
         ('norm-0', ' norm-0 = (f32)', 'norm-0', 1e-3),
         ('attn_norm-0', ' attn_norm-0 = (f32)', 'attn_norm-0', 1e-3),
-        ('qkv-0 (q8)', ' node_23 = (f32)', 'qkv-0q8', 2e-3)):
+        ('qkv-0 (q8)', ' node_23 = (f32)', 'qkv-0q8', 2e-3),
+        ('conv_raw-0', ' conv_output_raw-0 = (f32)', 'conv_raw-0', 2e-3),
+        ('conv_silu-0', ' conv_output_silu-0 = (f32)', 'conv_silu-0', 2e-3)):
     ev, esum = engine(marker)
     mv, msum = mine(pref)
     if not ev or not mv:
@@ -52,6 +54,15 @@ for name, marker, pref, tol in (
     worst = max(abs(a - b) for a, b in zip(ev, mv))
     print(f'{name:12s} max|d| {worst:.6f} (допуск {tol})')
     if worst > tol: ok = False
+
+# отдельно: наш exact-float путь против Q8-ядра движка — это ожидаемое расхождение, не провал
+ev, _ = engine(' node_23 = (f32)')
+mv, _ = mine('qkv-0')
+if ev and mv:
+    fw = max(abs(a - b) for a, b in zip(ev, mv))
+    bounded = fw <= 0.01 * max(1.0, max(abs(v) for v in ev))
+    print(f'info: float-путь qkv max|d| {fw:.4f} (движок квантует активацию в Q8_0; {"" if bounded else "ВНЕ"}ожидаемо до 1%)')
+    if not bounded: ok = False
 print(f"prompt '{prompt}' token {tok} -> {'PASS' if ok else 'FAIL'}")
 sys.exit(0 if ok else 1)
 PY

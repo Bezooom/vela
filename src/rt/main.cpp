@@ -677,11 +677,28 @@ int cmd_layer0(const char* path, int token) {
         std::printf("%s %.4f %.4f %.4f %.4f %.4f %.4f sum32 %.6f sum64 %.6f\n", name, v[0], v[1],
                     v[2], v[n - 3], v[n - 2], v[n - 1], s32, s64);
     };
+    // SSM_CONV: depthwise conv по 4 шагам, у первого токена история нулевая,
+    // значит out[i] = qkv[i] * w[3][i]; затем SiLU.
+    const GgufTensor* cw = g.find("blk.0.ssm_conv1d.weight");
+    std::vector<float> raw(out_dim), sil(out_dim);
+    if (cw && cw->type == 0 && cw->count() == static_cast<uint64_t>(out_dim) * 4) {
+        const float* cwf = reinterpret_cast<const float*>(g.data(*cw));
+        for (uint32_t i = 0; i < out_dim; ++i) {
+            raw[i] = qkv_q8[i] * cwf[3 + 4u * i];
+            sil[i] = raw[i] / (1.0f + std::exp(-raw[i]));
+        }
+    } else {
+        std::fprintf(stderr, "velart: ssm_conv1d missing or wrong shape\n");
+        return 1;
+    }
+
     std::printf("token %d hidden %u out %u eps %.1e\n", token, hidden, out_dim, eps);
     report("norm-0", norm);
     report("attn_norm-0", attn);
     report("qkv-0", qkv);
     report("qkv-0q8", qkv_q8);
+    report("conv_raw-0", raw);
+    report("conv_silu-0", sil);
     g.close();
     return 0;
 }

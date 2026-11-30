@@ -75,6 +75,8 @@ static void check_f16() {
     CHECK(f32_to_f16(0.5f) == 0x3800);
     CHECK(f32_to_f16(65504.0f) == 0x7BFF);
     CHECK(f32_to_f16(1.0f / 1024.0f) == 0x1400);  // 2^-10
+    CHECK(f32_to_f16(1e-6f) == 0x0011);      // субнормаль, шаг 2^-24
+    CHECK(f32_to_f16(5.9604645e-8f) == 0x0001);
     for (float v : {0.015625f, 0.0236f, 1.0f, 3.5f, 1e-6f, 0.1f}) {
         const float back = f16_to_f32(f32_to_f16(v));
         CHECK(std::fabs(back - v) <= std::fabs(v) * 0.001f + 6e-8f);
