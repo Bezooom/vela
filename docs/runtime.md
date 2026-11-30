@@ -205,8 +205,32 @@ tol 0,2–2% по классам. Сравнивать только суммы �
 Повтор: `tools/layer0_parity.sh MODEL PROMPT...` — токенизирует промпт, гоняет
 `llama-eval-callback`, сравнивает все узлы слоя 0 и печатает PASS/FAIL.
 
-Для S5 остаётся: 16 full-attention слоёв (q/k/v, `q_norm`/`k_norm`, RoPE 256, `attn_gate`), цикл по
-остальным 63 слоям, MTP-голова и паритет логитов ≤ 1e-3. Слой 0 — только первый из 64.
+Для S5 остаётся: 16 full-attention слоёв, цикл по остальным 63 слоям, MTP-голова и паритет логитов
+≤ 1e-3. Слой 0 — только первый из 64.
+
+### Full-attention слой: снято с исходника, не с дампа
+
+Источник — `github.com/PrismML-Eng/llama.cpp`, тег `prism-b12232-f702476` (коммит `f70247610e58`),
+файл `src/models/qwen35.cpp`, `build_layer_attn`. Локальный чекаут: `/home/bezoom/storage/vela/ref-prism`
+(sparse, 19 МБ, вне репозитория). Дамп `llama-eval-callback` здесь недостаточен: `VIEW` печатается без
+смещения, и по нему легко решить, что q и гейт лежат двумя половинами тензора.
+
+- QG — одна fused-проекция `attn_q` 5120→12288, по голове 2·256: **q — первые 256 каждой головы,
+  гейт — вторые 256** (view со сдвигом 256·element_size и шагом 512·element_size), не два блока.
+- q и k: RMSNorm по 256 на голову с собственным весом (`attn_q_norm`, `attn_k_norm`), затем RoPE.
+- RoPE — `ggml_rope_multi` с mode `LLAMA_ROPE_TYPE_IMROPE` (арх QWEN35 в `llama-model.cpp`,
+  `llama_model_rope_type`), `n_rot` = `rope.dimension_count` = 64, секции [11,11,10,0], база 1e7.
+  Для текста все позиции потока равны, поэтому это NEOX-вращение первых 64 измерений парами
+  (i, i+32), `theta_i = base^(-2i/64)`, угол `pos·theta_i`; секции выбирают позицию для пары, но при
+  равных позициях на результат не влияют.
+- attention: GQA 24 q / 4 kv, масштаб 1/√256, causal; KV-кэш **f16** (`SET_ROWS` в `cache_k_l3`),
+  поэтому паритет считает softmax по f16-округлённым k/v, а не по f32.
+- гейт выхода — `SIGMOID` (в SSM-слоях SiLU); затем folded `attn_output` 6144→5120 и residual.
+
+Те же формулы SSM подтверждены в этом же теге: `build_gdn_l2_norm` = `rms_norm(x, eps/n)/√n`, то есть
+`x/√(Σx²+eps)`; raw-гейты GDN (`ggml/src/ggml-cpu/ops.cpp`, `gdn_activate_raw_gates` в CUDA) —
+`sigmoid(beta)` и `a·softplus(alpha+dt)` с порогом 20; `set_gdn_v_perm` переставляет вход `ssm_out` из
+tiled-порядка голов в grouped, ровно как наш runtime-перестанов h → 3·khead + vperk.
 
 ## Что смотреть у других
 
