@@ -83,9 +83,10 @@ build/velart gguf-verify  FILE [--tensor NAME] [--blocks N]
   243 образах, всех 16 позициях `qs` и обеих `qh` — включая порядок «цифра снаружи, байт внутри».
 - Декод целочисленный: E2M1/E4M3/E8M0 собираются из битов без `ldexp`/`exp2f`, поэтому host и
   CUDA-ядро совпадают бит-в-бит на полном диапазоне форматов (проверено `rt_dequant_gpu`).
-- Не измерено: перестановка весов относительно исходного чекпоинта (порядок стадий взят из
-  спецификации PR #29077 и манифеста `rlx_gguf::ptq1_0_dequant`). Это докажет только паритет
-  логитов на forward, не структурный тест.
+- Перестановка и раскладка подтверждены внешним оракулом 2026-11-30: наш `gguf-dump` и независимая
+  реализация `mahbot-rlx-gguf 0.2.18` (`rlx_gguf::ptq1_dequant`, другой автор) дали побайтово
+  одинаковый float32 на 8192 блоках `blk.0.attn_gate.weight` (1 048 576 значений),
+  sha256 `abb072d8…`. Повтор: `tools/ptq1_oracle.sh MODEL TENSOR [BLOCKS]` (нужны cargo и сеть).
 
 ## Кандидат 2: Inkling-2-Mini-Unbound (safetensors, NVFP4/MXFP8)
 
@@ -115,13 +116,20 @@ MXFP8 слой 20 даёт 0,140625 / 0,375.
 | S1. GGUF + PTQ1_0 | `src/rt/gguf.*`, `src/rt/ptq1.hpp`, `velart gguf-inspect/verify` | `ctest -R 'rt_gguf\|rt_ptq1\|rt_bonsai_cli'` | 0 |
 | S2. safetensors + NVFP4/MXFP8 | `src/rt/safetensors.*`, `src/rt/dequant.hpp`, `velart inspect/verify` | `ctest -R 'rt_json\|rt_st\|rt_dequant\|rt_cli'` | 0 |
 | S3. CUDA PTQ1_0 | `src/rt/ptq1.cu`, паритет с хостом бит-в-бит | `ctest -R rt_ptq1_gpu` | 0 |
-| S4. Hadamard + знаки | FWHT 1024, знаковый вектор на ширину, развёртка `token_embd` | `ctest -R rt_fwht` | 0 |
+| S4. Hadamard + знаки | `src/rt/hadamard.*`, `src/rt/fwht.cu`; FWHT 1024, знаки по ширине, fold/unfold | `ctest -R 'rt_hadamard\|rt_hadamard_gpu'` | 0 |
 | S5. Forward Bonsai | qwen35: RMSNorm, GQA, SwiGLU, sconv? нет — чистый qwen3-подобный блок; MTP-голова | паритет логитов с Prism на фиксированном промпте, ≤ 1e-3 | 0 |
 | S6. KV-арена | страницы KV на агента, вытеснение | `ctest -R kv_arena`, TSan 0 | 0 |
 | S7. Inkling | CUDA NVFP4/MXFP8, forward 24 слоёв, loop 6–17 ×3 | паритет логитов с эталоном | 0 |
 
-S3 раньше S4: без своего PTQ1_0-ядра forward на GPU не на чем строить. S5 — единственный срез, где
-допустим внешний эталон: один прогон Prism/transformers, сохранённые логиты в `tests/data/`, сверка в C++.
+S4 закрыт 2026-11-30: `velart hadamard` на живом файле даёт `block_size 1024`, ширины 5120/6144/17408
+(5/6/17 блоков), 28672 знака; fold→unfold точен до 2,5e-7 на ширине 5120 и 3,0e-7 на 6144/17408;
+CUDA-ядро совпало с хостом бит-в-бит на 5120.
+
+S5 требует не только FWHT: из 64 слоёв 48 — Gated DeltaNet (`ssm_a`, `ssm_alpha`, `ssm_beta`,
+`ssm_conv1d` k=4, `ssm_dt`, `ssm_norm`, `ssm_out`), 16 — обычное внимание (`attn_q/k/v/output`,
+`q_norm`, `k_norm`), сверху MTP-голова. Пока нет рекуррентного ядра и gating, паритет логитов с Prism
+доказать нечем, и выдумывать число нельзя. Порядок работ: сначала свёртка+знаки на активации (готово),
+затем один attention-слой против покадрового эталона из Prism-форка, затем recurrence SSM, затем MTP.
 
 ## Правила
 

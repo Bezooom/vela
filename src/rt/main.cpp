@@ -1,6 +1,7 @@
 // velart — свой рантайм Vela: инспекция весов и проверка декванта на реальных байтах.
 #include <rt/dequant.hpp>
 #include <rt/gguf.hpp>
+#include <rt/hadamard.hpp>
 #include <rt/ptq1.hpp>
 #include <rt/safetensors.hpp>
 
@@ -24,7 +25,9 @@ void usage() {
                  "  velart verify  FILE [--layer N] [--expert E]\n"
                  "  velart dump    FILE --layer N --expert E [--row R] [--n K]\n"
                  "  velart gguf-inspect FILE\n"
-                 "  velart gguf-verify  FILE [--tensor NAME] [--blocks N]\n");
+                 "  velart gguf-verify  FILE [--tensor NAME] [--blocks N]\n"
+                 "  velart hadamard     FILE\n"
+                 "  velart gguf-dump    FILE --tensor NAME --blocks N --out PATH\n");
 }
 
 std::string human(uint64_t bytes) {
@@ -419,6 +422,81 @@ int cmd_gguf_verify(const char* path, const char* tensor_name, int want_blocks) 
     }
     return 0;
 }
+
+// Hadamard-метаданные Bonsai и самопроверка свёртки на каждой ширине входа.
+int cmd_hadamard(const char* path) {
+    GgufFile g;
+    std::string err;
+    if (!g.open(path, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    HadamardMeta m;
+    if (!parse_hadamard(g, m, err)) {
+        std::fprintf(stderr, "velart: hadamard: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("block_size %u, ширин %zu, знаков %" PRIu64 "\n", m.block_size, m.widths.size(),
+                m.total_signs());
+    double worst = 0.0;
+    for (size_t k = 0; k < m.widths.size(); ++k) {
+        const uint32_t w = m.widths[k];
+        std::vector<float> x(w), orig(w);
+        uint32_t seed = 0x9E3779B9u ^ w;
+        for (uint32_t i = 0; i < w; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            x[i] = static_cast<float>(seed >> 8) / 16777216.0f - 1.0f;
+        }
+        orig = x;
+        hadamard_fold(x.data(), w, m);
+        hadamard_unfold(x.data(), w, m);
+        double e = 0.0;
+        for (uint32_t i = 0; i < w; ++i) e = std::max(e, static_cast<double>(std::fabs(x[i] - orig[i])));
+        std::printf("width %5u: блоков %2u, round-trip max|err| %.3g\n", w, w / m.block_size, e);
+        worst = std::max(worst, e);
+    }
+    g.close();
+    if (worst > 1e-3) {
+        std::fprintf(stderr, "velart: hadamard round-trip failed: %.3g\n", worst);
+        return 1;
+    }
+    std::printf("fold->unfold точен: max|err| %.3g\n", worst);
+    return 0;
+}
+
+// Дамп деквантованных блоков в сырой float32: нужен для сверки с внешним оракулом.
+int cmd_gguf_dump(const char* path, const char* tensor_name, int want_blocks, const char* out_path) {
+    GgufFile g;
+    std::string err;
+    if (!g.open(path, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    const GgufTensor* t = g.find(tensor_name);
+    if (!t || t->type != 143) {
+        std::fprintf(stderr, "velart: no PTQ1_0 tensor: %s\n", tensor_name);
+        return 1;
+    }
+    const uint64_t total = t->nbytes() / kPtq1BlockBytes;
+    uint64_t n = total;
+    if (want_blocks > 0 && static_cast<uint64_t>(want_blocks) < n) n = static_cast<uint64_t>(want_blocks);
+    std::vector<float> out(static_cast<size_t>(n) * kPtq1Group);
+    ptq1_dequant(g.data(*t), n, out.data());
+    std::FILE* f = std::fopen(out_path, "wb");
+    if (!f) {
+        std::fprintf(stderr, "velart: cannot write %s\n", out_path);
+        return 1;
+    }
+    const size_t wrote = std::fwrite(out.data(), sizeof(float), out.size(), f);
+    std::fclose(f);
+    g.close();
+    if (wrote != out.size()) {
+        std::fprintf(stderr, "velart: short write\n");
+        return 1;
+    }
+    std::printf("dump %" PRIu64 " blocks -> %s\n", n, out_path);
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -433,6 +511,39 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_inspect(argv[2]);
+    }
+    if (cmd == "gguf-dump") {
+        const char* file = nullptr;
+        const char* tensor = nullptr;
+        const char* out = nullptr;
+        int blocks = 0;
+        for (int k = 2; k < argc; ++k) {
+            const std::string f = argv[k];
+            if (f == "--tensor" && k + 1 < argc) {
+                tensor = argv[++k];
+            } else if (f == "--blocks" && k + 1 < argc) {
+                blocks = std::atoi(argv[++k]);
+            } else if (f == "--out" && k + 1 < argc) {
+                out = argv[++k];
+            } else if (!file) {
+                file = argv[k];
+            } else {
+                usage();
+                return 2;
+            }
+        }
+        if (!file || !tensor || !out) {
+            usage();
+            return 2;
+        }
+        return cmd_gguf_dump(file, tensor, blocks, out);
+    }
+    if (cmd == "hadamard") {
+        if (argc != 3) {
+            usage();
+            return 2;
+        }
+        return cmd_hadamard(argv[2]);
     }
     if (cmd == "gguf-inspect") {
         if (argc != 3) {

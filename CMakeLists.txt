@@ -94,10 +94,15 @@ if(VELA_CUDA)
   target_include_directories(test_ptq1_gpu PRIVATE src)
   target_compile_options(test_ptq1_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
   add_test(NAME rt_ptq1_gpu COMMAND test_ptq1_gpu)
+
+  add_executable(test_hadamard_gpu tests/test_hadamard_gpu.cpp src/rt/fwht.cu)
+  target_include_directories(test_hadamard_gpu PRIVATE src)
+  target_compile_options(test_hadamard_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
+  add_test(NAME rt_hadamard_gpu COMMAND test_hadamard_gpu)
 endif()
 
 # Рантайм весов (docs/runtime.md). Хостовая часть собирается всегда, CUDA-ядра следующим срезом.
-add_library(vela_rt STATIC src/rt/safetensors.cpp src/rt/gguf.cpp)
+add_library(vela_rt STATIC src/rt/safetensors.cpp src/rt/gguf.cpp src/rt/hadamard.cpp)
 target_include_directories(vela_rt PUBLIC src)
 target_compile_options(vela_rt PRIVATE -Wall -Wextra -Werror)
 
@@ -132,4 +137,8 @@ target_include_directories(test_ptq1 PRIVATE src)
 target_compile_options(test_ptq1 PRIVATE -Wall -Wextra -Werror)
 add_test(NAME rt_ptq1 COMMAND test_ptq1)
 
+add_executable(test_hadamard tests/test_hadamard.cpp)
+target_link_libraries(test_hadamard PRIVATE vela_rt)
+target_compile_options(test_hadamard PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rt_hadamard COMMAND test_hadamard)
 add_test(NAME rt_bonsai_cli COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bonsai_cli.sh $<TARGET_FILE:velart>)
