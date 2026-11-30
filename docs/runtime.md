@@ -106,6 +106,39 @@ build/velart gguf-verify  FILE [--tensor NAME] [--blocks N]
      Суммы отдельно слабый отпечаток: у нормированной матрицы Сильвестра `sum(H z)` зависит только от
      `z[0]` каждого блока, поэтому блоки сравниваются по значениям, а не по сумме.
 
+## Кандидат 2: Inkling-2-Mini-Unbound (safetensors, NVFP4/MXFP8)
+
+Файл 19 526 019 168 байт, шапка 148 408, 1244 тензора; эксперты 15,67 ГБ = 80,3%.
+Слои 0–19 эксперты NVFP4, слои 20–23 MXFP8, остальное BF16 и F32.
+
+| Формат | Коды | Скейлы | Внешний скейл | Значение |
+| --- | --- | --- | --- | --- |
+| NVFP4 | `U8 [rows][cols/2]`, байт j = значения 2j, 2j+1 | `F8_E4M3 [rows][cols/16]` | `amax[e] / 2688` | `e2m1(nib)·e4m3(s)·outer` |
+| MXFP8 | `F8_E4M3 [rows][cols]` | `U8 E8M0 [rows][cols/32]` | нет | `e4m3(b)·2^(s-127)` |
+
+Проверено на реальных диапазонах файла: `max|dequant| / amax = 1.0000` для `w13` и `w2` слоя 0;
+MXFP8 слой 20 даёт 0,140625 / 0,375.
+
+Порядок внутри строки. Нибблы: `val0` — младшие 4 бита, `val1` — старшие
+(`torch/headeronly/util/Float4_e2m1fn_x2.h`, «7654 : 3210»); чётный индекс читается из младшего
+ниббла. Строки эксперта: `gate_up_proj` имеет форму `[E, 2*inter, hidden]`, `gate, up = chunk(2, dim=-1)`
+по выходу линейного слоя (`transformers/models/inkling2_loop/modeling_inkling2_loop.py:826,853`), то
+есть первые 1152 строки — gate, следующие 1152 — up.
+
+Геометрия эксперта: NVFP4 4,3 МиБ (1,07 страницы), MXFP8 7,8 МиБ (1,96 страницы).
+
+## Срезы
+
+| Срез | Итог | Проверка | exit |
+| --- | --- | --- | --- |
+| S1. GGUF + PTQ1_0 | `src/rt/gguf.*`, `src/rt/ptq1.hpp`, `velart gguf-inspect/verify` | `ctest -R 'rt_gguf\|rt_ptq1\|rt_bonsai_cli'` | 0 |
+| S2. safetensors + NVFP4/MXFP8 | `src/rt/safetensors.*`, `src/rt/dequant.hpp`, `velart inspect/verify` | `ctest -R 'rt_json\|rt_st\|rt_dequant\|rt_cli'` | 0 |
+| S3. CUDA PTQ1_0 | `src/rt/ptq1.cu`, паритет с хостом бит-в-бит | `ctest -R rt_ptq1_gpu` | 0 |
+| S4. Hadamard + знаки | `src/rt/hadamard.*`, `src/rt/fwht.cu`; FWHT 1024, знаки по ширине, fold/unfold | `ctest -R 'rt_hadamard\|rt_hadamard_gpu'` | 0 |
+| S5. Forward Bonsai | qwen35: 48 слоёв Gated DeltaNet (conv1d k=4, gating, delta-rule) и 16 attention, затем MTP | паритет логитов с Prism на фиксированном промпте, ≤ 1e-3 | 0 |
+| S6. KV-арена | страницы KV на агента, вытеснение | `ctest -R kv_arena`, TSan 0 | 0 |
+| S7. Inkling | CUDA NVFP4/MXFP8, forward 24 слоёв, loop 6–17 ×3 | паритет логитов с эталоном | 0 |
+
 S4 закрыт против движка: `embd_parity` совпал на узлах `GET_ROWS`, `MUL_MAT(H)` и `MUL(signs)`.
 
 S5 требует не только FWHT: из 64 слоёв 48 — Gated DeltaNet (`ssm_a`, `ssm_alpha`, `ssm_beta`,
