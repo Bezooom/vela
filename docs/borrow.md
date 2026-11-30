@@ -22,10 +22,11 @@ CUDA-only и без своего языка ядер; десктопное пр�
 
 ## Предсказание экспертов: что проверено
 
-README обещает «predicts and prefetches upcoming experts». Спецификация этого не описывает: я
-прочитал все 40 файлов `inference/docs/*.md` — слова `prefetch` там нет ни разу в смысле выбора
-экспертов (единственное вхождение — двойная буферизация внутри ядра декода), фразы «predict expert»
-нет вообще. Документы фиксируют только владельца: «Residency policy — which weights may be resident
+README обещает «predicts and prefetches upcoming experts». Спецификация этого не описывает: поиск
+по всем 40 файлам `inference/docs/*.md` (целиком прочитаны overview, device-topology, engine/models,
+engine/state, engine/scheduling, precision, kernels/drafting-and-verification) не находит `prefetch`
+в смысле выбора экспертов — единственное вхождение это двойная буферизация внутри ядра декода;
+фразы «predict expert» нет вообще. Документы фиксируют только владельца: «Residency policy — which weights may be resident
 or streamed under a budget — Engine» (`engine/models.md:15`).
 
 Алгоритм есть в коде, и он не «предсказание следующего эксперта по истории»:

@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -69,7 +70,20 @@ std::vector<uint8_t> make_gguf(uint32_t type, uint64_t offset, uint64_t data_len
 
 }  // namespace
 
+static void check_f16() {
+    CHECK(f32_to_f16(1.0f) == 0x3C00);
+    CHECK(f32_to_f16(0.5f) == 0x3800);
+    CHECK(f32_to_f16(65504.0f) == 0x7BFF);
+    CHECK(f32_to_f16(1.0f / 1024.0f) == 0x1400);  // 2^-10
+    for (float v : {0.015625f, 0.0236f, 1.0f, 3.5f, 1e-6f, 0.1f}) {
+        const float back = f16_to_f32(f32_to_f16(v));
+        CHECK(std::fabs(back - v) <= std::fabs(v) * 0.001f + 6e-8f);
+    }
+    CHECK(f16_to_f32(f32_to_f16(0.0f)) == 0.0f);
+}
+
 int main() {
+    check_f16();
     {
         const std::string p = write_file(make_gguf(143, 0, 28));
         GgufFile g;

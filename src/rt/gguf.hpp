@@ -87,4 +87,27 @@ inline float f16_to_f32(uint16_t h) {
     return out;
 }
 
+// F32 -> F16 с округлением к ближайшему (нужен для Q8_0-скейлов, как в ggml).
+inline uint16_t f32_to_f16(float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const int32_t e = static_cast<int32_t>((bits >> 23) & 0xFFu);
+    const uint32_t man = bits & 0x7FFFFFu;
+    if (e == 0xFF) return static_cast<uint16_t>(sign | (man ? 0x7E00u : 0x7C00u));
+    int32_t he = e - 127 + 15;
+    if (he >= 0x1F) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (he <= 0) {
+        // субнормаль: мантисса с неявной единицей, сдвиг вправо, округление к ближайшему
+        const uint32_t m2 = man | 0x800000u;
+        const int shift = 14 - he;
+        if (shift >= 32) return static_cast<uint16_t>(sign);
+        const uint32_t sub = (m2 + (1u << (shift - 1))) >> shift;
+        return static_cast<uint16_t>(sign | (sub & 0x3FFu));
+    }
+    const uint32_t m = man + 0x1000u;  // округление к ближайшему
+    if (m & 0x800000u) return static_cast<uint16_t>(sign | ((he + 1) << 10));
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(he) << 10) | (m >> 13));
+}
+
 }  // namespace vela::rt
