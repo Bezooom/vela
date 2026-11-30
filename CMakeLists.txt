@@ -92,7 +92,7 @@ if(VELA_CUDA)
 endif()
 
 # Рантайм весов (docs/runtime.md). Хостовая часть собирается всегда, CUDA-ядра следующим срезом.
-add_library(vela_rt STATIC src/rt/safetensors.cpp)
+add_library(vela_rt STATIC src/rt/safetensors.cpp src/rt/gguf.cpp)
 target_include_directories(vela_rt PUBLIC src)
 target_compile_options(vela_rt PRIVATE -Wall -Wextra -Werror)
 
@@ -116,3 +116,15 @@ target_compile_options(test_dequant PRIVATE -Wall -Wextra -Werror)
 add_test(NAME rt_dequant COMMAND test_dequant)
 
 add_test(NAME rt_cli COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_rt_cli.sh $<TARGET_FILE:velart>)
+
+add_executable(test_gguf_rt tests/test_gguf_rt.cpp)
+target_link_libraries(test_gguf_rt PRIVATE vela_rt)
+target_compile_options(test_gguf_rt PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rt_gguf COMMAND test_gguf_rt)
+
+add_executable(test_ptq1 tests/test_ptq1.cpp)
+target_include_directories(test_ptq1 PRIVATE src)
+target_compile_options(test_ptq1 PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rt_ptq1 COMMAND test_ptq1)
+
+add_test(NAME rt_bonsai_cli COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bonsai_cli.sh $<TARGET_FILE:velart>)

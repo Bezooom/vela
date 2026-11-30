@@ -8,7 +8,9 @@
 
 #include <rt/gguf.hpp>
 
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace vela::rt {
 

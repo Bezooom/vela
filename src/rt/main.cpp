@@ -1,5 +1,7 @@
 // velart — свой рантайм Vela: инспекция весов и проверка декванта на реальных байтах.
 #include <rt/dequant.hpp>
+#include <rt/gguf.hpp>
+#include <rt/ptq1.hpp>
 #include <rt/safetensors.hpp>
 
 #include <cerrno>
@@ -20,7 +22,9 @@ void usage() {
                  "usage:\n"
                  "  velart inspect FILE\n"
                  "  velart verify  FILE [--layer N] [--expert E]\n"
-                 "  velart dump    FILE --layer N --expert E [--row R] [--n K]\n");
+                 "  velart dump    FILE --layer N --expert E [--row R] [--n K]\n"
+                 "  velart gguf-inspect FILE\n"
+                 "  velart gguf-verify  FILE [--tensor NAME] [--blocks N]\n");
 }
 
 std::string human(uint64_t bytes) {
@@ -278,6 +282,143 @@ int cmd_dump(const Args& args) {
     return 0;
 }
 
+
+// ---- Bonsai: GGUF + PTQ1_0 ---------------------------------------------------
+
+int cmd_gguf_inspect(const char* path) {
+    GgufFile g;
+    std::string err;
+    if (!g.open(path, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("file    %s\n", path);
+    std::printf("bytes   %" PRIu64 " (%s), gguf v%u, alignment %u\n", g.size, human(g.size).c_str(),
+                g.version, g.alignment);
+    std::printf("header  %" PRIu64 ", data %" PRIu64 ", tensors %zu, kv %zu\n", g.header_end,
+                g.data_start, g.tensors.size(), g.kv.size());
+    std::map<std::string, std::pair<uint64_t, uint64_t>> by_type;  // name -> {count, bytes}
+    uint64_t total = 0;
+    for (const auto& t : g.tensors) {
+        const GgufTypeInfo ti = gguf_type_info(t.type);
+        by_type[ti.name].first += 1;
+        by_type[ti.name].second += t.nbytes();
+        total += t.nbytes();
+    }
+    for (const auto& kv : by_type) {
+        std::printf("type    %-8s %4" PRIu64 " tensors %" PRIu64 " bytes (%s)\n", kv.first.c_str(),
+                    kv.second.first, kv.second.second, human(kv.second.second).c_str());
+    }
+    std::printf("payload %s of %s\n", human(total).c_str(), human(g.size - g.data_start).c_str());
+    if (total != g.size - g.data_start) {
+        std::printf("WARN: payload %" PRIu64 " != file data %" PRIu64 "\n", total,
+                    g.size - g.data_start);
+    }
+    if (const GgufKv* bs = g.find_kv("prism.hadamard.block_size")) {
+        std::printf("hadamard block_size %" PRIu64 "\n", bs->u);
+    }
+    if (const GgufKv* wn = g.find_kv("prism.hadamard.weight_names")) {
+        std::printf("hadamard folded weights %zu\n", wn->strs.size());
+    }
+    if (const GgufKv* sw = g.find_kv("prism.hadamard.sign_widths")) {
+        std::printf("hadamard sign widths");
+        for (uint64_t v : sw->ints) std::printf(" %" PRIu64, v);
+        std::printf("\n");
+    }
+    if (const GgufKv* sv = g.find_kv("prism.hadamard.sign_values")) {
+        std::printf("hadamard sign values %zu\n", sv->ints.size());
+    }
+    if (const GgufKv* iw = g.find_kv("prism.hadamard.inverse_weight_names")) {
+        std::printf("hadamard inverse tables");
+        for (const auto& n : iw->strs) std::printf(" %s", n.c_str());
+        std::printf("\n");
+    }
+    g.close();
+    return 0;
+}
+
+// Структурная проверка блоков PTQ1_0: скейл = amax блока, значения строго {0, +-d}.
+int cmd_gguf_verify(const char* path, const char* tensor_name, int want_blocks) {
+    GgufFile g;
+    std::string err;
+    if (!g.open(path, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    const GgufTensor* t = nullptr;
+    if (tensor_name) {
+        t = g.find(tensor_name);
+        if (!t) {
+            std::fprintf(stderr, "velart: tensor not found: %s\n", tensor_name);
+            return 1;
+        }
+    } else {
+        t = g.find("blk.0.attn_gate.weight");
+        if (!t) {
+            for (const auto& x : g.tensors) {
+                if (x.type == 143) {
+                    t = &x;
+                    break;
+                }
+            }
+        }
+    }
+    if (!t || t->type != 143) {
+        std::fprintf(stderr, "velart: no PTQ1_0 tensor to verify\n");
+        return 1;
+    }
+    const uint64_t nblocks_total = t->nbytes() / kPtq1BlockBytes;
+    uint64_t nblocks = nblocks_total;
+    if (want_blocks > 0 && static_cast<uint64_t>(want_blocks) < nblocks) {
+        nblocks = static_cast<uint64_t>(want_blocks);
+    }
+    std::vector<float> out(kPtq1Group);
+    uint64_t bad_scale = 0, bad_max = 0, all_zero = 0, trits[3] = {0, 0, 0};
+    double sum_abs = 0.0;
+    const uint8_t* p = g.data(*t);
+    for (uint64_t b = 0; b < nblocks; ++b) {
+        ptq1_dequant_block(p + b * kPtq1BlockBytes, out.data());
+        const float d = f16_to_f32(static_cast<uint16_t>(p[b * kPtq1BlockBytes + 26] |
+                                                        (p[b * kPtq1BlockBytes + 27] << 8)));
+        if (!(std::isfinite(d) && d > 0.0f)) ++bad_scale;
+        uint32_t nonzero = 0;
+        for (uint32_t k = 0; k < kPtq1Group; ++k) {
+            const float v = out[k];
+            const float r = d != 0.0f ? v / d : 0.0f;
+            if (r == 1.0f) {
+                ++trits[2];
+                ++nonzero;
+            } else if (r == -1.0f) {
+                ++trits[0];
+                ++nonzero;
+            } else if (r == 0.0f) {
+                ++trits[1];
+            } else {
+                ++bad_max;
+            }
+            sum_abs += std::fabs(v);
+        }
+        if (nonzero == 0) ++all_zero;
+    }
+    const uint64_t ntot = trits[0] + trits[1] + trits[2];
+    std::printf("tensor %s dims", t->name.c_str());
+    for (uint64_t d : t->dims) std::printf(" %" PRIu64, d);
+    std::printf("\nblocks %" PRIu64 " из %" PRIu64 ", значений %" PRIu64 "\n", nblocks, nblocks_total,
+                ntot);
+    std::printf("доли: -1 %.4f, 0 %.4f, +1 %.4f; mean|w| %.6g\n",
+                ntot ? static_cast<double>(trits[0]) / ntot : 0.0,
+                ntot ? static_cast<double>(trits[1]) / ntot : 0.0,
+                ntot ? static_cast<double>(trits[2]) / ntot : 0.0,
+                ntot ? sum_abs / ntot : 0.0);
+    g.close();
+    if (bad_scale || bad_max || all_zero) {
+        std::fprintf(stderr, "velart: verify failed: bad_scale %" PRIu64 ", not ternary %" PRIu64
+                             ", all-zero blocks %" PRIu64 "\n",
+                     bad_scale, bad_max, all_zero);
+        return 1;
+    }
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -292,6 +433,36 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_inspect(argv[2]);
+    }
+    if (cmd == "gguf-inspect") {
+        if (argc != 3) {
+            usage();
+            return 2;
+        }
+        return cmd_gguf_inspect(argv[2]);
+    }
+    if (cmd == "gguf-verify") {
+        const char* file = nullptr;
+        const char* tensor = nullptr;
+        int blocks = 0;
+        for (int k = 2; k < argc; ++k) {
+            const std::string f = argv[k];
+            if (f == "--tensor" && k + 1 < argc) {
+                tensor = argv[++k];
+            } else if (f == "--blocks" && k + 1 < argc) {
+                blocks = std::atoi(argv[++k]);
+            } else if (!file) {
+                file = argv[k];
+            } else {
+                usage();
+                return 2;
+            }
+        }
+        if (!file) {
+            usage();
+            return 2;
+        }
+        return cmd_gguf_verify(file, tensor, blocks);
     }
     if (cmd == "verify" || cmd == "dump") {
         Args a;

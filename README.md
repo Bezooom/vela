@@ -12,6 +12,6 @@
 
 Стенд и ошибки, которые уже поймали: [docs/stand.md](docs/stand.md), [PITFALLS.md](PITFALLS.md).
 
-Демон `velad`, CLI `vela`. Рантайм весов `velart`: `build/velart inspect FILE`, `verify --layer N --expert E`, `dump --row R` ([docs/runtime.md](docs/runtime.md)). Поднять демон: `build/velad --pages 16`; пользовать: `build/vela stat`, `build/vela alloc gpu0 stat`, `build/vela free 0`. Сокет разработки: `$XDG_RUNTIME_DIR/vela/vela.sock`. Все команды одного вызова `vela` идут через одно соединение — `alloc` и `free` из разных вызовов не работают вместе, страницу вернет закрытие сокета. Горячий контур – C++20 и CUDA, без Python.
+Демон `velad`, CLI `vela`. Рантайм весов `velart`: Bonsai — `gguf-inspect FILE`, `gguf-verify --tensor NAME --blocks N`; Inkling — `inspect FILE`, `verify --layer N --expert E`, `dump --row R` ([docs/runtime.md](docs/runtime.md)). Поднять демон: `build/velad --pages 16`; пользовать: `build/vela stat`, `build/vela alloc gpu0 stat`, `build/vela free 0`. Сокет разработки: `$XDG_RUNTIME_DIR/vela/vela.sock`. Все команды одного вызова `vela` идут через одно соединение — `alloc` и `free` из разных вызовов не работают вместе, страницу вернет закрытие сокета. Горячий контур – C++20 и CUDA, без Python.
 
 Системный юнит с `/run/vela/vela.sock` лежит в [deploy/velad.service](deploy/velad.service). Файл только заготовка: установка в `/etc/systemd/system` требует root и здесь не выполнялась.
