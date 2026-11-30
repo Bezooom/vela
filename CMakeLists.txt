@@ -89,6 +89,11 @@ if(VELA_CUDA)
   target_include_directories(test_dequant_gpu PRIVATE src)
   target_compile_options(test_dequant_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
   add_test(NAME rt_dequant_gpu COMMAND test_dequant_gpu)
+
+  add_executable(test_ptq1_gpu tests/test_ptq1_gpu.cpp src/rt/ptq1.cu)
+  target_include_directories(test_ptq1_gpu PRIVATE src)
+  target_compile_options(test_ptq1_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
+  add_test(NAME rt_ptq1_gpu COMMAND test_ptq1_gpu)
 endif()
 
 # Рантайм весов (docs/runtime.md). Хостовая часть собирается всегда, CUDA-ядра следующим срезом.
