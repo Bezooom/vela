@@ -3,6 +3,7 @@
 # В ctest не входит: нужен cargo и сеть. Запуск: tools/ptq1_oracle.sh MODEL.gguf TENSOR [BLOCKS]
 set -euo pipefail
 MODEL=${1:?model}; TENSOR=${2:?tensor}; BLOCKS=${3:-8192}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VELART=${VELART:-build/velart}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -37,20 +38,6 @@ open(work + '/blocks.bin', 'wb').write(rd(blocks * 28))
 PY
 
 "$VELART" gguf-dump "$MODEL" --tensor "$TENSOR" --blocks "$BLOCKS" --out "$work/ours.f32"
-cargo new -q "$work/orc"
-cd "$work/orc"
-cargo add -q mahbot-rlx-gguf
-cat > src/main.rs <<'RS'
-use std::fs;
-fn main() {
-    let bytes = fs::read("../blocks.bin").unwrap();
-    let n = bytes.len() / 28 * 128;
-    let out = rlx_gguf::ptq1_dequant::dequant_ptq1_0(&bytes, n).expect("dequant");
-    let mut buf = Vec::with_capacity(out.len() * 4);
-    for v in out { buf.extend_from_slice(&v.to_le_bytes()); }
-    fs::write("../oracle.f32", &buf).unwrap();
-}
-RS
-cargo run --release -q
-cd "$work"
-cmp ours.f32 oracle.f32 && echo "OK: декод совпал побайтово ($(sha256sum ours.f32 | cut -d' ' -f1))"
+cargo run --release -q --manifest-path "$ROOT/tools/oracle_ptq1/Cargo.toml" -- \
+    "$work/blocks.bin" "$work/oracle.f32"
+cmp "$work/ours.f32" "$work/oracle.f32" && echo "OK: декод совпал побайтово ($(sha256sum "$work/ours.f32" | cut -d' ' -f1))"

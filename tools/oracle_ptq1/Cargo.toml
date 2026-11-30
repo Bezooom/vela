@@ -1,0 +1,12 @@
+[package]
+name = "oracle_ptq1"
+version = "0.1.0"
+edition = "2021"
+
+# Независимая реализация PTQ1_0 от другого автора. Нужна только как оракул декода,
+# в рантайм Vela не входит. Версия закреплена: 0.2.18-mahbot.5.
+[dependencies]
+mahbot-rlx-gguf = "=0.2.18-mahbot.5"
+
+[profile.release]
+debug = false

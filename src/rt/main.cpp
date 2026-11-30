@@ -27,7 +27,8 @@ void usage() {
                  "  velart gguf-inspect FILE\n"
                  "  velart gguf-verify  FILE [--tensor NAME] [--blocks N]\n"
                  "  velart hadamard     FILE\n"
-                 "  velart gguf-dump    FILE --tensor NAME --blocks N --out PATH\n");
+                 "  velart gguf-dump    FILE --tensor NAME --blocks N --out PATH\n"
+                 "  velart embd         FILE --token N [--out PATH]\n");
 }
 
 std::string human(uint64_t bytes) {
@@ -497,6 +498,71 @@ int cmd_gguf_dump(const char* path, const char* tensor_name, int want_blocks, co
     std::printf("dump %" PRIu64 " blocks -> %s\n", n, out_path);
     return 0;
 }
+
+// Один ряд token_embd: декод, H по блокам, знаки. Печатает те же срезы, что llama-eval-callback.
+int cmd_embd(const char* path, int token, const char* out_path) {
+    GgufFile g;
+    std::string err;
+    if (!g.open(path, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    const GgufTensor* t = g.find("token_embd.weight");
+    if (!t || t->type != 143 || t->dims.size() != 2) {
+        std::fprintf(stderr, "velart: token_embd.weight is not PTQ1_0 [hidden, vocab]\n");
+        return 1;
+    }
+    const uint32_t hidden = static_cast<uint32_t>(t->dims[0]);
+    const uint64_t vocab = t->dims[1];
+    if (token < 0 || static_cast<uint64_t>(token) >= vocab) {
+        std::fprintf(stderr, "velart: token %d out of %llu\n", token, static_cast<unsigned long long>(vocab));
+        return 1;
+    }
+    HadamardMeta m;
+    if (!parse_hadamard(g, m, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    const std::vector<float>* signs = m.signs_for(hidden);
+    if (!signs) {
+        std::fprintf(stderr, "velart: no sign vector for width %u\n", hidden);
+        return 1;
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(hidden) / kPtq1Group * kPtq1BlockBytes;
+    std::vector<float> z(hidden), hz(hidden), hs(hidden);
+    ptq1_dequant(g.data(*t) + static_cast<uint64_t>(token) * row_bytes, hidden / kPtq1Group, z.data());
+    hz = z;
+    fwht_blocks_inplace(hz.data(), hidden, m.block_size);
+    hs = hz;
+    for (uint32_t i = 0; i < hidden; ++i) hs[i] *= (*signs)[i];
+
+    auto report = [&](const char* name, const std::vector<float>& v) {
+        double s64 = 0.0;
+        float s32 = 0.0f;
+        for (float x : v) {
+            s64 += x;
+            s32 += x;
+        }
+        std::printf("%-8s [0..2] %.4f %.4f %.4f | [%u..] %.4f %.4f %.4f | sum32 %.6f sum64 %.6f\n",
+                    name, v[0], v[1], v[2], hidden - 3, v[hidden - 3], v[hidden - 2], v[hidden - 1],
+                    s32, s64);
+    };
+    std::printf("token %d, hidden %u, block %u\n", token, hidden, m.block_size);
+    report("z", z);
+    report("H(z)", hz);
+    report("s*H(z)", hs);
+    if (out_path) {
+        std::FILE* f = std::fopen(out_path, "wb");
+        if (!f || std::fwrite(hs.data(), sizeof(float), hs.size(), f) != hs.size()) {
+            std::fprintf(stderr, "velart: cannot write %s\n", out_path);
+            if (f) std::fclose(f);
+            return 1;
+        }
+        std::fclose(f);
+    }
+    g.close();
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -511,6 +577,29 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_inspect(argv[2]);
+    }
+    if (cmd == "embd") {
+        const char* file = nullptr;
+        const char* out = nullptr;
+        int token = -1;
+        for (int k = 2; k < argc; ++k) {
+            const std::string f = argv[k];
+            if (f == "--token" && k + 1 < argc) {
+                token = std::atoi(argv[++k]);
+            } else if (f == "--out" && k + 1 < argc) {
+                out = argv[++k];
+            } else if (!file) {
+                file = argv[k];
+            } else {
+                usage();
+                return 2;
+            }
+        }
+        if (!file || token < 0) {
+            usage();
+            return 2;
+        }
+        return cmd_embd(file, token, out);
     }
     if (cmd == "gguf-dump") {
         const char* file = nullptr;
