@@ -2,6 +2,7 @@
 #include <rt/dequant.hpp>
 #include <rt/gguf.hpp>
 #include <rt/hadamard.hpp>
+#include <rt/layer.hpp>
 #include <rt/ptq1.hpp>
 #include <rt/safetensors.hpp>
 
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -29,7 +31,7 @@ void usage() {
                  "  velart hadamard     FILE\n"
                  "  velart gguf-dump    FILE --tensor NAME --blocks N --out PATH\n"
                  "  velart embd         FILE --token N [--out PATH]\n"
-                 "  velart layer0       FILE --token N\n");
+                 "  velart layer0       FILE --token N | --tokens N,M,...\n");
 }
 
 std::string human(uint64_t bytes) {
@@ -580,128 +582,6 @@ int cmd_embd(const char* path, int token, const char* out_path) {
     return 0;
 }
 
-// S5, шаг 1: token_embd -> unfold -> RMSNorm -> attn_norm -> fold -> attn_qkv.
-// Повторяет узлы графа Prism для слоя 0 и печатает те же срезы, что llama-eval-callback.
-int cmd_layer0(const char* path, int token) {
-    GgufFile g;
-    std::string err;
-    if (!g.open(path, err)) {
-        std::fprintf(stderr, "velart: %s\n", err.c_str());
-        return 1;
-    }
-    HadamardMeta m;
-    if (!parse_hadamard(g, m, err)) {
-        std::fprintf(stderr, "velart: %s\n", err.c_str());
-        return 1;
-    }
-    const GgufTensor* emb = g.find("token_embd.weight");
-    const GgufTensor* nw = g.find("blk.0.attn_norm.weight");
-    const GgufTensor* wq = g.find("blk.0.attn_qkv.weight");
-    if (!emb || !nw || !wq || emb->type != 143 || wq->type != 143 || nw->type != 0) {
-        std::fprintf(stderr, "velart: layer0 tensors missing\n");
-        return 1;
-    }
-    const uint32_t hidden = static_cast<uint32_t>(emb->dims[0]);
-    if (static_cast<uint64_t>(token) >= emb->dims[1]) {
-        std::fprintf(stderr, "velart: token out of range\n");
-        return 1;
-    }
-    float eps = 1e-6f;
-    if (const GgufKv* e = g.find_kv("qwen35.attention.layer_norm_rms_epsilon")) {
-        if (e->kind == GgufKv::Kind::Float) eps = static_cast<float>(e->f);
-    }
-    std::vector<float> z(hidden), x(hidden), norm(hidden), attn(hidden), a(hidden);
-    const uint64_t row_bytes = static_cast<uint64_t>(hidden) / kPtq1Group * kPtq1BlockBytes;
-    ptq1_dequant(g.data(*emb) + static_cast<uint64_t>(token) * row_bytes, hidden / kPtq1Group, z.data());
-    hadamard_unfold(z.data(), hidden, m);  // x = s * H(z), как model.input_embed
-    x = z;
-
-    double msq = 0.0;
-    for (float v : x) msq += static_cast<double>(v) * v;
-    const float rstd = 1.0f / std::sqrt(static_cast<float>(msq / hidden) + eps);
-    const float* w = reinterpret_cast<const float*>(g.data(*nw));
-    for (uint32_t i = 0; i < hidden; ++i) {
-        norm[i] = x[i] * rstd;
-        attn[i] = norm[i] * w[i];
-    }
-    a = attn;
-    hadamard_fold(a.data(), hidden, m);  // H(s * attn)
-
-    const uint32_t out_dim = static_cast<uint32_t>(wq->dims[1]);
-    const uint32_t cols = static_cast<uint32_t>(wq->dims[0]);
-    if (cols != hidden) {
-        std::fprintf(stderr, "velart: qkv input %u != hidden %u\n", cols, hidden);
-        return 1;
-    }
-    // Движок считает PTQ1_0 x Q8_0: активация квантуется блоками 32 (d = f16 amax/127).
-    // Считаем оба варианта, чтобы расхождение было видно числом, а не на глаз.
-    std::vector<int8_t> aq(cols);
-    std::vector<float> ad(cols / 32);
-    for (uint32_t b = 0; b < cols / 32; ++b) {
-        float amax = 0.0f;
-        for (uint32_t k = 0; k < 32; ++k) amax = std::max(amax, std::fabs(a[b * 32 + k]));
-        const float d = amax / 127.0f;  // движок считает скейл в f32; f16-вариант проверен и хуже
-        ad[b] = d;
-        for (uint32_t k = 0; k < 32; ++k) {
-            const int v = static_cast<int>(std::lround(a[b * 32 + k] / (d != 0.0f ? d : 1.0f)));
-            aq[b * 32 + k] = static_cast<int8_t>(std::max(-127, std::min(127, v)));
-        }
-    }
-    std::vector<float> qkv(out_dim), qkv_q8(out_dim), row(cols);
-    const uint64_t w_row = static_cast<uint64_t>(cols) / kPtq1Group * kPtq1BlockBytes;
-    const uint8_t* wbase = g.data(*wq);
-    for (uint32_t r = 0; r < out_dim; ++r) {
-        ptq1_dequant(wbase + static_cast<uint64_t>(r) * w_row, cols / kPtq1Group, row.data());
-        float acc = 0.0f;
-        for (uint32_t i = 0; i < cols; ++i) acc += row[i] * a[i];
-        qkv[r] = acc;
-        float acc8 = 0.0f;  // блок: сначала точная сумма q*w, затем умножение на d
-        for (uint32_t b = 0; b < cols / 32; ++b) {
-            float part = 0.0f;
-            for (uint32_t k = 0; k < 32; ++k) {
-                part += row[b * 32 + k] * static_cast<float>(aq[b * 32 + k]);
-            }
-            acc8 += part * ad[b];
-        }
-        qkv_q8[r] = acc8;
-    }
-
-    auto report = [&](const char* name, const std::vector<float>& v) {
-        double s64 = 0.0;
-        float s32 = 0.0f;
-        for (float t : v) {
-            s64 += t;
-            s32 += t;
-        }
-        const size_t n = v.size();
-        std::printf("%s %.4f %.4f %.4f %.4f %.4f %.4f sum32 %.6f sum64 %.6f\n", name, v[0], v[1],
-                    v[2], v[n - 3], v[n - 2], v[n - 1], s32, s64);
-    };
-    // SSM_CONV: depthwise conv по 4 шагам, у первого токена история нулевая,
-    // значит out[i] = qkv[i] * w[3][i]; затем SiLU.
-    const GgufTensor* cw = g.find("blk.0.ssm_conv1d.weight");
-    std::vector<float> raw(out_dim), sil(out_dim);
-    if (cw && cw->type == 0 && cw->count() == static_cast<uint64_t>(out_dim) * 4) {
-        const float* cwf = reinterpret_cast<const float*>(g.data(*cw));
-        for (uint32_t i = 0; i < out_dim; ++i) {
-            raw[i] = qkv_q8[i] * cwf[3 + 4u * i];
-            sil[i] = raw[i] / (1.0f + std::exp(-raw[i]));
-        }
-    } else {
-        std::fprintf(stderr, "velart: ssm_conv1d missing or wrong shape\n");
-        return 1;
-    }
-
-    std::printf("token %d hidden %u out %u eps %.1e\n", token, hidden, out_dim, eps);
-    report("norm-0", norm);
-    report("attn_norm-0", attn);
-    report("qkv-0", qkv);
-    report("qkv-0q8", qkv_q8);
-    report("conv_raw-0", raw);
-    report("conv_silu-0", sil);
-    g.close();
-    return 0;
-}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -719,11 +599,21 @@ int main(int argc, char** argv) {
     }
     if (cmd == "layer0") {
         const char* file = nullptr;
-        int token = -1;
+        std::vector<int> tokens;
         for (int k = 2; k < argc; ++k) {
             const std::string f = argv[k];
-            if (f == "--token" && k + 1 < argc) {
-                token = std::atoi(argv[++k]);
+            if ((f == "--token" || f == "--tokens") && k + 1 < argc) {
+                const char* list = argv[++k];
+                while (*list) {
+                    char* endp = nullptr;
+                    const long v = std::strtol(list, &endp, 10);
+                    if (endp == list || v < 0) {
+                        usage();
+                        return 2;
+                    }
+                    tokens.push_back(static_cast<int>(v));
+                    list = *endp == ',' ? endp + 1 : endp;
+                }
             } else if (!file) {
                 file = argv[k];
             } else {
@@ -731,11 +621,11 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
-        if (!file || token < 0) {
+        if (!file || tokens.empty()) {
             usage();
             return 2;
         }
-        return cmd_layer0(file, token);
+        return layer0_forward(file, tokens);
     }
     if (cmd == "embd") {
         const char* file = nullptr;

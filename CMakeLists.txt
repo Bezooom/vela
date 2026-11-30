@@ -102,7 +102,7 @@ if(VELA_CUDA)
 endif()
 
 # Рантайм весов (docs/runtime.md). Хостовая часть собирается всегда, CUDA-ядра следующим срезом.
-add_library(vela_rt STATIC src/rt/safetensors.cpp src/rt/gguf.cpp src/rt/hadamard.cpp)
+add_library(vela_rt STATIC src/rt/safetensors.cpp src/rt/gguf.cpp src/rt/hadamard.cpp src/rt/layer.cpp)
 target_include_directories(vela_rt PUBLIC src)
 target_compile_options(vela_rt PRIVATE -Wall -Wextra -Werror)
 
@@ -136,6 +136,11 @@ add_executable(test_ptq1 tests/test_ptq1.cpp)
 target_include_directories(test_ptq1 PRIVATE src)
 target_compile_options(test_ptq1 PRIVATE -Wall -Wextra -Werror)
 add_test(NAME rt_ptq1 COMMAND test_ptq1)
+
+add_executable(test_gdn tests/test_gdn.cpp)
+target_link_libraries(test_gdn PRIVATE vela_rt)
+target_compile_options(test_gdn PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rt_gdn COMMAND test_gdn)
 
 add_executable(test_hadamard tests/test_hadamard.cpp)
 target_link_libraries(test_hadamard PRIVATE vela_rt)
