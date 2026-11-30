@@ -1,0 +1,306 @@
+// velart — свой рантайм Vela: инспекция весов и проверка декванта на реальных байтах.
+#include <rt/dequant.hpp>
+#include <rt/safetensors.hpp>
+
+#include <cerrno>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace vela::rt;
+
+namespace {
+
+void usage() {
+    std::fprintf(stderr,
+                 "usage:\n"
+                 "  velart inspect FILE\n"
+                 "  velart verify  FILE [--layer N] [--expert E]\n"
+                 "  velart dump    FILE --layer N --expert E [--row R] [--n K]\n");
+}
+
+std::string human(uint64_t bytes) {
+    char buf[32];
+    const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+    if (mb >= 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.2f GiB", mb / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.1f MiB", mb);
+    }
+    return buf;
+}
+
+struct ExpertView {
+    const TensorInfo* codes = nullptr;
+    const TensorInfo* scales = nullptr;
+    const TensorInfo* amax = nullptr;
+    const TensorInfo* denom = nullptr;
+    bool nvfp4 = false;  // иначе MXFP8
+    uint32_t experts = 0;
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+};
+
+// Разбор "w13" / "w2" в одном слое.
+bool expert_view(const SafeTensors& st, int layer, const char* part, ExpertView& v) {
+    const std::string prefix = "model.llm.layers." + std::to_string(layer) + ".mlp.experts." + part +
+                               "_weight";
+    v = ExpertView{};
+    v.codes = st.find(prefix);
+    if (!v.codes || v.codes->shape.size() != 3) return false;
+    v.experts = static_cast<uint32_t>(v.codes->shape[0]);
+    v.rows = static_cast<uint32_t>(v.codes->shape[1]);
+    const std::string sfx = "_weight";
+    std::string sc = prefix;
+    sc.replace(sc.size() - sfx.size(), sfx.size(), "_weight_scale");
+    v.scales = st.find(sc);
+    if (!v.scales || v.scales->shape.size() != 3) return false;
+    std::string am = prefix;
+    am.replace(am.size() - sfx.size(), sfx.size(), "_weight_amax");
+    v.amax = st.find(am);
+    std::string dn = prefix;
+    dn.replace(dn.size() - sfx.size(), sfx.size(), "_weight_outer_scale_denominator");
+    v.denom = st.find(dn);
+    v.nvfp4 = v.codes->dtype == DType::U8;
+    if (v.nvfp4) {
+        if (!v.amax || !v.denom || v.denom->count() != 1) return false;
+        v.cols = static_cast<uint32_t>(v.codes->shape[2] * 2);
+        if (v.scales->shape[2] != v.cols / 16) return false;
+    } else {
+        if (v.codes->dtype != DType::F8_E4M3) return false;
+        v.cols = static_cast<uint32_t>(v.codes->shape[2]);
+        if (v.scales->dtype != DType::U8 || v.scales->shape[2] != v.cols / 32) return false;
+    }
+    return true;
+}
+
+float denom_value(const SafeTensors& st, const TensorInfo* t) {
+    float d = 0.0f;
+    std::memcpy(&d, st.data(*t), sizeof(d));
+    return d;
+}
+
+int cmd_inspect(const char* path) {
+    SafeTensors st;
+    std::string err;
+    if (!st.open(path, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("file   %s\n", path);
+    std::printf("bytes  %" PRIu64 " (%s), header %" PRIu64 ", tensors %zu\n", st.file_size,
+                human(st.file_size).c_str(), st.header_bytes, st.tensors.size());
+    std::map<std::string, uint64_t> by_dtype;
+    for (const auto& t : st.tensors) by_dtype[dtype_name(t.dtype)] += t.nbytes();
+    for (const auto& kv : by_dtype) {
+        std::printf("dtype  %-8s %" PRIu64 " bytes (%s)\n", kv.first.c_str(), kv.second,
+                    human(kv.second).c_str());
+    }
+    uint64_t expert_bytes = 0;
+    std::printf("\nlayer  fmt    w13/expert  w2/expert  expert total  pages/expert\n");
+    for (int layer = 0; layer < 1024; ++layer) {
+        ExpertView a, b;
+        if (!expert_view(st, layer, "w13", a)) continue;
+        if (!expert_view(st, layer, "w2", b)) {
+            std::printf("layer %d: w2 not found\n", layer);
+            return 1;
+        }
+        const uint64_t per_expert_a = a.codes->nbytes() / a.experts + a.scales->nbytes() / a.experts +
+                                      (a.amax ? a.amax->nbytes() / a.experts : 0);
+        const uint64_t per_expert_b = b.codes->nbytes() / b.experts + b.scales->nbytes() / b.experts +
+                                      (b.amax ? b.amax->nbytes() / b.experts : 0);
+        uint64_t per_expert = per_expert_a + per_expert_b;
+        expert_bytes += per_expert * a.experts;
+        const double pages = static_cast<double>(per_expert) / (4.0 * 1024 * 1024);
+        std::printf("%5d  %-6s %10s  %10s  %10s  %.2f\n", layer, a.nvfp4 ? "nvfp4" : "mxfp8",
+                    human(per_expert_a).c_str(), human(per_expert_b).c_str(), human(per_expert).c_str(),
+                    pages);
+    }
+    std::printf("\nexpert weights total %s (%.1f%% of file)\n", human(expert_bytes).c_str(),
+                100.0 * static_cast<double>(expert_bytes) / static_cast<double>(st.file_size));
+    st.close();
+    return 0;
+}
+
+struct Args {
+    const char* file = nullptr;
+    int layer = 0;
+    int expert = 0;
+    int row = 0;
+    int n = 8;
+};
+
+bool parse_args(int argc, char** argv, Args& a) {
+    for (int k = 2; k < argc; ++k) {
+        const std::string f = argv[k];
+        auto next = [&](int& out) {
+            if (k + 1 >= argc) return false;
+            out = std::atoi(argv[++k]);
+            return true;
+        };
+        if (f == "--layer") {
+            if (!next(a.layer)) return false;
+        } else if (f == "--expert") {
+            if (!next(a.expert)) return false;
+        } else if (f == "--row") {
+            if (!next(a.row)) return false;
+        } else if (f == "--n") {
+            if (!next(a.n)) return false;
+        } else if (f.rfind("--", 0) == 0) {
+            return false;
+        } else if (!a.file) {
+            a.file = argv[k];
+        } else {
+            return false;
+        }
+    }
+    return a.file != nullptr;
+}
+
+// Деквант одного эксперта целиком в float, плюс проверка против amax из файла.
+int cmd_verify(const Args& args) {
+    SafeTensors st;
+    std::string err;
+    if (!st.open(args.file, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    ExpertView a, b;
+    if (!expert_view(st, args.layer, "w13", a) || !expert_view(st, args.layer, "w2", b)) {
+        std::fprintf(stderr, "velart: layer %d has no expert refs\n", args.layer);
+        return 1;
+    }
+    if (args.expert < 0 || static_cast<uint32_t>(args.expert) >= a.experts) {
+        std::fprintf(stderr, "velart: expert %d out of %u\n", args.expert, a.experts);
+        return 1;
+    }
+    std::vector<float> buf(static_cast<size_t>(a.rows) * a.cols);
+    struct Part {
+        const char* name;
+        ExpertView* v;
+        float amax;
+        float measured;
+    };
+    Part parts[2] = {{"w13", &a, 0.0f, 0.0f}, {"w2", &b, 0.0f, 0.0f}};
+    for (Part& p : parts) {
+        ExpertView& v = *p.v;
+        const uint8_t* codes = st.data(*v.codes);
+        const uint8_t* scales = st.data(*v.scales);
+        const size_t code_stride = v.nvfp4 ? static_cast<size_t>(v.cols) / 2 : v.cols;
+        const size_t scale_stride = v.nvfp4 ? static_cast<size_t>(v.cols) / 16 : v.cols / 32;
+        const uint8_t* c = codes + static_cast<size_t>(args.expert) * v.rows * code_stride;
+        const uint8_t* s = scales + static_cast<size_t>(args.expert) * v.rows * scale_stride;
+        float outer = 1.0f;
+        if (v.nvfp4) {
+            float amax = 0.0f;
+            std::memcpy(&amax, st.data(*v.amax) + 4 * static_cast<size_t>(args.expert), sizeof(amax));
+            outer = amax / denom_value(st, v.denom);
+            p.amax = amax;
+        }
+        if (v.nvfp4) {
+            dequant_nvfp4_expert(c, s, v.rows, v.cols, outer, buf.data());
+        } else {
+            dequant_mxfp8_expert(c, s, v.rows, v.cols, buf.data());
+        }
+        p.measured = row_amax(buf.data(), buf.size());
+        if (v.nvfp4) {
+            std::printf("%s layer %d expert %d: amax %.6f, max|dequant| %.6f, ratio %.4f\n", p.name,
+                        args.layer, args.expert, p.amax, p.measured, p.measured / p.amax);
+        } else {
+            std::printf("%s layer %d expert %d: max|dequant| %.6f (mxfp8, amax не хранится)\n", p.name,
+                        args.layer, args.expert, p.measured);
+        }
+    }
+    bool ok = true;
+    for (const Part& p : parts) {
+        if (p.v->nvfp4) {
+            const double r = static_cast<double>(p.measured) / static_cast<double>(p.amax);
+            // FP4 не попадает в amax точно: проверяем порядок и сходимость сверху.
+            if (!(r > 0.9 && r < 1.001)) ok = false;
+        }
+        if (!std::isfinite(p.measured) || p.measured == 0.0f) ok = false;
+    }
+    st.close();
+    if (!ok) {
+        std::fprintf(stderr, "velart: verify failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+int cmd_dump(const Args& args) {
+    SafeTensors st;
+    std::string err;
+    if (!st.open(args.file, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    ExpertView v;
+    if (!expert_view(st, args.layer, "w13", v)) {
+        std::fprintf(stderr, "velart: no w13 at layer %d\n", args.layer);
+        return 1;
+    }
+    if (args.expert < 0 || static_cast<uint32_t>(args.expert) >= v.experts || args.row < 0 ||
+        static_cast<uint32_t>(args.row) >= v.rows) {
+        std::fprintf(stderr, "velart: expert/row out of range\n");
+        return 1;
+    }
+    const size_t code_stride = v.nvfp4 ? static_cast<size_t>(v.cols) / 2 : v.cols;
+    const size_t scale_stride = v.nvfp4 ? static_cast<size_t>(v.cols) / 16 : v.cols / 32;
+    const uint8_t* c = st.data(*v.codes) +
+                       (static_cast<size_t>(args.expert) * v.rows + static_cast<size_t>(args.row)) *
+                           code_stride;
+    const uint8_t* s = st.data(*v.scales) +
+                       (static_cast<size_t>(args.expert) * v.rows + static_cast<size_t>(args.row)) *
+                           scale_stride;
+    float outer = 1.0f;
+    if (v.nvfp4) {
+        float amax = 0.0f;
+        std::memcpy(&amax, st.data(*v.amax) + 4 * static_cast<size_t>(args.expert), sizeof(amax));
+        outer = amax / denom_value(st, v.denom);
+    }
+    std::vector<float> row(v.cols);
+    if (v.nvfp4) {
+        dequant_nvfp4_row(c, s, v.cols, outer, row.data());
+    } else {
+        dequant_mxfp8_row(c, s, v.cols, row.data());
+    }
+    int n = args.n < 0 ? 0 : args.n;
+    if (n > static_cast<int>(v.cols)) n = static_cast<int>(v.cols);
+    std::printf("layer %d expert %d row %d (%s, %u values), first %d:\n", args.layer, args.expert,
+                args.row, v.nvfp4 ? "nvfp4" : "mxfp8", v.cols, n);
+    for (int k = 0; k < n; ++k) std::printf("  [%d] %.8f\n", k, row[static_cast<size_t>(k)]);
+    st.close();
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        usage();
+        return 2;
+    }
+    const std::string cmd = argv[1];
+    if (cmd == "inspect") {
+        if (argc != 3) {
+            usage();
+            return 2;
+        }
+        return cmd_inspect(argv[2]);
+    }
+    if (cmd == "verify" || cmd == "dump") {
+        Args a;
+        if (!parse_args(argc, argv, a)) {
+            usage();
+            return 2;
+        }
+        return cmd == "verify" ? cmd_verify(a) : cmd_dump(a);
+    }
+    usage();
+    return 2;
+}

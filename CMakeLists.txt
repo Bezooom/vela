@@ -1,0 +1,118 @@
+cmake_minimum_required(VERSION 3.20)
+project(vela CXX)
+
+option(VELA_CUDA "Build the CUDA-enabled daemon" OFF)
+option(VELA_TSAN "Build with ThreadSanitizer" OFF)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(VELA_TSAN)
+  add_compile_options(-fsanitize=thread -g -O1 -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=thread)
+endif()
+
+enable_testing()
+add_executable(test_pager tests/test_pager.cpp)
+target_include_directories(test_pager PRIVATE src)
+add_test(NAME pager COMMAND test_pager)
+add_executable(test_gguf tests/test_gguf.cpp)
+target_include_directories(test_gguf PRIVATE src)
+add_test(NAME gguf COMMAND test_gguf)
+add_executable(test_arena tests/test_arena.cpp)
+target_include_directories(test_arena PRIVATE src)
+add_test(NAME arena COMMAND test_arena)
+add_executable(test_uring tests/test_uring.cpp src/vela/uring.cpp)
+target_include_directories(test_uring PRIVATE src)
+add_test(NAME uring COMMAND test_uring)
+add_executable(test_encoder tests/test_encoder.cpp)
+target_include_directories(test_encoder PRIVATE src)
+add_test(NAME encoder COMMAND test_encoder $<TARGET_FILE:vela>)
+
+add_executable(velad src/velad/main.cpp src/vela/cuda_pool_stub.cpp src/vela/uring.cpp)
+target_include_directories(velad PRIVATE src)
+target_link_libraries(velad PRIVATE pthread)
+
+add_executable(vela src/vela/main.cpp)
+target_include_directories(vela PRIVATE src)
+
+
+add_executable(test_socket tests/test_socket.cpp)
+target_include_directories(test_socket PRIVATE src)
+add_test(NAME socket COMMAND test_socket)
+set_tests_properties(socket PROPERTIES ENVIRONMENT "VELAD_BIN=$<TARGET_FILE:velad>")
+add_executable(test_touch tests/test_touch.cpp)
+target_include_directories(test_touch PRIVATE src)
+add_test(NAME touch COMMAND test_touch)
+set_tests_properties(touch PROPERTIES ENVIRONMENT "VELAD_BIN=$<TARGET_FILE:velad>;VELA_BIN=$<TARGET_FILE:vela>")
+add_executable(test_fill_proto tests/test_fill_proto.cpp)
+target_include_directories(test_fill_proto PRIVATE src)
+add_test(NAME fill_proto COMMAND test_fill_proto)
+set_tests_properties(fill_proto PROPERTIES ENVIRONMENT "VELAD_BIN=$<TARGET_FILE:velad>")
+add_test(NAME cli COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.sh
+         $<TARGET_FILE:velad> $<TARGET_FILE:vela>)
+add_test(NAME uring_shard COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_uring_shard.sh
+         $<TARGET_FILE:velad> $<TARGET_FILE:vela>)
+add_test(NAME pack COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pack.sh
+         $<TARGET_FILE:vela>)
+add_executable(test_hint_latency tests/test_hint_latency.cpp)
+target_include_directories(test_hint_latency PRIVATE src)
+add_test(NAME hint_latency COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hint_latency.sh
+         $<TARGET_FILE:velad> $<TARGET_FILE:test_hint_latency> ${CMAKE_CURRENT_SOURCE_DIR})
+
+if(VELA_CUDA)
+  set(CMAKE_CUDA_COMPILER /usr/bin/nvcc)
+  enable_language(CUDA)
+  set(CMAKE_CUDA_ARCHITECTURES 86)
+  add_executable(velad_cuda src/velad/main.cpp src/vela/cuda_pool.cu src/vela/page_sum.cu src/vela/uring.cpp)
+  target_include_directories(velad_cuda PRIVATE src)
+  target_link_libraries(velad_cuda PRIVATE pthread)
+  add_test(NAME cuda_start COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_start.sh
+           $<TARGET_FILE:velad_cuda> $<TARGET_FILE:vela>)
+  add_executable(test_h2d tests/test_h2d.cpp)
+  target_include_directories(test_h2d PRIVATE src)
+  add_test(NAME h2d COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h2d.sh
+           $<TARGET_FILE:velad_cuda> $<TARGET_FILE:test_h2d>)
+  add_executable(test_prefetch tests/test_prefetch.cpp)
+  target_include_directories(test_prefetch PRIVATE src)
+  add_test(NAME prefetch COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefetch.sh
+           $<TARGET_FILE:velad_cuda> $<TARGET_FILE:test_prefetch>)
+  add_executable(test_page_sum tests/test_page_sum.cu src/vela/page_sum.cu)
+  target_include_directories(test_page_sum PRIVATE src)
+  add_test(NAME page_sum COMMAND test_page_sum)
+  add_executable(test_fill_addr tests/test_fill_addr.cpp)
+  target_include_directories(test_fill_addr PRIVATE src)
+  add_test(NAME fill_addr COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fill_addr.sh
+           $<TARGET_FILE:velad_cuda> $<TARGET_FILE:test_fill_addr>)
+
+  add_executable(test_dequant_gpu tests/test_dequant_gpu.cpp src/rt/dequant.cu)
+  target_include_directories(test_dequant_gpu PRIVATE src)
+  target_compile_options(test_dequant_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
+  add_test(NAME rt_dequant_gpu COMMAND test_dequant_gpu)
+endif()
+
+# Рантайм весов (docs/runtime.md). Хостовая часть собирается всегда, CUDA-ядра следующим срезом.
+add_library(vela_rt STATIC src/rt/safetensors.cpp)
+target_include_directories(vela_rt PUBLIC src)
+target_compile_options(vela_rt PRIVATE -Wall -Wextra -Werror)
+
+add_executable(velart src/rt/main.cpp)
+target_link_libraries(velart PRIVATE vela_rt)
+target_compile_options(velart PRIVATE -Wall -Wextra -Werror)
+
+add_executable(test_json tests/test_json.cpp)
+target_include_directories(test_json PRIVATE src)
+target_compile_options(test_json PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rt_json COMMAND test_json)
+
+add_executable(test_safetensors tests/test_safetensors.cpp)
+target_link_libraries(test_safetensors PRIVATE vela_rt)
+target_compile_options(test_safetensors PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rt_st COMMAND test_safetensors)
+
+add_executable(test_dequant tests/test_dequant.cpp)
+target_include_directories(test_dequant PRIVATE src)
+target_compile_options(test_dequant PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rt_dequant COMMAND test_dequant)
+
+add_test(NAME rt_cli COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_rt_cli.sh $<TARGET_FILE:velart>)
