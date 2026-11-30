@@ -18,36 +18,53 @@
 
 namespace vela::rt {
 
+// Ниже все декоды собраны целочисленно из битов: никакого libm, никаких округлений.
+// Так host и CUDA-ядро дают одни и те же биты, и детерминизм не зависит от оптимизаций.
+
+inline float bits_to_float(uint32_t bits) {
+    float f;
+    __builtin_memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
 // E2M1: 1 знак, 2 экспоненты (bias 1), 1 мантисса. Значения 0, 0.5, 1, 1.5, 2, 3, 4, 6.
 inline float e2m1_decode(uint8_t code) {
-    const float sign = (code & 0x8) ? -1.0f : 1.0f;
-    const uint8_t e = (code >> 1) & 0x3;
-    const uint8_t m = code & 0x1;
-    if (e == 0) return sign * (m ? 0.5f : 0.0f);
-    const float base = static_cast<float>(1u << (e - 1));  // 1, 2, 4
-    return sign * base * (1.0f + 0.5f * static_cast<float>(m));
+    const uint32_t s = (code >> 3) & 1u;
+    const uint32_t e = (code >> 1) & 0x3u;
+    const uint32_t m = code & 0x1u;
+    uint32_t bits = s << 31;
+    if (e == 0) {
+        if (m) bits |= 0x3F000000u;  // 0.5
+    } else {
+        bits |= (127u + e - 1u) << 23;  // 2^(e-1)
+        bits |= m << 22;                // +0.5 * 2^(e-1)
+    }
+    return bits_to_float(bits);
 }
 
 // E4M3FN: 1 знак, 4 экспоненты (bias 7), 3 мантиссы, S.1111.111 = NaN, бесконечностей нет.
 inline float e4m3_decode(uint8_t v) {
-    const uint32_t s = v >> 7;
-    const uint32_t e = (v >> 3) & 0xF;
-    const uint32_t m = v & 0x7;
-    float mag;
-    if (e == 0xF && m == 0x7) {
-        mag = std::nanf("");
-    } else if (e == 0) {
-        mag = static_cast<float>(m) * 0.001953125f;  // 2^-9: subnormal шаг 2^-6 / 8
-    } else {
-        mag = std::ldexp(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
+    const uint32_t s = (v >> 7) & 1u;
+    const uint32_t e = (v >> 3) & 0xFu;
+    const uint32_t m = v & 0x7u;
+    if (e == 0xF && m == 0x7) return bits_to_float(0x7FC00000u);
+    uint32_t bits = s << 31;
+    if (e != 0) {
+        bits |= (127u + e - 7u) << 23;
+        bits |= m << 20;
+    } else if (m != 0) {
+        // subnormal: m * 2^-9, нормализуем мантиссу вручную
+        const uint32_t p = (m >= 4u) ? 2u : (m >= 2u ? 1u : 0u);
+        bits |= (127u + p - 9u) << 23;
+        bits |= (m - (1u << p)) << (23u - p);
     }
-    return s ? -mag : mag;
+    return bits_to_float(bits);
 }
 
 // E8M0: только экспонента, bias 127. 255 = NaN.
 inline float e8m0_decode(uint8_t v) {
-    if (v == 0xFF) return std::nanf("");
-    return std::ldexp(1.0f, static_cast<int>(v) - 127);
+    if (v == 0xFF) return bits_to_float(0x7FC00000u);
+    return bits_to_float(static_cast<uint32_t>(v) << 23);  // 2^(v-127) — ровно эти биты
 }
 
 inline float bf16_to_float(uint16_t v) {

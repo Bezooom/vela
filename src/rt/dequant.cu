@@ -6,32 +6,42 @@
 namespace vela::rt {
 namespace {
 
+__device__ __forceinline__ float d_bits(uint32_t bits) { return __uint_as_float(bits); }
+
 __device__ __forceinline__ float d_e2m1(uint8_t code) {
-    const float sign = (code & 0x8) ? -1.0f : 1.0f;
-    const uint32_t e = (code >> 1) & 0x3;
-    const uint32_t m = code & 0x1;
-    if (e == 0) return sign * (m ? 0.5f : 0.0f);
-    return sign * static_cast<float>(1u << (e - 1)) * (1.0f + 0.5f * static_cast<float>(m));
+    const uint32_t s = (code >> 3) & 1u;
+    const uint32_t e = (code >> 1) & 0x3u;
+    const uint32_t m = code & 0x1u;
+    uint32_t bits = s << 31;
+    if (e == 0) {
+        if (m) bits |= 0x3F000000u;
+    } else {
+        bits |= (127u + e - 1u) << 23;
+        bits |= m << 22;
+    }
+    return d_bits(bits);
 }
 
 __device__ __forceinline__ float d_e4m3(uint8_t v) {
-    const uint32_t s = v >> 7;
-    const uint32_t e = (v >> 3) & 0xF;
-    const uint32_t m = v & 0x7;
-    float mag;
-    if (e == 0xF && m == 0x7) {
-        mag = __int_as_float(0x7fc00000);
-    } else if (e == 0) {
-        mag = static_cast<float>(m) * 0.001953125f;
-    } else {
-        mag = exp2f(static_cast<float>(e) - 7.0f) * (1.0f + static_cast<float>(m) * 0.125f);
+    const uint32_t s = (v >> 7) & 1u;
+    const uint32_t e = (v >> 3) & 0xFu;
+    const uint32_t m = v & 0x7u;
+    if (e == 0xF && m == 0x7) return d_bits(0x7FC00000u);
+    uint32_t bits = s << 31;
+    if (e != 0) {
+        bits |= (127u + e - 7u) << 23;
+        bits |= m << 20;
+    } else if (m != 0) {
+        const uint32_t p = (m >= 4u) ? 2u : (m >= 2u ? 1u : 0u);
+        bits |= (127u + p - 9u) << 23;
+        bits |= (m - (1u << p)) << (23u - p);
     }
-    return s ? -mag : mag;
+    return d_bits(bits);
 }
 
 __device__ __forceinline__ float d_e8m0(uint8_t v) {
-    if (v == 0xFF) return __int_as_float(0x7fc00000);
-    return exp2f(static_cast<float>(v) - 127.0f);
+    if (v == 0xFF) return d_bits(0x7FC00000u);
+    return d_bits(static_cast<uint32_t>(v) << 23);
 }
 
 __global__ void nvfp4_kernel(const uint8_t* codes, const uint8_t* scales, uint32_t rows,

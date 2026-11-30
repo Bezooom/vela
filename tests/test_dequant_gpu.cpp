@@ -30,8 +30,8 @@ int main() {
         };
         for (auto& c : codes) c = rnd();
         for (auto& s : scales) {
-            // Реалистичный диапазон: порядок около 1 (0x38..0x40), без NaN и денормалей.
-            s = static_cast<uint8_t>(0x30 + (rnd() % 0x20));
+            s = rnd();
+            if ((s & 0x7F) == 0x7F) s ^= 0x01;  // без NaN: весь остальной диапазон E4M3
         }
         const float outer = 1.5f;
         std::vector<float> host(rows * cols), dev(rows * cols);
@@ -39,6 +39,7 @@ int main() {
         CHECK(dequant_nvfp4_cuda(codes.data(), scales.data(), rows, cols, outer, dev.data()));
         for (size_t k = 0; k < host.size(); ++k) {
             if (std::isnan(host[k]) && std::isnan(dev[k])) continue;
+            if (std::isinf(host[k]) && std::isinf(dev[k]) && std::signbit(host[k]) == std::signbit(dev[k])) continue;
             if (host[k] != dev[k]) {
                 std::printf("FAIL nvfp4[%zu] host=%a dev=%a\n", k, host[k], dev[k]);
                 ++failures;
@@ -58,12 +59,16 @@ int main() {
             c = rnd();
             if ((c & 0x7F) == 0x7F) c ^= 0x01;  // без NaN в значениях
         }
-        for (auto& s : scales) s = static_cast<uint8_t>(100 + (rnd() % 60));  // 2^-27..2^32
+        for (auto& s : scales) {
+            s = rnd();
+            if (s == 0xFF) s = 0xFE;  // весь диапазон E8M0, без NaN
+        }
         std::vector<float> host(rows * cols), dev(rows * cols);
         dequant_mxfp8_expert(vals.data(), scales.data(), rows, cols, host.data());
         CHECK(dequant_mxfp8_cuda(vals.data(), scales.data(), rows, cols, dev.data()));
         for (size_t k = 0; k < host.size(); ++k) {
             if (std::isnan(host[k]) && std::isnan(dev[k])) continue;
+            if (std::isinf(host[k]) && std::isinf(dev[k]) && std::signbit(host[k]) == std::signbit(dev[k])) continue;
             if (host[k] != dev[k]) {
                 std::printf("FAIL mxfp8[%zu] host=%a dev=%a\n", k, host[k], dev[k]);
                 ++failures;

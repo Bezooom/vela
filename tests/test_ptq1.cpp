@@ -113,6 +113,73 @@ int main() {
         CHECK(out[0] == 0.125f);
         CHECK(out[kPtq1Group - 1] == 0.125f);
     }
+
+    // Оракул цифр: обращаем кодировщик (word -> byte = ceil(word*256/243)) и сверяем
+    // с формулой декода. Проверяются и значения, и порядок: цифра n снаружи, байт m внутри.
+    {
+        int inv[256];
+        for (int& v : inv) v = -1;
+        for (int w = 0; w <= 242; ++w) {
+            const int b = (w * 256 + 242) / 243;
+            CHECK(b >= 0 && b < 256);
+            if (inv[b] < 0) inv[b] = w;
+        }
+        int mapped = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (inv[b] >= 0) ++mapped;
+        }
+        CHECK(mapped == 243);
+        const int pow3[5] = {81, 27, 9, 3, 1};  // цифра n = (word / 3^(4-n)) % 3
+        for (int b = 0; b < 256; ++b) {
+            const int w = inv[b];
+            if (w < 0) continue;
+            for (int p = 0; p < 16; ++p) {
+                uint8_t blk[kPtq1BlockBytes];
+                std::memset(blk, 0, sizeof(blk));
+                blk[p] = static_cast<uint8_t>(b);
+                blk[26] = 0x00;
+                blk[27] = 0x3C;  // d = 1.0
+                float out[kPtq1Group];
+                ptq1_dequant_block(blk, out);
+                for (int n = 0; n < 5; ++n) {
+                    const int digit = (w / pow3[n]) % 3;
+                    const float want = static_cast<float>(digit - 1);
+                    const float got = out[n * 16 + p];
+                    if (got != want) {
+                        std::printf("FAIL trit b=%d p=%d n=%d: got %g want %g\n", b, p, n, got, want);
+                        ++failures;
+                        break;
+                    }
+                }
+                if (failures) break;
+            }
+            if (failures) break;
+        }
+        // qh: те же цифры, порядок «цифра снаружи, байт h внутри», индексы 120..127.
+        for (int b = 0; b < 256 && !failures; ++b) {
+            const int w = inv[b];
+            if (w < 0) continue;
+            for (int h = 0; h < 2; ++h) {
+                uint8_t blk[kPtq1BlockBytes];
+                std::memset(blk, 0, sizeof(blk));
+                blk[24 + h] = static_cast<uint8_t>(b);
+                blk[26] = 0x00;
+                blk[27] = 0x3C;
+                float out[kPtq1Group];
+                ptq1_dequant_block(blk, out);
+                for (int n = 0; n < 4; ++n) {
+                    const int digit = (w / pow3[n]) % 3;
+                    const float want = static_cast<float>(digit - 1);
+                    const float got = out[120 + n * 2 + h];
+                    if (got != want) {
+                        std::printf("FAIL qh b=%d h=%d n=%d: got %g want %g\n", b, h, n, got, want);
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if (failures == 0) std::printf("OK: rt ptq1\n");
     return failures == 0 ? 0 : 1;
 }
