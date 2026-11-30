@@ -536,21 +536,36 @@ int cmd_embd(const char* path, int token, const char* out_path) {
     hs = hz;
     for (uint32_t i = 0; i < hidden; ++i) hs[i] *= (*signs)[i];
 
-    auto report = [&](const char* name, const std::vector<float>& v) {
+    auto flat = [&](const char* name, const std::vector<float>& v) {
+        std::printf("%s flat %.4f %.4f %.4f %.4f %.4f %.4f\n", name, v[0], v[1], v[2], v[hidden - 3],
+                    v[hidden - 2], v[hidden - 1]);
+    };
+    auto blocks = [&](const char* name, const std::vector<float>& v) {
+        const uint32_t b = m.block_size;
+        for (uint32_t off = 0, i = 0; off + b <= hidden; off += b, ++i) {
+            std::printf("%s b%u %.4f %.4f %.4f %.4f %.4f %.4f\n", name, i, v[off], v[off + 1],
+                        v[off + 2], v[off + b - 3], v[off + b - 2], v[off + b - 1]);
+        }
+    };
+    auto sums = [&](const char* name, const std::vector<float>& v) {
         double s64 = 0.0;
         float s32 = 0.0f;
         for (float x : v) {
             s64 += x;
             s32 += x;
         }
-        std::printf("%-8s [0..2] %.4f %.4f %.4f | [%u..] %.4f %.4f %.4f | sum32 %.6f sum64 %.6f\n",
-                    name, v[0], v[1], v[2], hidden - 3, v[hidden - 3], v[hidden - 2], v[hidden - 1],
-                    s32, s64);
+        std::printf("sum %s %.6f %.6f\n", name, s32, s64);
     };
-    std::printf("token %d, hidden %u, block %u\n", token, hidden, m.block_size);
-    report("z", z);
-    report("H(z)", hz);
-    report("s*H(z)", hs);
+    std::printf("token %d hidden %u block %u\n", token, hidden, m.block_size);
+    blocks("z", z);
+    blocks("hz", hz);
+    blocks("hs", hs);
+    flat("z", z);
+    flat("hz", hz);
+    flat("hs", hs);
+    sums("z", z);
+    sums("hz", hz);
+    sums("hs", hs);
     if (out_path) {
         std::FILE* f = std::fopen(out_path, "wb");
         if (!f || std::fwrite(hs.data(), sizeof(float), hs.size(), f) != hs.size()) {
