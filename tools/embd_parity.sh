@@ -74,9 +74,9 @@ for name, eng, mine, esum, msum in checks:
         print(f'FAIL {name}: engine rows {len(eng) if eng else 0}, ours {len(mine)}'); ok = False; continue
     worst = max(abs(a - b) for er, mr in zip(eng, mine) for a, b in zip(er, mr))
     dsum = abs(esum - msum) if esum is not None and msum is not None else float('nan')
-    good = worst <= 5e-4 and dsum <= 2e-3
+    good = worst <= 5e-4 and dsum <= 1e-5
     ok &= good
-    print(f"{name} {'OK' if good else 'FAIL'}: {len(eng)} rows, max|d| {worst:.4f}, dsum {dsum:.6f}")
+    print(f"{name} {'OK' if good else 'FAIL'}: {len(eng)} rows, max|d| {worst:.6f}, dsum {dsum:.6f}")
 print(f"prompt '{prompt}' token {tok} -> {'PASS' if ok else 'FAIL'}")
 sys.exit(0 if ok else 1)
 PY
