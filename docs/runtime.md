@@ -140,7 +140,7 @@ MXFP8 слой 20 даёт 0,140625 / 0,375.
 | S3. CUDA PTQ1_0 | `src/rt/ptq1.cu`, паритет с хостом бит-в-бит | `ctest -R rt_ptq1_gpu` | 0 |
 | S4. Hadamard + знаки | `src/rt/hadamard.*`, `src/rt/fwht.cu`; FWHT 1024, знаки по ширине, fold/unfold | `ctest -R 'rt_hadamard\|rt_hadamard_gpu'` | 0 |
 | S5. Forward Bonsai | qwen35: 48 слоёв Gated DeltaNet (conv1d k=4, gating, delta-rule) и 16 attention, затем MTP | паритет логитов с Prism на фиксированном промпте, ≤ 1e-3 | 0 |
-| S6. KV-арена | страницы KV на агента, вытеснение | `ctest -R kv_arena`, TSan 0 | 0 |
+| S6. KV-арена | страницы KV/SSM на агента, откат реплеем входов вместо снимков состояния, вытеснение | `ctest -R kv_arena`, TSan 0 | 0 |
 | S7. Inkling | CUDA NVFP4/MXFP8, forward 24 слоёв, loop 6–17 ×3 | паритет логитов с эталоном | 0 |
 
 S4 закрыт против движка: `embd_parity` совпал на узлах `GET_ROWS`, `MUL_MAT(H)` и `MUL(signs)`.
