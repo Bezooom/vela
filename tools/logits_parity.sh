@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# S5: голова модели (output_norm + output.weight) против дампа Prism.
+# Дамп печатает result_norm и result_output только для последнего токена промпта
+# ({5120,1} и {248320,1}), поэтому сверяется последний токен.
+# Критерий значений: 6 первых/последних логитов, |d| <= 0.05 — это накопленная за 64 слоя
+# разница путей (Q8-активации и f16-внимание движка), а не ошибка головы.
+# usage: tools/logits_parity.sh MODEL PROMPT [PROMPT ...]
+set -euo pipefail
+MODEL=${1:?model}; shift
+[ $# -gt 0 ] || { echo "usage: $0 MODEL PROMPT [PROMPT ...]"; exit 2; }
+PRISM=${PRISM:-/home/bezoom/storage/vela/bench/bin/prism/llama-prism-b12232-f702476}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+VELART=${VELART:-$ROOT/build/velart}
+if [ -z "${LD_LIBRARY_PATH:-}" ]; then
+  for d in /usr/local/lib/ollama/cuda_v12 /usr/local/cuda/lib64; do
+    [ -e "$d/libcudart.so.12" ] && export LD_LIBRARY_PATH=$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+  done
+fi
+
+for prompt in "$@"; do
+  ids=$("$PRISM/llama-tokenize" -m "$MODEL" -p "$prompt" 2>/dev/null | grep -oE '^ *[0-9]+ ->' | tr -dc '0-9\n')
+  count=$(printf '%s\n' "$ids" | grep -c . || true)
+  [ "$count" -ge 1 ] || { echo "SKIP '$prompt': нет токенов"; continue; }
+  list=$(printf '%s\n' "$ids" | paste -sd, -)
+  last=$((count - 1))
+  log=$(mktemp); trap 'rm -f "$log"' EXIT
+  "$PRISM/llama-eval-callback" -m "$MODEL" -p "$prompt" -n 1 -c 128 -v > "$log" 2>&1
+  ours=$("$VELART" logits "$MODEL" --tokens "$list")
+  python3 - "$log" "$list" "$prompt" "$last" "$ours" <<'PY'
+import re, sys
+log, toks, prompt, last, ours = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+lines = open(log).read().splitlines()
+
+def block(name):
+    for i, l in enumerate(lines):
+        if 'common_debug_cb_eval:' not in l: continue
+        body = l.split('common_debug_cb_eval:')[1]
+        if ' = (' not in body: continue
+        nm = re.sub(r'\s*\((?:view|reshaped|permuted|cont|copy of [^)]*)\)', '',
+                    body.split(' = (')[0]).strip()
+        if nm != name: continue
+        out = [body]
+        for x in lines[i+1:i+400]:
+            if 'common_debug_cb_eval:' in x: break
+            out.append(x)
+            if 'sum =' in x: break
+        return out
+    return None
+
+def engine(name):
+    b = block(name)
+    if not b: return None, None
+    s = None
+    for x in b:
+        m = re.search(r'sum\s*=\s*(-?[0-9.]+)', x)
+        if m: s = float(m.group(1)); break
+    vals = []
+    for x in b:
+        if '...' not in x: continue
+        nums = re.findall(r'-?\d+\.\d+(?:[eE][-+]?\d+)?', x)
+        if len(nums) == 6: vals.append(tuple(float(v) for v in nums))
+    return s, vals
+
+def mine(prefix):
+    for l in ours.splitlines():
+        if l.startswith(prefix + ' '):
+            s = float(re.search(r'\bsum\s+(-?[0-9.eE+]+)', l).group(1))
+            a = float(re.search(r'\babs\s+(-?[0-9.eE+]+)', l).group(1))
+            sm = re.search(r's0((?:\s+-?\d+\.\d+){6})', l)
+            vals = tuple(float(v) for v in sm.group(1).split()) if sm else None
+            return s, a, vals
+    return None, None, None
+
+ok = True
+def report_sum(label, e, m, l1, tol):
+    global ok
+    if e is None or m is None:
+        print(f'FAIL {label:18s}: нет строки (engine={e}, ours={m})'); ok = False; return
+    d = abs(m - e)
+    budget = tol * max(abs(e), l1)
+    good = d <= budget
+    print(f'{label:18s} engine {e:12.2f} ours {m:12.2f} |d| {d:9.2f} бюджет {budget:10.2f} '
+          f'{"ok" if good else "FAIL"}')
+    if not good: ok = False
+
+def report_vals(label, e, m, tol):
+    global ok
+    if e is None or m is None:
+        print(f'FAIL {label} values: нет строки'); ok = False; return
+    worst = max(abs(a - b) for a, b in zip(e, m))
+    good = worst <= tol
+    print(f'{label:18s} значения: движок {e}')
+    print(f'{"":18s}   наш    {m} max |d| {worst:.4f} (порог {tol}) {"ok" if good else "FAIL"}')
+    if not good: ok = False
+
+# result_norm: сумма мала от сокращений, критерий общий — против L1 узла.
+e_norm, _ = engine('result_norm')
+m_norm, l1_norm, _ = mine(f'final_norm t{last}')
+report_sum('final_norm', e_norm, m_norm, l1_norm or 0.0, 0.005)
+
+e_log, e_vals = engine('result_output')
+m_log, l1_log, m_vals = mine(f'logits t{last}')
+if e_vals: e_vals = e_vals[-1]
+report_sum('result_output', e_log, m_log, l1_log or 0.0, 0.001)
+report_vals('logits', e_vals, m_vals, 0.05)
+for l in ours.splitlines():
+    if l.startswith(f'top5 t{last} '):
+        print('наш top5:', l[len(f'top5 t{last} '):])
+print(f"prompt '{prompt}' tokens [{toks}] last {last} -> {'PASS' if ok else 'FAIL'}")
+sys.exit(0 if ok else 1)
+PY
+done

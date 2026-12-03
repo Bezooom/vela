@@ -31,7 +31,8 @@ void usage() {
                  "  velart hadamard     FILE\n"
                  "  velart gguf-dump    FILE --tensor NAME --blocks N --out PATH\n"
                  "  velart embd         FILE --token N [--out PATH]\n"
-                 "  velart layers       FILE --tokens N,M [--last L]\n");
+                 "  velart layers       FILE --tokens N,M [--last L]\n"
+                 "  velart logits       FILE --tokens N,M [--last L]\n");
 }
 
 std::string human(uint64_t bytes) {
@@ -597,9 +598,10 @@ int main(int argc, char** argv) {
         }
         return cmd_inspect(argv[2]);
     }
-    if (cmd == "layers") {
+    if (cmd == "logits" || cmd == "layers") {
+        const bool want_logits = cmd == "logits";
         const char* file = nullptr;
-        int last = 0;
+        int last = want_logits ? -1 : 0;  // logits по умолчанию — весь стек
         std::vector<int> tokens;
         for (int k = 2; k < argc; ++k) {
             const std::string f = argv[k];
@@ -628,7 +630,7 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
-        return layers_forward(file, tokens, last);
+        return want_logits ? logits_forward(file, tokens, last) : layers_forward(file, tokens, last);
     }
     if (cmd == "embd") {
         const char* file = nullptr;

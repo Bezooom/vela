@@ -10,4 +10,8 @@ namespace vela::rt {
 // история свёртки и KV-кэш внимания переносятся между токенами.
 int layers_forward(const char* path, const std::vector<int>& tokens, int last_layer);
 
+// Слои 0..last_layer, затем output_norm и output.weight: суммы, 6 значений и top-5 логитов.
+// last_layer < 0 — весь стек.
+int logits_forward(const char* path, const std::vector<int>& tokens, int last_layer);
+
 }  // namespace vela::rt

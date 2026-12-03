@@ -198,7 +198,7 @@ struct FfnBuf {
 
 void ffn_block(const GgufFile& g, const HadamardMeta& hm, int il, float eps, uint32_t hidden,
                uint32_t ffn, const float* res, float* lout, FfnBuf& b, std::vector<float>& row,
-               std::vector<int8_t>& aq, std::vector<float>& ad, Acc& acc, size_t token) {
+               std::vector<int8_t>& aq, std::vector<float>& ad, Acc* acc, size_t token) {
     const float r2 = rms_scale(res, hidden, eps);
     const GgufTensor* pn = g.find(tensor_name(il, "post_attention_norm.weight"));
     const float* pnw = reinterpret_cast<const float*>(g.data(*pn));
@@ -219,47 +219,57 @@ void ffn_block(const GgufFile& g, const HadamardMeta& hm, int il, float eps, uin
               b.down.data(), row, aq, ad);
     for (uint32_t i = 0; i < hidden; ++i) lout[i] = res[i] + b.down[i];
 
-    acc.add(node_name("attn_residual", il), res, hidden, token);
-    acc.add(node_name("norm_r", il), b.norm_r.data(), hidden, token);
-    acc.add(node_name("attn_post_norm", il), b.attn_post.data(), hidden, token);
-    acc.add(node_name("ffn_gate", il), b.gate.data(), ffn, token);
-    acc.add(node_name("ffn_up", il), b.up.data(), ffn, token);
-    acc.add(node_name("ffn_swiglu", il), b.sw.data(), ffn, token);
-    acc.add(node_name("l_out", il), lout, hidden, token);
+    if (acc) {
+        acc->add(node_name("attn_residual", il), res, hidden, token);
+        acc->add(node_name("norm_r", il), b.norm_r.data(), hidden, token);
+        acc->add(node_name("attn_post_norm", il), b.attn_post.data(), hidden, token);
+        acc->add(node_name("ffn_gate", il), b.gate.data(), ffn, token);
+        acc->add(node_name("ffn_up", il), b.up.data(), ffn, token);
+        acc->add(node_name("ffn_swiglu", il), b.sw.data(), ffn, token);
+        acc->add(node_name("l_out", il), lout, hidden, token);
+    }
+}
+
+struct ModelDims {
+    uint32_t hidden = 0;
+    uint32_t vocab = 0;
+    uint32_t n_layer = 64;
+    float eps = 1e-6f;
+};
+
+bool open_model(const char* path, GgufFile& g, HadamardMeta& hm, ModelDims& d, std::string& err) {
+    if (!g.open(path, err)) return false;
+    if (!parse_hadamard(g, hm, err)) return false;
+    const GgufTensor* emb = need(g, "token_embd.weight", 143, 2, err);
+    if (!emb) return false;
+    d.hidden = static_cast<uint32_t>(emb->dims[0]);
+    d.vocab = static_cast<uint32_t>(emb->dims[1]);
+    if (const GgufKv* e = g.find_kv("qwen35.block_count")) d.n_layer = static_cast<uint32_t>(e->u);
+    if (const GgufKv* e = g.find_kv("qwen35.attention.layer_norm_rms_epsilon")) {
+        if (e->kind == GgufKv::Kind::Float) d.eps = static_cast<float>(e->f);
+    }
+    return true;
 }
 
 }  // namespace
 
-int layers_forward(const char* path, const std::vector<int>& tokens, int last_layer) {
-    GgufFile g;
+// Общий проход: embedding и слои 0..last_layer. Узлы копятся в acc, если он не nullptr.
+static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d,
+                         const std::vector<int>& tokens, int last_layer, std::vector<float>& xs,
+                         Acc* acc) {
     std::string err;
-    if (!g.open(path, err)) {
-        std::fprintf(stderr, "velart: %s\n", err.c_str());
-        return 1;
-    }
-    HadamardMeta hm;
-    if (!parse_hadamard(g, hm, err)) {
-        std::fprintf(stderr, "velart: %s\n", err.c_str());
-        return 1;
-    }
-    const GgufTensor* emb = need(g, "token_embd.weight", 143, 2, err);
-    if (!emb) {
-        std::fprintf(stderr, "velart: %s\n", err.c_str());
-        return 1;
-    }
-    const uint32_t hidden = static_cast<uint32_t>(emb->dims[0]);
-    const uint32_t vocab = static_cast<uint32_t>(emb->dims[1]);
-    uint32_t n_layer = 64;
-    if (const GgufKv* e = g.find_kv("qwen35.block_count")) n_layer = static_cast<uint32_t>(e->u);
-    float eps = 1e-6f;
-    if (const GgufKv* e = g.find_kv("qwen35.attention.layer_norm_rms_epsilon")) {
-        if (e->kind == GgufKv::Kind::Float) eps = static_cast<float>(e->f);
-    }
-    if (last_layer < 0 || last_layer >= static_cast<int>(n_layer))
-        last_layer = static_cast<int>(n_layer) - 1;
+    const GgufTensor* emb = g.find("token_embd.weight");
+    const uint32_t hidden = d.hidden;
+    const uint32_t vocab = d.vocab;
+    const float eps = d.eps;
+    if (last_layer < 0 || last_layer >= static_cast<int>(d.n_layer))
+        last_layer = static_cast<int>(d.n_layer) - 1;
+    const auto add = [&](const std::string& name, const float* v, size_t n, size_t t) {
+        if (acc) acc->add(name, v, n, t);
+    };
 
     // Вход каждого токена: embedding -> unfold. Живёт между слоями, T*hidden float.
-    std::vector<float> xs(tokens.size() * hidden);
+    xs.assign(tokens.size() * hidden, 0.0f);
     const uint64_t emb_row = static_cast<uint64_t>(hidden) / kPtq1Group * kPtq1BlockBytes;
     for (size_t t = 0; t < tokens.size(); ++t) {
         const int token = tokens[t];
@@ -272,7 +282,6 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
         hadamard_unfold(x, hidden, hm);
     }
 
-    Acc acc;
     std::vector<float> row;
     std::vector<int8_t> aq;
     std::vector<float> ad;
@@ -353,13 +362,13 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
                     norm[i] = x[i] * rstd;
                     attn[i] = norm[i] * anw[i];
                 }
-                acc.add(node_name("norm", il), norm.data(), hidden, t);
-                acc.add(node_name("attn_norm", il), attn.data(), hidden, t);
+                add(node_name("norm", il), norm.data(), hidden, t);
+                add(node_name("attn_norm", il), attn.data(), hidden, t);
                 a = attn;
                 hadamard_fold(a.data(), hidden, hm);
 
                 matvec_q8(g, *wqkv, hidden, conv_out, a.data(), qkv.data(), row, aq, ad);
-                acc.add(node_name("qkv_q8", il), qkv.data(), conv_out, t);
+                add(node_name("qkv_q8", il), qkv.data(), conv_out, t);
 
                 // SSM_CONV: depthwise k=4, tap 3 — текущий токен, taps 0..2 — история.
                 for (uint32_t c = 0; c < conv_out; ++c) {
@@ -368,8 +377,8 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
                     raw[c] = v;
                     sil[c] = silu(v);
                 }
-                acc.add(node_name("conv_raw", il), raw.data(), conv_out, t);
-                acc.add(node_name("conv_silu", il), sil.data(), conv_out, t);
+                add(node_name("conv_raw", il), raw.data(), conv_out, t);
+                add(node_name("conv_silu", il), sil.data(), conv_out, t);
                 std::memcpy(hist.data(), hist.data() + conv_out,
                             2 * static_cast<size_t>(conv_out) * sizeof(float));
                 std::memcpy(hist.data() + 2 * static_cast<size_t>(conv_out), qkv.data(),
@@ -422,16 +431,16 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
                 matvec_q8(g, *wo, inner, hidden, final_out.data(), linear.data(), row, aq, ad);
                 for (uint32_t i = 0; i < hidden; ++i) res[i] = x[i] + linear[i];
 
-                acc.add(node_name("qk_l2", il), sil.data(), 2 * static_cast<size_t>(hk) * s, t);
-                acc.add(node_name("alpha", il), alpha.data(), hv, t);
-                acc.add(node_name("beta", il), beta_in.data(), hv, t);
-                acc.add(node_name("z", il), z.data(), inner, t);
-                acc.add(node_name("attn_output", il), y.data(), inner, t);
-                acc.add(node_name("norm_o", il), norm_o.data(), inner, t);
-                acc.add(node_name("gate", il), gatebuf.data(), inner, t);
-                acc.add(node_name("y", il), ypre.data(), inner, t);
-                acc.add(node_name("final_output", il), ypre.data(), inner, t);
-                acc.add(node_name("linear_attn_out", il), linear.data(), hidden, t);
+                add(node_name("qk_l2", il), sil.data(), 2 * static_cast<size_t>(hk) * s, t);
+                add(node_name("alpha", il), alpha.data(), hv, t);
+                add(node_name("beta", il), beta_in.data(), hv, t);
+                add(node_name("z", il), z.data(), inner, t);
+                add(node_name("attn_output", il), y.data(), inner, t);
+                add(node_name("norm_o", il), norm_o.data(), inner, t);
+                add(node_name("gate", il), gatebuf.data(), inner, t);
+                add(node_name("y", il), ypre.data(), inner, t);
+                add(node_name("final_output", il), ypre.data(), inner, t);
+                add(node_name("linear_attn_out", il), linear.data(), hidden, t);
 
                 ffn_block(g, hm, il, eps, hidden, ffn, res.data(), lout.data(), fb, row, aq, ad, acc, t);
                 std::memcpy(x, lout.data(), hidden * sizeof(float));
@@ -510,17 +519,17 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
                 norm[i] = x[i] * rstd;
                 attn[i] = norm[i] * anw[i];
             }
-            acc.add(node_name("norm", il), norm.data(), hidden, t);
-            acc.add(node_name("attn_norm", il), attn.data(), hidden, t);
+            add(node_name("norm", il), norm.data(), hidden, t);
+            add(node_name("attn_norm", il), attn.data(), hidden, t);
             a = attn;
             hadamard_fold(a.data(), hidden, hm);
 
             matvec_q8(g, *wq, hidden, q_out, a.data(), qg.data(), row, aq, ad);
             matvec_q8(g, *wk, hidden, kv_out, a.data(), kbuf.data(), row, aq, ad);
             matvec_q8(g, *wv, hidden, kv_out, a.data(), vbuf.data(), row, aq, ad);
-            acc.add(node_name("qg", il), qg.data(), q_out, t);
-            acc.add(node_name("k_proj", il), kbuf.data(), kv_out, t);
-            acc.add(node_name("v_proj", il), vbuf.data(), kv_out, t);
+            add(node_name("qg", il), qg.data(), q_out, t);
+            add(node_name("k_proj", il), kbuf.data(), kv_out, t);
+            add(node_name("v_proj", il), vbuf.data(), kv_out, t);
 
             // q и гейт чередуются по головам: [q 256][gate 256] на голову.
             for (uint32_t h = 0; h < n_head; ++h) {
@@ -532,13 +541,13 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
                 const float r = rms_scale(p, head, eps);
                 for (uint32_t i = 0; i < head; ++i) p[i] *= r * qnw[i];
             }
-            acc.add(node_name("q_normed", il), qh.data(), q_out / 2, t);
+            add(node_name("q_normed", il), qh.data(), q_out / 2, t);
             for (uint32_t h = 0; h < n_kv; ++h) {
                 float* p = kbuf.data() + static_cast<size_t>(h) * head;
                 const float r = rms_scale(p, head, eps);
                 for (uint32_t i = 0; i < head; ++i) p[i] *= r * knw[i];
             }
-            acc.add(node_name("k_normed", il), kbuf.data(), kv_out, t);
+            add(node_name("k_normed", il), kbuf.data(), kv_out, t);
 
             for (uint32_t h = 0; h < n_head; ++h)
                 apply_rope(qh.data() + static_cast<size_t>(h) * head, n_rot,
@@ -546,8 +555,8 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
             for (uint32_t h = 0; h < n_kv; ++h)
                 apply_rope(kbuf.data() + static_cast<size_t>(h) * head, n_rot,
                            static_cast<uint32_t>(t), rope_base);
-            acc.add(node_name("q_rope", il), qh.data(), q_out / 2, t);
-            acc.add(node_name("k_rope", il), kbuf.data(), kv_out, t);
+            add(node_name("q_rope", il), qh.data(), q_out / 2, t);
+            add(node_name("k_rope", il), kbuf.data(), kv_out, t);
 
             // KV-кэш движка f16: паритет считает по округлённым k/v.
             for (uint32_t h = 0; h < n_kv; ++h) {
@@ -588,7 +597,7 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
                     for (uint32_t i = 0; i < head; ++i) op[i] += p * vp[i];
                 }
             }
-            acc.add(node_name("attn_pregate", il), obuf.data(), static_cast<size_t>(n_head) * head, t);
+            add(node_name("attn_pregate", il), obuf.data(), static_cast<size_t>(n_head) * head, t);
 
             // Гейт выхода — sigmoid (в SSM-слоях SiLU).
             for (uint32_t h = 0; h < n_head; ++h) {
@@ -596,21 +605,106 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
                 const float* gp = qg.data() + static_cast<size_t>(h) * 2 * head + head;
                 for (uint32_t i = 0; i < head; ++i) op[i] *= sigmoid(gp[i]);
             }
-            acc.add(node_name("attn_gated", il), obuf.data(), static_cast<size_t>(n_head) * head, t);
+            add(node_name("attn_gated", il), obuf.data(), static_cast<size_t>(n_head) * head, t);
 
             hadamard_fold(obuf.data(), n_head * head, hm);
             std::vector<float> lin(hidden);
             matvec_q8(g, *wo, n_head * head, hidden, obuf.data(), lin.data(), row, aq, ad);
             for (uint32_t i = 0; i < hidden; ++i) res[i] = x[i] + lin[i];
-            acc.add(node_name("attn_output", il), lin.data(), hidden, t);
+            add(node_name("attn_output", il), lin.data(), hidden, t);
 
             ffn_block(g, hm, il, eps, hidden, ffn, res.data(), lout.data(), fb, row, aq, ad, acc, t);
             std::memcpy(x, lout.data(), hidden * sizeof(float));
         }
     }
 
-    std::printf("tokens %zu hidden %u layers 0..%d eps %.1e\n", tokens.size(), hidden, last_layer, eps);
+    return 0;
+}
+
+int layers_forward(const char* path, const std::vector<int>& tokens, int last_layer) {
+    GgufFile g;
+    HadamardMeta hm;
+    ModelDims d;
+    std::string err;
+    if (!open_model(path, g, hm, d, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    Acc acc;
+    std::vector<float> xs;
+    if (stack_forward(g, hm, d, tokens, last_layer, xs, &acc) != 0) return 1;
+    std::printf("tokens %zu hidden %u layers 0..%d eps %.1e\n", tokens.size(), d.hidden,
+                std::min<int>(last_layer < 0 ? d.n_layer - 1 : last_layer, d.n_layer - 1), d.eps);
     print_acc(acc);
+    g.close();
+    return 0;
+}
+
+int logits_forward(const char* path, const std::vector<int>& tokens, int last_layer) {
+    GgufFile g;
+    HadamardMeta hm;
+    ModelDims d;
+    std::string err;
+    if (!open_model(path, g, hm, d, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<float> xs;
+    if (stack_forward(g, hm, d, tokens, last_layer, xs, nullptr) != 0) return 1;
+
+    const GgufTensor* on = need(g, "output_norm.weight", 0, 1, err);
+    const GgufTensor* ow = need(g, "output.weight", 143, 2, err);
+    if (!on || !ow) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    const uint32_t vocab = static_cast<uint32_t>(ow->dims[1]);
+    if (vocab != d.vocab || static_cast<uint32_t>(ow->dims[0]) != d.hidden) {
+        std::fprintf(stderr, "velart: output shape %u x %u vs emb %u\n", d.hidden, vocab, d.vocab);
+        return 1;
+    }
+    const float* onw = reinterpret_cast<const float*>(g.data(*on));
+    const GgufKv* tk = g.find_kv("tokenizer.ggml.tokens");
+    std::vector<float> a(d.hidden), norm(d.hidden), logits(vocab);
+    std::vector<float> row, ad;
+    std::vector<int8_t> aq;
+
+    for (size_t t = 0; t < tokens.size(); ++t) {
+        const float* x = xs.data() + t * d.hidden;
+        const float r = rms_scale(x, d.hidden, d.eps);
+        for (uint32_t i = 0; i < d.hidden; ++i) norm[i] = x[i] * r * onw[i];
+        a = norm;
+        hadamard_fold(a.data(), d.hidden, hm);
+        double ns = 0.0, na = 0.0;
+        for (uint32_t i = 0; i < d.hidden; ++i) {
+            ns += norm[i];
+            na += std::fabs(norm[i]);
+        }
+        std::printf("final_norm t%zu sum %.4f abs %.4f s0 %.4f %.4f %.4f %.4f %.4f %.4f\n", t, ns, na,
+                    norm[0], norm[1], norm[2], norm[d.hidden - 3], norm[d.hidden - 2],
+                    norm[d.hidden - 1]);
+        matvec_q8(g, *ow, d.hidden, vocab, a.data(), logits.data(), row, aq, ad);
+        double sum = 0.0, sa = 0.0;
+        for (uint32_t i = 0; i < vocab; ++i) {
+            sum += logits[i];
+            sa += std::fabs(logits[i]);
+        }
+        std::printf("logits t%zu sum %.4f abs %.4f s0 %.4f %.4f %.4f %.4f %.4f %.4f\n", t, sum, sa,
+                    logits[0], logits[1], logits[2], logits[vocab - 3], logits[vocab - 2],
+                    logits[vocab - 1]);
+        std::vector<uint32_t> idx(vocab);
+        for (uint32_t i = 0; i < vocab; ++i) idx[i] = i;
+        std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(),
+                          [&](uint32_t x1, uint32_t x2) { return logits[x1] > logits[x2]; });
+        std::printf("top5 t%zu", t);
+        for (int k = 0; k < 5; ++k) {
+            const uint32_t id = idx[k];
+            std::string text;
+            if (tk && id < tk->strs.size()) text = tk->strs[id];
+            std::printf(" %u %.4f \"%s\"", id, logits[id], text.c_str());
+        }
+        std::printf("\n");
+    }
     g.close();
     return 0;
 }
