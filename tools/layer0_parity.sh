@@ -9,6 +9,7 @@ MODEL=${1:?model}; shift
 PRISM=${PRISM:-/home/bezoom/storage/vela/bench/bin/prism/llama-prism-b12232-f702476}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VELART=${VELART:-$ROOT/build/velart}
+NGL=${NGL:-0}  # 0 — CPU-бэкенд движка: эталон «как с как» для нашего хостового Q8-пути
 
 for prompt in "$@"; do
   ids=$("$PRISM/llama-tokenize" -m "$MODEL" -p "$prompt" 2>/dev/null | grep -oE '^ *[0-9]+ ->' | tr -dc '0-9\n')
@@ -16,7 +17,7 @@ for prompt in "$@"; do
   [ "$count" -ge 1 ] || { echo "SKIP '$prompt': нет токенов"; continue; }
   list=$(printf '%s\n' "$ids" | paste -sd, -)
   log=$(mktemp); trap 'rm -f "$log"' EXIT
-  "$PRISM/llama-eval-callback" -m "$MODEL" -p "$prompt" -n 1 -c 128 -v > "$log" 2>&1
+  "$PRISM/llama-eval-callback" -m "$MODEL" -p "$prompt" -n 1 -c 128 -v -ngl "$NGL" > "$log" 2>&1
   ours=$("$VELART" layers "$MODEL" --tokens "$list" --last 0)
   python3 - "$log" "$list" "$prompt" "$ours" <<'PY'
 import re, sys
