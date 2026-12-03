@@ -1,8 +1,10 @@
-// Forward слоя 0 Ternary-Bonsai (qwen35, Gated DeltaNet).
+// Forward слоёв Ternary-Bonsai (qwen35: 48 Gated DeltaNet + 16 full attention).
 //
-// Узлы повторяют граф Prism по порядку: embedding -> unfold -> RMSNorm -> attn_norm ->
-// fold -> attn_qkv -> conv1d(k=4)+SiLU -> L2(q,k) -> alpha/beta -> GDN -> RMS+gamma+SiLU(z)
-// -> перестановка голов -> fold -> ssm_out -> residual -> post_norm -> FFN -> l_out.
+// Узлы повторяют граф Prism по порядку и печатаются с суффиксом -<слой>:
+//   SSM: embedding -> attn_norm -> attn_qkv -> conv1d(k=4)+SiLU -> L2(q,k) -> alpha/beta -> GDN
+//        -> RMS+gamma+SiLU(z) -> перестановка голов -> ssm_out -> residual -> post_norm -> FFN
+//   ATT: attn_norm -> fused QG (q и гейт чередуются по головам) -> RMSNorm q/k -> RoPE ->
+//        GQA 24/4 по f16 KV-кэшу -> *sigmoid(гейт) -> attn_output -> residual -> post_norm -> FFN
 // Проекции PTQ1_0 считаются тем же путём, что и движок: активация квантуется в Q8_0
 // блоками 32. Остальное — FP32.
 #include <rt/layer.hpp>
@@ -30,10 +32,11 @@ struct Acc {
         double total_abs = 0.0;
         std::vector<double> per_token;
         std::vector<float> head;  // первые/последние значения первого токена
+        std::vector<std::vector<float>> samples;  // по 6 значений на токен, как в дампе движка
     };
     std::vector<Entry> entries;
 
-    void add(const char* name, const float* v, size_t n, size_t token) {
+    void add(const std::string& name, const float* v, size_t n, size_t token) {
         Entry* e = nullptr;
         for (auto& x : entries) {
             if (x.name == name) {
@@ -42,7 +45,7 @@ struct Acc {
             }
         }
         if (!e) {
-            entries.push_back(Entry{name, 0.0, 0.0, {}, {}});
+            entries.push_back(Entry{name, 0.0, 0.0, {}, {}, {}});
             e = &entries.back();
         }
         double s = 0.0, sa = 0.0;
@@ -57,8 +60,16 @@ struct Acc {
         if (token == 0 && n >= 6 && e->head.empty()) {
             e->head.assign({v[0], v[1], v[2], v[n - 3], v[n - 2], v[n - 1]});
         }
+        if (n >= 6 && e->samples.size() <= token) {
+            e->samples.resize(token + 1);
+            e->samples[token] = {v[0], v[1], v[2], v[n - 3], v[n - 2], v[n - 1]};
+        }
     }
 };
+
+std::string node_name(const char* base, int layer) {
+    return std::string(base) + "-" + std::to_string(layer);
+}
 
 // Те же имена, что в llama-eval-callback, для сравнения сумм.
 void print_acc(const Acc& acc) {
@@ -70,6 +81,10 @@ void print_acc(const Acc& acc) {
         std::printf(" sum %.6f abs %.6f", e.total, e.total_abs);
         for (size_t i = 0; i < e.per_token.size(); ++i) {
             std::printf(" t%zu %.6f", i, e.per_token[i]);
+        }
+        for (size_t i = 0; i < e.samples.size(); ++i) {
+            std::printf(" s%zu", i);
+            for (float v : e.samples[i]) std::printf(" %.4f", v);
         }
         std::printf("\n");
     }
@@ -133,28 +148,89 @@ float rms_scale(const float* x, uint32_t n, float eps) {
 float silu(float x) { return x / (1.0f + std::exp(-x)); }
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 float softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
+float round_f16(float x) { return f16_to_f32(f32_to_f16(x)); }
 
-const GgufTensor* need(const GgufFile& g, const char* name, uint32_t type, uint32_t dims,
+// ggml ROPE_TYPE_IMROPE с равными позициями: NEOX-пары (i, i+n_dims/2) на первых n_dims
+// измерениях головы, theta растёт умножением на base^(-2/n_dims), как в ggml.
+void apply_rope(float* x, uint32_t n_rot, uint32_t pos, float base) {
+    const float scale = std::pow(base, -2.0f / static_cast<float>(n_rot));
+    const uint32_t half = n_rot / 2;
+    float theta = static_cast<float>(pos);
+    for (uint32_t i = 0; i < half; ++i) {
+        const float c = std::cos(theta);
+        const float s = std::sin(theta);
+        const float x0 = x[i];
+        const float x1 = x[i + half];
+        x[i] = x0 * c - x1 * s;
+        x[i + half] = x0 * s + x1 * c;
+        theta *= scale;
+    }
+}
+
+const GgufTensor* need(const GgufFile& g, const std::string& name, uint32_t type, uint32_t dims,
                        std::string& err) {
     const GgufTensor* t = g.find(name);
     if (!t) {
-        err = std::string("no tensor ") + name;
+        err = "no tensor " + name;
         return nullptr;
     }
     if (t->type != type) {
-        err = std::string("wrong type for ") + name;
+        err = "wrong type for " + name;
         return nullptr;
     }
     if (t->dims.size() != dims) {
-        err = std::string("wrong rank for ") + name;
+        err = "wrong rank for " + name;
         return nullptr;
     }
     return t;
 }
 
+std::string tensor_name(int layer, const char* suffix) {
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "blk.%d.%s", layer, suffix);
+    return buf;
+}
+
+// FFN одинаков в обоих типах слоёв: post_attention_norm -> SwiGLU -> down -> residual.
+struct FfnBuf {
+    std::vector<float> norm_r, attn_post, fold, gate, up, sw, down;
+};
+
+void ffn_block(const GgufFile& g, const HadamardMeta& hm, int il, float eps, uint32_t hidden,
+               uint32_t ffn, const float* res, float* lout, FfnBuf& b, std::vector<float>& row,
+               std::vector<int8_t>& aq, std::vector<float>& ad, Acc& acc, size_t token) {
+    const float r2 = rms_scale(res, hidden, eps);
+    const GgufTensor* pn = g.find(tensor_name(il, "post_attention_norm.weight"));
+    const float* pnw = reinterpret_cast<const float*>(g.data(*pn));
+    for (uint32_t i = 0; i < hidden; ++i) {
+        b.norm_r[i] = res[i] * r2;
+        b.attn_post[i] = b.norm_r[i] * pnw[i];
+    }
+    b.fold = b.attn_post;
+    hadamard_fold(b.fold.data(), hidden, hm);
+    matvec_q8(g, *g.find(tensor_name(il, "ffn_gate.weight")), hidden, ffn, b.fold.data(),
+              b.gate.data(), row, aq, ad);
+    matvec_q8(g, *g.find(tensor_name(il, "ffn_up.weight")), hidden, ffn, b.fold.data(),
+              b.up.data(), row, aq, ad);
+    for (uint32_t i = 0; i < ffn; ++i) b.sw[i] = b.gate[i] * sigmoid(b.gate[i]) * b.up[i];
+    b.fold.assign(b.sw.begin(), b.sw.end());
+    hadamard_fold(b.fold.data(), ffn, hm);
+    matvec_q8(g, *g.find(tensor_name(il, "ffn_down.weight")), ffn, hidden, b.fold.data(),
+              b.down.data(), row, aq, ad);
+    for (uint32_t i = 0; i < hidden; ++i) lout[i] = res[i] + b.down[i];
+
+    acc.add(node_name("attn_residual", il), res, hidden, token);
+    acc.add(node_name("norm_r", il), b.norm_r.data(), hidden, token);
+    acc.add(node_name("attn_post_norm", il), b.attn_post.data(), hidden, token);
+    acc.add(node_name("ffn_gate", il), b.gate.data(), ffn, token);
+    acc.add(node_name("ffn_up", il), b.up.data(), ffn, token);
+    acc.add(node_name("ffn_swiglu", il), b.sw.data(), ffn, token);
+    acc.add(node_name("l_out", il), lout, hidden, token);
+}
+
 }  // namespace
 
-int layer0_forward(const char* path, const std::vector<int>& tokens) {
+int layers_forward(const char* path, const std::vector<int>& tokens, int last_layer) {
     GgufFile g;
     std::string err;
     if (!g.open(path, err)) {
@@ -166,202 +242,374 @@ int layer0_forward(const char* path, const std::vector<int>& tokens) {
         std::fprintf(stderr, "velart: %s\n", err.c_str());
         return 1;
     }
-
     const GgufTensor* emb = need(g, "token_embd.weight", 143, 2, err);
-    const GgufTensor* an = need(g, "blk.0.attn_norm.weight", 0, 1, err);
-    const GgufTensor* wqkv = need(g, "blk.0.attn_qkv.weight", 143, 2, err);
-    const GgufTensor* cw = need(g, "blk.0.ssm_conv1d.weight", 0, 2, err);
-    const GgufTensor* wa = need(g, "blk.0.ssm_alpha.weight", 0, 2, err);
-    const GgufTensor* wb = need(g, "blk.0.ssm_beta.weight", 0, 2, err);
-    const GgufTensor* da = need(g, "blk.0.ssm_a", 0, 1, err);
-    const GgufTensor* dt = need(g, "blk.0.ssm_dt.bias", 0, 1, err);
-    const GgufTensor* gn = need(g, "blk.0.ssm_norm.weight", 0, 1, err);
-    const GgufTensor* wg = need(g, "blk.0.attn_gate.weight", 143, 2, err);
-    const GgufTensor* wo = need(g, "blk.0.ssm_out.weight", 143, 2, err);
-    const GgufTensor* pn = need(g, "blk.0.post_attention_norm.weight", 0, 1, err);
-    const GgufTensor* fg = need(g, "blk.0.ffn_gate.weight", 143, 2, err);
-    const GgufTensor* fu = need(g, "blk.0.ffn_up.weight", 143, 2, err);
-    const GgufTensor* fd = need(g, "blk.0.ffn_down.weight", 143, 2, err);
-    if (!emb || !an || !wqkv || !cw || !wa || !wb || !da || !dt || !gn || !wg || !wo || !pn ||
-        !fg || !fu || !fd) {
-        std::fprintf(stderr, "velart: layer0: %s\n", err.c_str());
+    if (!emb) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
         return 1;
     }
-
     const uint32_t hidden = static_cast<uint32_t>(emb->dims[0]);
-    const uint32_t conv_out = static_cast<uint32_t>(wqkv->dims[1]);
-    const uint32_t inner = static_cast<uint32_t>(wo->dims[0]);
-    const uint32_t ffn = static_cast<uint32_t>(fg->dims[1]);
-    const uint32_t s = static_cast<uint32_t>(gn->dims[0]);
-    const uint32_t hv = static_cast<uint32_t>(wa->dims[1]);
-    if (conv_out < inner || (conv_out - inner) % (2 * s) != 0) {
-        std::fprintf(stderr, "velart: layer0: cannot derive head split\n");
-        return 1;
-    }
-    const uint32_t hk = (conv_out - inner) / (2 * s);
-    if (hidden != static_cast<uint32_t>(an->dims[0]) || inner != hv * s ||
-        static_cast<uint32_t>(cw->dims[1]) != conv_out || cw->dims[0] != 4 ||
-        da->dims[0] != hv || dt->dims[0] != hv || static_cast<uint32_t>(wo->dims[1]) != hidden) {
-        std::fprintf(stderr, "velart: layer0: inconsistent tensor shapes\n");
-        return 1;
-    }
-    if (static_cast<uint32_t>(wqkv->dims[0]) != hidden || static_cast<uint32_t>(wg->dims[0]) != hidden ||
-        static_cast<uint32_t>(wg->dims[1]) != inner) {
-        std::fprintf(stderr, "velart: layer0: projection shapes\n");
-        return 1;
-    }
+    const uint32_t vocab = static_cast<uint32_t>(emb->dims[1]);
+    uint32_t n_layer = 64;
+    if (const GgufKv* e = g.find_kv("qwen35.block_count")) n_layer = static_cast<uint32_t>(e->u);
     float eps = 1e-6f;
     if (const GgufKv* e = g.find_kv("qwen35.attention.layer_norm_rms_epsilon")) {
         if (e->kind == GgufKv::Kind::Float) eps = static_cast<float>(e->f);
     }
+    if (last_layer < 0 || last_layer >= static_cast<int>(n_layer))
+        last_layer = static_cast<int>(n_layer) - 1;
 
-    GdnDims gd;
-    gd.s = s;
-    gd.hk = hk;
-    gd.hv = hv;
+    // Вход каждого токена: embedding -> unfold. Живёт между слоями, T*hidden float.
+    std::vector<float> xs(tokens.size() * hidden);
+    const uint64_t emb_row = static_cast<uint64_t>(hidden) / kPtq1Group * kPtq1BlockBytes;
+    for (size_t t = 0; t < tokens.size(); ++t) {
+        const int token = tokens[t];
+        if (token < 0 || static_cast<uint64_t>(token) >= vocab) {
+            std::fprintf(stderr, "velart: token %d out of range\n", token);
+            return 1;
+        }
+        float* x = xs.data() + t * hidden;
+        ptq1_dequant(g.data(*emb) + static_cast<uint64_t>(token) * emb_row, hidden / kPtq1Group, x);
+        hadamard_unfold(x, hidden, hm);
+    }
 
-    const float* anw = reinterpret_cast<const float*>(g.data(*an));
-    const float* cwf = reinterpret_cast<const float*>(g.data(*cw));
-    const float* gnw = reinterpret_cast<const float*>(g.data(*gn));
-    const float* pnw = reinterpret_cast<const float*>(g.data(*pn));
-    const float* daw = reinterpret_cast<const float*>(g.data(*da));
-    const float* dtw = reinterpret_cast<const float*>(g.data(*dt));
-
-    std::vector<float> x(hidden), norm(hidden), attn(hidden), a(hidden);
-    std::vector<float> qkv(conv_out), raw(conv_out), sil(conv_out);
-    std::vector<float> alpha(hv), beta_in(hv), decay(hv), beta(hv);
-    std::vector<float> y(inner), ypre(inner), gatebuf(inner), final_out(inner), norm_o(inner), z(inner);
-    std::vector<float> linear(hidden), res(hidden), norm_r(hidden), attn_post(hidden), lout(hidden);
-    std::vector<float> fold_buf;
-    std::vector<float> gate(ffn), up(ffn), sw(ffn), down(hidden);
-    std::vector<float> state(static_cast<size_t>(hv) * s * s, 0.0f);
-    std::vector<float> hist(3 * static_cast<size_t>(conv_out), 0.0f);
-    std::vector<float> kv_scratch(s), delta_scratch(s);
+    Acc acc;
     std::vector<float> row;
     std::vector<int8_t> aq;
     std::vector<float> ad;
 
-    const uint64_t emb_row = static_cast<uint64_t>(hidden) / kPtq1Group * kPtq1BlockBytes;
+    for (int il = 0; il <= last_layer; ++il) {
+        const bool is_attn = g.find(tensor_name(il, "attn_q.weight")) != nullptr;
+        if (!is_attn) {
+            const GgufTensor* an = need(g, tensor_name(il, "attn_norm.weight"), 0, 1, err);
+            const GgufTensor* wqkv = need(g, tensor_name(il, "attn_qkv.weight"), 143, 2, err);
+            const GgufTensor* cw = need(g, tensor_name(il, "ssm_conv1d.weight"), 0, 2, err);
+            const GgufTensor* wa = need(g, tensor_name(il, "ssm_alpha.weight"), 0, 2, err);
+            const GgufTensor* wb = need(g, tensor_name(il, "ssm_beta.weight"), 0, 2, err);
+            const GgufTensor* da = need(g, tensor_name(il, "ssm_a"), 0, 1, err);
+            const GgufTensor* dt = need(g, tensor_name(il, "ssm_dt.bias"), 0, 1, err);
+            const GgufTensor* gn = need(g, tensor_name(il, "ssm_norm.weight"), 0, 1, err);
+            const GgufTensor* wg = need(g, tensor_name(il, "attn_gate.weight"), 143, 2, err);
+            const GgufTensor* wo = need(g, tensor_name(il, "ssm_out.weight"), 143, 2, err);
+            if (!an || !wqkv || !cw || !wa || !wb || !da || !dt || !gn || !wg || !wo) {
+                std::fprintf(stderr, "velart: layer %d: %s\n", il, err.c_str());
+                return 1;
+            }
+            const uint32_t conv_out = static_cast<uint32_t>(wqkv->dims[1]);
+            const uint32_t inner = static_cast<uint32_t>(wo->dims[0]);
+            const uint32_t ffn = static_cast<uint32_t>(g.find(tensor_name(il, "ffn_gate.weight"))->dims[1]);
+            const uint32_t s = static_cast<uint32_t>(gn->dims[0]);
+            const uint32_t hv = static_cast<uint32_t>(wa->dims[1]);
+            if (conv_out < inner || (conv_out - inner) % (2 * s) != 0) {
+                std::fprintf(stderr, "velart: layer %d: cannot derive head split\n", il);
+                return 1;
+            }
+            const uint32_t hk = (conv_out - inner) / (2 * s);
+            if (hidden != static_cast<uint32_t>(an->dims[0]) || inner != hv * s ||
+                static_cast<uint32_t>(cw->dims[1]) != conv_out || cw->dims[0] != 4 ||
+                da->dims[0] != hv || dt->dims[0] != hv ||
+                static_cast<uint32_t>(wo->dims[1]) != hidden ||
+                static_cast<uint32_t>(wqkv->dims[0]) != hidden ||
+                static_cast<uint32_t>(wg->dims[0]) != hidden ||
+                static_cast<uint32_t>(wg->dims[1]) != inner) {
+                std::fprintf(stderr, "velart: layer %d: inconsistent tensor shapes\n", il);
+                return 1;
+            }
+            std::printf("layer %d ssm conv %u inner %u ssm_s %u hk %u hv %u\n", il, conv_out, inner,
+                        s, hk, hv);
 
-    Acc acc;
-    for (size_t t = 0; t < tokens.size(); ++t) {
-        const int token = tokens[t];
-        if (token < 0 || static_cast<uint64_t>(token) >= emb->dims[1]) {
-            std::fprintf(stderr, "velart: token %d out of range\n", token);
+            GdnDims gd;
+            gd.s = s;
+            gd.hk = hk;
+            gd.hv = hv;
+
+            const float* anw = reinterpret_cast<const float*>(g.data(*an));
+            const float* cwf = reinterpret_cast<const float*>(g.data(*cw));
+            const float* gnw = reinterpret_cast<const float*>(g.data(*gn));
+            const float* daw = reinterpret_cast<const float*>(g.data(*da));
+            const float* dtw = reinterpret_cast<const float*>(g.data(*dt));
+
+            std::vector<float> norm(hidden), attn(hidden), a(hidden);
+            std::vector<float> qkv(conv_out), raw(conv_out), sil(conv_out);
+            std::vector<float> alpha(hv), beta_in(hv), decay(hv), beta(hv);
+            std::vector<float> y(inner), ypre(inner), gatebuf(inner), final_out(inner), norm_o(inner);
+            std::vector<float> z(inner), linear(hidden), res(hidden), lout(hidden);
+            std::vector<float> gate(ffn), up(ffn), sw(ffn), down(hidden);
+            std::vector<float> state(static_cast<size_t>(hv) * s * s, 0.0f);
+            std::vector<float> hist(3 * static_cast<size_t>(conv_out), 0.0f);
+            std::vector<float> kv_scratch(s), delta_scratch(s);
+            FfnBuf fb;
+            fb.norm_r.resize(hidden);
+            fb.attn_post.resize(hidden);
+            fb.fold.resize(std::max(hidden, ffn));
+            fb.gate.resize(ffn);
+            fb.up.resize(ffn);
+            fb.sw.resize(ffn);
+            fb.down.resize(hidden);
+
+            for (size_t t = 0; t < tokens.size(); ++t) {
+                float* x = xs.data() + t * hidden;
+                const float rstd = rms_scale(x, hidden, eps);
+                for (uint32_t i = 0; i < hidden; ++i) {
+                    norm[i] = x[i] * rstd;
+                    attn[i] = norm[i] * anw[i];
+                }
+                acc.add(node_name("norm", il), norm.data(), hidden, t);
+                acc.add(node_name("attn_norm", il), attn.data(), hidden, t);
+                a = attn;
+                hadamard_fold(a.data(), hidden, hm);
+
+                matvec_q8(g, *wqkv, hidden, conv_out, a.data(), qkv.data(), row, aq, ad);
+                acc.add(node_name("qkv_q8", il), qkv.data(), conv_out, t);
+
+                // SSM_CONV: depthwise k=4, tap 3 — текущий токен, taps 0..2 — история.
+                for (uint32_t c = 0; c < conv_out; ++c) {
+                    const float v = cwf[4u * c] * hist[c] + cwf[4u * c + 1] * hist[conv_out + c] +
+                                    cwf[4u * c + 2] * hist[2 * conv_out + c] + cwf[4u * c + 3] * qkv[c];
+                    raw[c] = v;
+                    sil[c] = silu(v);
+                }
+                acc.add(node_name("conv_raw", il), raw.data(), conv_out, t);
+                acc.add(node_name("conv_silu", il), sil.data(), conv_out, t);
+                std::memcpy(hist.data(), hist.data() + conv_out,
+                            2 * static_cast<size_t>(conv_out) * sizeof(float));
+                std::memcpy(hist.data() + 2 * static_cast<size_t>(conv_out), qkv.data(),
+                            static_cast<size_t>(conv_out) * sizeof(float));
+
+                // L2 по каждой голове q и k (2*hk групп по s).
+                for (uint32_t r = 0; r < 2 * hk; ++r) {
+                    float* p = sil.data() + static_cast<size_t>(r) * s;
+                    double ss = 0.0;
+                    for (uint32_t i = 0; i < s; ++i) ss += static_cast<double>(p[i]) * p[i];
+                    const float k = 1.0f / std::sqrt(static_cast<float>(ss) + 1e-6f);
+                    for (uint32_t i = 0; i < s; ++i) p[i] *= k;
+                }
+
+                matvec_f32(g, *wa, hidden, hv, attn.data(), alpha.data());
+                matvec_f32(g, *wb, hidden, hv, attn.data(), beta_in.data());
+                for (uint32_t h = 0; h < hv; ++h) {
+                    decay[h] = std::exp(softplus(alpha[h] + dtw[h]) * daw[h]);
+                    beta[h] = sigmoid(beta_in[h]);
+                }
+
+                const float* qp = sil.data();
+                const float* kp = sil.data() + static_cast<size_t>(hk) * s;
+                const float* vp = sil.data() + 2 * static_cast<size_t>(hk) * s;
+                gdn_step(state.data(), gd, qp, kp, vp, decay.data(), beta.data(), y.data(),
+                         kv_scratch.data(), delta_scratch.data());
+
+                matvec_q8(g, *wg, hidden, inner, a.data(), z.data(), row, aq, ad);
+
+                // RMS+gamma+SiLU(z) в порядке голов движка (h = khead + hk*vperk), затем
+                // единственная перестановка h -> 3*khead+vperk для folded-веса ssm_out.
+                for (uint32_t h = 0; h < hv; ++h) {
+                    const uint32_t oh = 3 * (h % hk) + h / hk;
+                    const float* yh = y.data() + static_cast<size_t>(h) * s;
+                    const float r = rms_scale(yh, s, eps);
+                    float* no = norm_o.data() + static_cast<size_t>(h) * s;
+                    float* gb = gatebuf.data() + static_cast<size_t>(h) * s;
+                    float* yp = ypre.data() + static_cast<size_t>(h) * s;
+                    float* fo = final_out.data() + static_cast<size_t>(oh) * s;
+                    for (uint32_t j = 0; j < s; ++j) {
+                        const float nrm = yh[j] * r;
+                        const float zc = z[static_cast<size_t>(h) * s + j];
+                        no[j] = nrm;
+                        gb[j] = nrm * gnw[j];
+                        yp[j] = gb[j] * (zc * sigmoid(zc));
+                        fo[j] = yp[j];
+                    }
+                }
+                hadamard_fold(final_out.data(), inner, hm);
+                matvec_q8(g, *wo, inner, hidden, final_out.data(), linear.data(), row, aq, ad);
+                for (uint32_t i = 0; i < hidden; ++i) res[i] = x[i] + linear[i];
+
+                acc.add(node_name("qk_l2", il), sil.data(), 2 * static_cast<size_t>(hk) * s, t);
+                acc.add(node_name("alpha", il), alpha.data(), hv, t);
+                acc.add(node_name("beta", il), beta_in.data(), hv, t);
+                acc.add(node_name("z", il), z.data(), inner, t);
+                acc.add(node_name("attn_output", il), y.data(), inner, t);
+                acc.add(node_name("norm_o", il), norm_o.data(), inner, t);
+                acc.add(node_name("gate", il), gatebuf.data(), inner, t);
+                acc.add(node_name("y", il), ypre.data(), inner, t);
+                acc.add(node_name("final_output", il), ypre.data(), inner, t);
+                acc.add(node_name("linear_attn_out", il), linear.data(), hidden, t);
+
+                ffn_block(g, hm, il, eps, hidden, ffn, res.data(), lout.data(), fb, row, aq, ad, acc, t);
+                std::memcpy(x, lout.data(), hidden * sizeof(float));
+            }
+            continue;
+        }
+
+        // Full attention: fused QG 5120->12288 (256 q + 256 gate на голову), K/V 5120->1024.
+        const GgufTensor* an = need(g, tensor_name(il, "attn_norm.weight"), 0, 1, err);
+        const GgufTensor* wq = need(g, tensor_name(il, "attn_q.weight"), 143, 2, err);
+        const GgufTensor* wk = need(g, tensor_name(il, "attn_k.weight"), 143, 2, err);
+        const GgufTensor* wv = need(g, tensor_name(il, "attn_v.weight"), 143, 2, err);
+        const GgufTensor* qn = need(g, tensor_name(il, "attn_q_norm.weight"), 0, 1, err);
+        const GgufTensor* kn = need(g, tensor_name(il, "attn_k_norm.weight"), 0, 1, err);
+        const GgufTensor* wo = need(g, tensor_name(il, "attn_output.weight"), 143, 2, err);
+        const GgufTensor* fg = need(g, tensor_name(il, "ffn_gate.weight"), 143, 2, err);
+        if (!an || !wq || !wk || !wv || !qn || !kn || !wo || !fg) {
+            std::fprintf(stderr, "velart: layer %d: %s\n", il, err.c_str());
             return 1;
         }
-        ptq1_dequant(g.data(*emb) + static_cast<uint64_t>(token) * emb_row, hidden / kPtq1Group,
-                     x.data());
-        hadamard_unfold(x.data(), hidden, hm);
-
-        const float rstd = rms_scale(x.data(), hidden, eps);
-        for (uint32_t i = 0; i < hidden; ++i) {
-            norm[i] = x[i] * rstd;
-            attn[i] = norm[i] * anw[i];
+        const uint32_t head = static_cast<uint32_t>(qn->dims[0]);
+        const uint32_t q_out = static_cast<uint32_t>(wq->dims[1]);
+        const uint32_t kv_out = static_cast<uint32_t>(wk->dims[1]);
+        const uint32_t ffn = static_cast<uint32_t>(fg->dims[1]);
+        if (q_out % (2 * head) != 0 || kv_out % head != 0) {
+            std::fprintf(stderr, "velart: layer %d: bad head split\n", il);
+            return 1;
         }
-        a = attn;
-        hadamard_fold(a.data(), hidden, hm);
-
-        matvec_q8(g, *wqkv, hidden, conv_out, a.data(), qkv.data(), row, aq, ad);
-        acc.add("qkv-0q8", qkv.data(), conv_out, t);
-
-        // SSM_CONV: depthwise k=4, tap 3 — текущий токен, taps 0..2 — история.
-        for (uint32_t c = 0; c < conv_out; ++c) {
-            float v = cwf[4u * c] * hist[c] + cwf[4u * c + 1] * hist[conv_out + c] +
-                      cwf[4u * c + 2] * hist[2 * conv_out + c] + cwf[4u * c + 3] * qkv[c];
-            raw[c] = v;
-            sil[c] = silu(v);
+        const uint32_t n_head = q_out / (2 * head);
+        const uint32_t n_kv = kv_out / head;
+        if (n_head % n_kv != 0) {
+            std::fprintf(stderr, "velart: layer %d: n_head %u not divisible by n_kv %u\n", il, n_head,
+                         n_kv);
+            return 1;
         }
-        acc.add("conv_raw-0", raw.data(), conv_out, t);
-        acc.add("conv_silu-0", sil.data(), conv_out, t);
-        std::memcpy(hist.data(), hist.data() + conv_out, 2 * static_cast<size_t>(conv_out) * sizeof(float));
-        std::memcpy(hist.data() + 2 * static_cast<size_t>(conv_out), qkv.data(),
-                    static_cast<size_t>(conv_out) * sizeof(float));
-
-        // L2 по каждой голове q и k (2*hk групп по s).
-        for (uint32_t r = 0; r < 2 * hk; ++r) {
-            float* p = sil.data() + static_cast<size_t>(r) * s;
-            double ss = 0.0;
-            for (uint32_t i = 0; i < s; ++i) ss += static_cast<double>(p[i]) * p[i];
-            const float k = 1.0f / std::sqrt(static_cast<float>(ss) + 1e-6f);
-            for (uint32_t i = 0; i < s; ++i) p[i] *= k;
+        uint32_t n_rot = 64;
+        if (const GgufKv* e = g.find_kv("qwen35.rope.dimension_count"))
+            n_rot = static_cast<uint32_t>(e->u);
+        else if (const GgufKv* e = g.find_kv("qwen35.rope.dimension_sections")) {
+            uint32_t sum = 0;
+            for (uint64_t v : e->ints) sum += static_cast<uint32_t>(v);
+            if (sum > 0) n_rot = sum;
         }
+        float rope_base = 1e7f;
+        if (const GgufKv* e = g.find_kv("qwen35.rope.freq_base")) rope_base = static_cast<float>(e->f);
+        if (n_rot > head) n_rot = head;
+        std::printf("layer %d attn heads %u kv %u head %u n_rot %u base %.0e\n", il, n_head, n_kv,
+                    head, n_rot, rope_base);
 
-        matvec_f32(g, *wa, hidden, hv, attn.data(), alpha.data());
-        matvec_f32(g, *wb, hidden, hv, attn.data(), beta_in.data());
-        for (uint32_t h = 0; h < hv; ++h) {
-            decay[h] = std::exp(softplus(alpha[h] + dtw[h]) * daw[h]);
-            beta[h] = sigmoid(beta_in[h]);
-        }
+        const float* anw = reinterpret_cast<const float*>(g.data(*an));
+        const float* qnw = reinterpret_cast<const float*>(g.data(*qn));
+        const float* knw = reinterpret_cast<const float*>(g.data(*kn));
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head));
 
-        const float* qp = sil.data();
-        const float* kp = sil.data() + static_cast<size_t>(hk) * s;
-        const float* vp = sil.data() + 2 * static_cast<size_t>(hk) * s;
-        gdn_step(state.data(), gd, qp, kp, vp, decay.data(), beta.data(), y.data(),
-                 kv_scratch.data(), delta_scratch.data());
+        std::vector<float> norm(hidden), attn(hidden), a(hidden);
+        std::vector<float> qg(q_out), kbuf(kv_out), vbuf(kv_out);
+        std::vector<float> qh(static_cast<size_t>(n_head) * head);
+        std::vector<float> obuf(static_cast<size_t>(n_head) * head);
+        std::vector<float> scores(tokens.size());
+        std::vector<float> res(hidden), lout(hidden);
+        std::vector<float> kcache(static_cast<size_t>(n_kv) * tokens.size() * head);
+        std::vector<float> vcache(static_cast<size_t>(n_kv) * tokens.size() * head);
+        FfnBuf fb;
+        fb.norm_r.resize(hidden);
+        fb.attn_post.resize(hidden);
+        fb.fold.resize(std::max(hidden, ffn));
+        fb.gate.resize(ffn);
+        fb.up.resize(ffn);
+        fb.sw.resize(ffn);
+        fb.down.resize(hidden);
 
-        matvec_q8(g, *wg, hidden, inner, a.data(), z.data(), row, aq, ad);
-
-        // RMS+gamma+sigmoid(z) в порядке голов движка (h = khead + hk*vperk), затем
-        // единственная перестановка h -> 3*khead+vperk для folded-веса ssm_out.
-        for (uint32_t h = 0; h < hv; ++h) {
-            const uint32_t oh = 3 * (h % hk) + h / hk;
-            const float* yh = y.data() + static_cast<size_t>(h) * s;
-            const float r = rms_scale(yh, s, eps);
-            float* no = norm_o.data() + static_cast<size_t>(h) * s;
-            float* gb = gatebuf.data() + static_cast<size_t>(h) * s;
-            float* yp = ypre.data() + static_cast<size_t>(h) * s;
-            float* fo = final_out.data() + static_cast<size_t>(oh) * s;
-            for (uint32_t j = 0; j < s; ++j) {
-                const float nrm = yh[j] * r;
-                const float zc = z[static_cast<size_t>(h) * s + j];
-                no[j] = nrm;
-                gb[j] = nrm * gnw[j];
-                yp[j] = gb[j] * (zc * sigmoid(zc));
-                fo[j] = yp[j];
+        for (size_t t = 0; t < tokens.size(); ++t) {
+            float* x = xs.data() + t * hidden;
+            const float rstd = rms_scale(x, hidden, eps);
+            for (uint32_t i = 0; i < hidden; ++i) {
+                norm[i] = x[i] * rstd;
+                attn[i] = norm[i] * anw[i];
             }
+            acc.add(node_name("norm", il), norm.data(), hidden, t);
+            acc.add(node_name("attn_norm", il), attn.data(), hidden, t);
+            a = attn;
+            hadamard_fold(a.data(), hidden, hm);
+
+            matvec_q8(g, *wq, hidden, q_out, a.data(), qg.data(), row, aq, ad);
+            matvec_q8(g, *wk, hidden, kv_out, a.data(), kbuf.data(), row, aq, ad);
+            matvec_q8(g, *wv, hidden, kv_out, a.data(), vbuf.data(), row, aq, ad);
+            acc.add(node_name("qg", il), qg.data(), q_out, t);
+            acc.add(node_name("k_proj", il), kbuf.data(), kv_out, t);
+            acc.add(node_name("v_proj", il), vbuf.data(), kv_out, t);
+
+            // q и гейт чередуются по головам: [q 256][gate 256] на голову.
+            for (uint32_t h = 0; h < n_head; ++h) {
+                std::memcpy(qh.data() + static_cast<size_t>(h) * head,
+                            qg.data() + static_cast<size_t>(h) * 2 * head, head * sizeof(float));
+            }
+            for (uint32_t h = 0; h < n_head; ++h) {
+                float* p = qh.data() + static_cast<size_t>(h) * head;
+                const float r = rms_scale(p, head, eps);
+                for (uint32_t i = 0; i < head; ++i) p[i] *= r * qnw[i];
+            }
+            acc.add(node_name("q_normed", il), qh.data(), q_out / 2, t);
+            for (uint32_t h = 0; h < n_kv; ++h) {
+                float* p = kbuf.data() + static_cast<size_t>(h) * head;
+                const float r = rms_scale(p, head, eps);
+                for (uint32_t i = 0; i < head; ++i) p[i] *= r * knw[i];
+            }
+            acc.add(node_name("k_normed", il), kbuf.data(), kv_out, t);
+
+            for (uint32_t h = 0; h < n_head; ++h)
+                apply_rope(qh.data() + static_cast<size_t>(h) * head, n_rot,
+                           static_cast<uint32_t>(t), rope_base);
+            for (uint32_t h = 0; h < n_kv; ++h)
+                apply_rope(kbuf.data() + static_cast<size_t>(h) * head, n_rot,
+                           static_cast<uint32_t>(t), rope_base);
+            acc.add(node_name("q_rope", il), qh.data(), q_out / 2, t);
+            acc.add(node_name("k_rope", il), kbuf.data(), kv_out, t);
+
+            // KV-кэш движка f16: паритет считает по округлённым k/v.
+            for (uint32_t h = 0; h < n_kv; ++h) {
+                float* kd = kcache.data() + (static_cast<size_t>(h) * tokens.size() + t) * head;
+                float* vd = vcache.data() + (static_cast<size_t>(h) * tokens.size() + t) * head;
+                for (uint32_t i = 0; i < head; ++i) {
+                    kd[i] = round_f16(kbuf[static_cast<size_t>(h) * head + i]);
+                    vd[i] = round_f16(vbuf[static_cast<size_t>(h) * head + i]);
+                }
+            }
+
+            const uint32_t group = n_head / n_kv;
+            for (uint32_t h = 0; h < n_head; ++h) {
+                const uint32_t kh = h / group;
+                const float* qp = qh.data() + static_cast<size_t>(h) * head;
+                float maxs = -INFINITY;
+                // Ядро flash-attention движка берёт q и k в f16 (классический путь CUDA и CPU),
+                // v — из f16-кэша. Это свойство их ядра, а не модели: без округления q
+                // суммы расходятся на 0.1% (проверено, layer 7).
+                for (size_t j = 0; j <= t; ++j) {
+                    const float* kp = kcache.data() + (static_cast<size_t>(kh) * tokens.size() + j) * head;
+                    float s = 0.0f;
+                    for (uint32_t i = 0; i < head; ++i) s += round_f16(qp[i]) * kp[i];
+                    s *= scale;
+                    scores[j] = s;
+                    maxs = std::max(maxs, s);
+                }
+                float sum = 0.0f;
+                for (size_t j = 0; j <= t; ++j) {
+                    scores[j] = std::exp(scores[j] - maxs);
+                    sum += scores[j];
+                }
+                float* op = obuf.data() + static_cast<size_t>(h) * head;
+                std::memset(op, 0, head * sizeof(float));
+                for (size_t j = 0; j <= t; ++j) {
+                    const float p = scores[j] / sum;
+                    const float* vp = vcache.data() + (static_cast<size_t>(kh) * tokens.size() + j) * head;
+                    for (uint32_t i = 0; i < head; ++i) op[i] += p * vp[i];
+                }
+            }
+            acc.add(node_name("attn_pregate", il), obuf.data(), static_cast<size_t>(n_head) * head, t);
+
+            // Гейт выхода — sigmoid (в SSM-слоях SiLU).
+            for (uint32_t h = 0; h < n_head; ++h) {
+                float* op = obuf.data() + static_cast<size_t>(h) * head;
+                const float* gp = qg.data() + static_cast<size_t>(h) * 2 * head + head;
+                for (uint32_t i = 0; i < head; ++i) op[i] *= sigmoid(gp[i]);
+            }
+            acc.add(node_name("attn_gated", il), obuf.data(), static_cast<size_t>(n_head) * head, t);
+
+            hadamard_fold(obuf.data(), n_head * head, hm);
+            std::vector<float> lin(hidden);
+            matvec_q8(g, *wo, n_head * head, hidden, obuf.data(), lin.data(), row, aq, ad);
+            for (uint32_t i = 0; i < hidden; ++i) res[i] = x[i] + lin[i];
+            acc.add(node_name("attn_output", il), lin.data(), hidden, t);
+
+            ffn_block(g, hm, il, eps, hidden, ffn, res.data(), lout.data(), fb, row, aq, ad, acc, t);
+            std::memcpy(x, lout.data(), hidden * sizeof(float));
         }
-        hadamard_fold(final_out.data(), inner, hm);
-        matvec_q8(g, *wo, inner, hidden, final_out.data(), linear.data(), row, aq, ad);
-        for (uint32_t i = 0; i < hidden; ++i) res[i] = x[i] + linear[i];
-
-        const float r2 = rms_scale(res.data(), hidden, eps);
-        for (uint32_t i = 0; i < hidden; ++i) {
-            norm_r[i] = res[i] * r2;
-            attn_post[i] = norm_r[i] * pnw[i];
-        }
-        fold_buf = attn_post;
-        hadamard_fold(fold_buf.data(), hidden, hm);
-        matvec_q8(g, *fg, hidden, ffn, fold_buf.data(), gate.data(), row, aq, ad);
-        matvec_q8(g, *fu, hidden, ffn, fold_buf.data(), up.data(), row, aq, ad);
-        for (uint32_t i = 0; i < ffn; ++i) sw[i] = gate[i] * sigmoid(gate[i]) * up[i];
-        fold_buf.assign(sw.begin(), sw.end());
-        hadamard_fold(fold_buf.data(), ffn, hm);
-        matvec_q8(g, *fd, ffn, hidden, fold_buf.data(), down.data(), row, aq, ad);
-
-        for (uint32_t i = 0; i < hidden; ++i) lout[i] = res[i] + down[i];
-
-        acc.add("qk_l2-0", sil.data(), 2 * static_cast<size_t>(hk) * s, t);
-        acc.add("alpha-0", alpha.data(), hv, t);
-        acc.add("beta-0", beta_in.data(), hv, t);
-        acc.add("z-0", z.data(), inner, t);
-        acc.add("attn_output-0", y.data(), inner, t);
-        acc.add("norm_o-0", norm_o.data(), inner, t);
-        acc.add("gate-0", gatebuf.data(), inner, t);
-        acc.add("y-0", ypre.data(), inner, t);
-        acc.add("final_output-0", ypre.data(), inner, t);
-        acc.add("linear_attn_out-0", linear.data(), hidden, t);
-        acc.add("attn_residual-0", res.data(), hidden, t);
-        acc.add("norm_r-0", norm_r.data(), hidden, t);
-        acc.add("attn_post_norm-0", attn_post.data(), hidden, t);
-        acc.add("ffn_gate-0", gate.data(), ffn, t);
-        acc.add("ffn_up-0", up.data(), ffn, t);
-        acc.add("ffn_swiglu-0", sw.data(), ffn, t);
-        acc.add("l_out-0", lout.data(), hidden, t);
     }
 
-    std::printf("tokens %zu hidden %u conv %u inner %u ssm_s %u hk %u hv %u eps %.1e\n",
-                tokens.size(), hidden, conv_out, inner, s, hk, hv, eps);
+    std::printf("tokens %zu hidden %u layers 0..%d eps %.1e\n", tokens.size(), hidden, last_layer, eps);
     print_acc(acc);
     g.close();
     return 0;

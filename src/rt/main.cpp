@@ -31,7 +31,7 @@ void usage() {
                  "  velart hadamard     FILE\n"
                  "  velart gguf-dump    FILE --tensor NAME --blocks N --out PATH\n"
                  "  velart embd         FILE --token N [--out PATH]\n"
-                 "  velart layer0       FILE --token N | --tokens N,M,...\n");
+                 "  velart layers       FILE --tokens N,M [--last L]\n");
 }
 
 std::string human(uint64_t bytes) {
@@ -597,12 +597,15 @@ int main(int argc, char** argv) {
         }
         return cmd_inspect(argv[2]);
     }
-    if (cmd == "layer0") {
+    if (cmd == "layers") {
         const char* file = nullptr;
+        int last = 0;
         std::vector<int> tokens;
         for (int k = 2; k < argc; ++k) {
             const std::string f = argv[k];
-            if ((f == "--token" || f == "--tokens") && k + 1 < argc) {
+            if (f == "--last" && k + 1 < argc) {
+                last = std::atoi(argv[++k]);
+            } else if ((f == "--token" || f == "--tokens") && k + 1 < argc) {
                 const char* list = argv[++k];
                 while (*list) {
                     char* endp = nullptr;
@@ -625,7 +628,7 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
-        return layer0_forward(file, tokens);
+        return layers_forward(file, tokens, last);
     }
     if (cmd == "embd") {
         const char* file = nullptr;

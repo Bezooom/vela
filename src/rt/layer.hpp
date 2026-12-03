@@ -1,12 +1,13 @@
-// S5: forward слоя 0 Bonsai (Gated DeltaNet + FFN) на хосте, FP32 + Q8-путь проекций.
+// S5: forward слоёв Bonsai (Gated DeltaNet и full attention) на хосте, FP32 + Q8-путь проекций.
 #pragma once
 
 #include <vector>
 
 namespace vela::rt {
 
-// Печатает узлы слоя 0 теми же именами, что llama-eval-callback, и суммы по всем токенам.
-// Токены идут последовательно: состояние GDN и история свёртки переносятся.
-int layer0_forward(const char* path, const std::vector<int>& tokens);
+// Прогоняет слои 0..last_layer последовательно по токенам и печатает узлы теми же именами,
+// что llama-eval-callback, с суффиксом -<слой>. Токены идут последовательно: состояние GDN,
+// история свёртки и KV-кэш внимания переносятся между токенами.
+int layers_forward(const char* path, const std::vector<int>& tokens, int last_layer);
 
 }  // namespace vela::rt

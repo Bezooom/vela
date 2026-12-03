@@ -17,7 +17,7 @@ for prompt in "$@"; do
   list=$(printf '%s\n' "$ids" | paste -sd, -)
   log=$(mktemp); trap 'rm -f "$log"' EXIT
   "$PRISM/llama-eval-callback" -m "$MODEL" -p "$prompt" -n 1 -c 128 -v > "$log" 2>&1
-  ours=$("$VELART" layer0 "$MODEL" --tokens "$list")
+  ours=$("$VELART" layers "$MODEL" --tokens "$list" --last 0)
   python3 - "$log" "$list" "$prompt" "$ours" <<'PY'
 import re, sys
 log, toks, prompt, ours = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -54,7 +54,7 @@ def mine(name):
 checks = [
     ('node_41', 'alpha-0', 0.002),
     ('node_44', 'beta-0', 0.002),
-    ('node_23', 'qkv-0q8', 0.002),
+    ('node_23', 'qkv_q8-0', 0.002),
     ('conv_output_silu-0', 'conv_silu-0', 0.005),
     ('qk_conv_l2-0', 'qk_l2-0', 0.01),
     ('conv_output_raw-0', 'conv_raw-0', 0.005),
