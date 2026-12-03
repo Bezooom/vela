@@ -1,6 +1,7 @@
 // S6: инварианты арены рекуррентного состояния агента.
 // Проверяем то, что в llama.cpp #31669 потерялось при find_slot: владелец, точка коммита,
 // окно отката и голова журнала едут со страницей; журнал живёт и умирает вместе с ней.
+#include <rt/gdn.hpp>
 #include <rt/kv_arena.hpp>
 
 #include <cstdint>
@@ -35,13 +36,15 @@ void fill(uint8_t* p, size_t n, uint8_t seed) {
 }  // namespace
 
 int main() {
-    // 1. Раскладка страницы: 4 МиБ, занято не меньше 78%.
+    // 1. Раскладка страницы: 4 МиБ, состояние, история и её копия на коммите — 82%.
     {
-        const uint32_t used = kArenaHeaderBytes + kArenaStateBytes + kArenaHistBytes;
+        const uint32_t used = kArenaHeaderBytes + kArenaStateBytes + 2 * kArenaHistBytes;
         CHECK(used <= kArenaPageBytes);
         const double ratio = static_cast<double>(used) / kArenaPageBytes;
-        CHECK(ratio >= 0.78 && ratio <= 0.80);
+        CHECK(ratio >= 0.82 && ratio <= 0.83);
         CHECK(sizeof(ArenaHeader) <= kArenaHeaderBytes);
+        // 48 страниц на агента: 48 * 4 МиБ адресов, из них 82% заняты.
+        CHECK(static_cast<uint64_t>(48) * kArenaPageBytes == 48ull * 4 * 1024 * 1024);
     }
 
     KvArena a(3, kState, kHist, kR, kJb);
@@ -169,8 +172,108 @@ int main() {
             }
     }
 
+    // 8. Снимок истории на коммите: переезжает со страницей и восстанавливается.
+    {
+        KvArena f(2, kState, kHist, kR, kJb);
+        const int s = f.alloc(9, 1, 0);
+        CHECK(s == 0);
+        fill(f.hist(s), kHist, 0x40);
+        std::vector<uint8_t> snapshot(kHist);
+        std::memcpy(snapshot.data(), f.hist(s), kHist);
+        CHECK(f.commit(s, 3, 0));
+        fill(f.hist(s), kHist, 0x99);            // черновик испортил историю
+        CHECK(f.restore_hist(s));
+        CHECK(std::memcmp(f.hist(s), snapshot.data(), kHist) == 0);
+        fill(f.hist(s), kHist, 0x99);
+        CHECK(f.remap(s, 1));                    // копия едет вместе со страницей
+        CHECK(f.restore_hist(1));
+        CHECK(std::memcmp(f.hist(1), snapshot.data(), kHist) == 0);
+    }
+
+    // 9. Откат реплеем: m принятых токенов дают состояние, побитово равное прогону без
+    //    черновика. Журнал хранит k, v, decay и beta; свёртка в GDN не участвует.
+    {
+        constexpr uint32_t S = 4, HK = 1, HV = 2;
+        constexpr uint32_t kStateFloats = HV * S * S;
+        constexpr uint32_t kQkFloats = HK * S;
+        constexpr uint32_t kVFloats = HV * S;
+        constexpr uint32_t kGbFloats = 2 * HV;
+        constexpr uint32_t kTokenFloats = kQkFloats + kVFloats + kGbFloats;
+        static_assert(kTokenFloats * sizeof(float) <= kJb, "journal token must fit");
+
+        GdnDims gd;
+        gd.s = S;
+        gd.hk = HK;
+        gd.hv = HV;
+
+        constexpr int T = 11;
+        constexpr int G = 2;  // коммит после двух токенов
+        struct In {
+            float q[kQkFloats], k[kQkFloats], v[kVFloats], gb[kGbFloats];
+        };
+        std::vector<In> in(T);
+        uint64_t seed = 777;
+        auto rnd = [&]() {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            return static_cast<float>((seed >> 33) % 2001) / 1000.0f - 1.0f;
+        };
+        for (auto& t : in) {
+            for (float& x : t.q) x = rnd();
+            for (float& x : t.k) x = rnd();
+            for (float& x : t.v) x = rnd();
+            for (uint32_t h = 0; h < HV; ++h) {
+                t.gb[h] = 0.9f + 0.05f * h;            // decay < 1
+                t.gb[HV + h] = 0.5f + 0.1f * h;        // beta
+            }
+        }
+
+        // Эталон: прогон без черновика, состояние после каждого токена.
+        std::vector<std::vector<float>> ref(T);
+        std::vector<float> st(kStateFloats, 0.0f);
+        std::vector<float> out(kVFloats), kv_scratch(S), delta_scratch(S);
+        for (int t = 0; t < T; ++t) {
+            gdn_step(st.data(), gd, in[t].q, in[t].k, in[t].v, in[t].gb, in[t].gb + HV,
+                     out.data(), kv_scratch.data(), delta_scratch.data());
+            ref[t] = st;
+        }
+
+        KvArena h(4, kState, kHist, 8, kJb);
+        const int s1 = h.alloc(1, 0, 0);   // агент 1, слой 0
+        const int s2 = h.alloc(2, 3, 0);   // агент 2, слой 3 — чередование слоёв
+        CHECK(s1 >= 0 && s2 >= 0);
+
+        float* state1 = reinterpret_cast<float*>(h.state(s1));
+        float* state2 = reinterpret_cast<float*>(h.state(s2));
+        for (int m : {1, 3, 7}) {
+            CHECK(m <= static_cast<int>(h.replay_tokens()));
+            for (int slot : {s1, s2}) {
+                float* state = slot == s1 ? state1 : state2;
+                std::memcpy(state, ref[G].data(), kStateFloats * sizeof(float));
+                CHECK(h.commit(slot, 1, 0));
+                for (int i = 0; i < m; ++i) {
+                    CHECK(h.append(slot));
+                    float* e = reinterpret_cast<float*>(h.journal(slot)) + i * kTokenFloats;
+                    std::memcpy(e, in[G + 1 + i].k, kQkFloats * sizeof(float));
+                    std::memcpy(e + kQkFloats, in[G + 1 + i].v, kVFloats * sizeof(float));
+                    std::memcpy(e + kQkFloats + kVFloats, in[G + 1 + i].gb, kGbFloats * sizeof(float));
+                }
+                // Приняли m токенов: состояние от коммита, история из копии, затем реплей.
+                std::memcpy(state, ref[G].data(), kStateFloats * sizeof(float));
+                CHECK(h.restore_hist(slot));
+                for (int i = 0; i < m; ++i) {
+                    const float* e = reinterpret_cast<const float*>(h.journal(slot)) + i * kTokenFloats;
+                    gdn_step(state, gd, in[G + 1 + i].q, e, e + kQkFloats, e + kQkFloats + kVFloats,
+                             e + kQkFloats + kVFloats + HV, out.data(), kv_scratch.data(),
+                             delta_scratch.data());
+                }
+                const std::vector<float> expect = ref[G + m];
+                CHECK(std::memcmp(state, expect.data(), kStateFloats * sizeof(float)) == 0);
+            }
+        }
+    }
+
     if (failures == 0) {
-        std::printf("OK: kv arena: layout, eviction, remap, commit/rollback, two agents\n");
+        std::printf("OK: kv arena: layout, eviction, remap, commit/rollback, replay, two agents\n");
         return 0;
     }
     std::printf("FAILED: %d checks\n", failures);

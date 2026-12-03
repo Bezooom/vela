@@ -1,9 +1,10 @@
 // S6: арена рекуррентного состояния агента (Gated DeltaNet + история свёртки).
 //
-// Страница 4 МиБ: заголовок 64 КиБ, состояние 3,0 МиБ, история свёртки 120 КиБ — занято 78%.
-// Заголовок лежит в самой странице: владелец, точка коммита, окно отката и голова журнала
-// едут вместе с ней при переезде слота, а не хранятся в боковой таблице. В llama.cpp #31669
-// потеря этих полей при `find_slot` давала молчаливо неверные логиты.
+// Страница 4 МиБ: заголовок 64 КиБ, состояние 3,0 МиБ, история свёртки 120 КиБ и её копия
+// на точке коммита ещё 120 КиБ — занято 82%. Заголовок лежит в самой странице: владелец,
+// точка коммита, окно отката и голова журнала едут вместе с ней при переезде слота, а не
+// хранятся в боковой таблице. В llama.cpp #31669 потеря этих полей при `find_slot` давала
+// молчаливо неверные логиты.
 //
 // Журнал входов реплея — отдельная память на слот, но её жизнь связана со страницей:
 // вытеснение состояния освобождает и журнал, обратного «журнал без состояния» не бывает.
@@ -91,6 +92,9 @@ public:
     uint8_t* page(int slot);
     uint8_t* state(int slot);
     uint8_t* hist(int slot);
+    uint8_t* hist_commit(int slot);
+    // Восстанавливает историю из копии на точке коммита (перед реплеем принятых токенов).
+    bool restore_hist(int slot);
     ArenaHeader* header(int slot);
     const ArenaHeader* header(int slot) const;
     // nullptr, если журнал невалиден (нет точки или страница освобождена).
@@ -121,7 +125,7 @@ inline KvArena::KvArena(uint32_t slots, uint32_t state_bytes, uint32_t hist_byte
     if (jtotal) {
         if (::posix_memalign(reinterpret_cast<void**>(&journal_), 64, jtotal) != 0) journal_ = nullptr;
     }
-    if (base_ && (state_bytes_ + hist_bytes_ + kArenaHeaderBytes > kArenaPageBytes)) {
+    if (base_ && (state_bytes_ + 2ull * hist_bytes_ + kArenaHeaderBytes > kArenaPageBytes)) {
         std::free(base_);
         base_ = nullptr;
     }
@@ -162,6 +166,18 @@ inline uint8_t* KvArena::state(int slot) {
 inline uint8_t* KvArena::hist(int slot) {
     uint8_t* s = state(slot);
     return s ? s + state_bytes_ : nullptr;
+}
+
+inline uint8_t* KvArena::hist_commit(int slot) {
+    uint8_t* h = hist(slot);
+    return h ? h + hist_bytes_ : nullptr;
+}
+
+inline bool KvArena::restore_hist(int slot) {
+    const ArenaHeader* h = header(slot);
+    if (!h || h->owner == kOwnerNone || !(h->flags & kFlagCommit)) return false;
+    std::memcpy(hist(slot), hist_commit(slot), hist_bytes_);
+    return true;
 }
 
 inline uint8_t* KvArena::journal(int slot) {
@@ -282,6 +298,8 @@ inline bool KvArena::commit(int slot, uint64_t gen, uint32_t n_rep) {
     h->n_rep = n_rep;
     h->log_head = 0;
     h->flags |= kFlagCommit;
+    // Снимок истории на коммите: 120 КиБ дешевле её реплея, состояние восстанавливается прогоном.
+    std::memcpy(hist_commit(slot), hist(slot), hist_bytes_);
     return true;
 }
 
