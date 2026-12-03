@@ -142,6 +142,10 @@ target_link_libraries(test_gdn PRIVATE vela_rt)
 target_compile_options(test_gdn PRIVATE -Wall -Wextra -Werror)
 add_test(NAME rt_gdn COMMAND test_gdn)
 
+add_executable(test_kv_arena tests/test_kv_arena.cpp)
+target_link_libraries(test_kv_arena PRIVATE vela_rt)
+add_test(NAME kv_arena COMMAND test_kv_arena)
+
 add_executable(test_hadamard tests/test_hadamard.cpp)
 target_link_libraries(test_hadamard PRIVATE vela_rt)
 target_compile_options(test_hadamard PRIVATE -Wall -Wextra -Werror)
