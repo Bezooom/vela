@@ -6,7 +6,7 @@
 
 - Ответы и документы на русском. Кавычки «». Не писать ALL CAPS. Типографику тире не переопределять: её задаёт общий `/home/bezoom/AGENTS.md`.
 - Факт, вывод и предпочтение не смешивать. Числа из чужого чата не бюджет, пока файл не измерен.
-- Рантайм весов и инференс (ридер safetensors, деквант, forward) — отдельный канон: [docs/runtime.md](docs/runtime.md). Пейджер и сокет — [docs/contract.md](docs/contract.md).
+- Рантайм весов и инференс (ридер safetensors, деквант, forward) – отдельный канон: [docs/runtime.md](docs/runtime.md). Пейджер и сокет – [docs/contract.md](docs/contract.md).
 - Перед кодом читать [plan.md](plan.md), [docs/contract.md](docs/contract.md) и [docs/adr/README.md](docs/adr/README.md). Accepted ADR не переоткрывать без нового замера.
 
 ## Код
