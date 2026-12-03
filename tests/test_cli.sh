@@ -36,7 +36,7 @@ expect() { # ожидаемая строка, потом команды
 }
 
 expect "hello Ok" hello
-expect "trace Ok records=0 gaps=0 p95_gap_us=na p99_gap_us=na reads=0" trace
+expect "trace Ok records=0 gaps=0 p95_gap_us=na p99_gap_us=na reads=0 evicts=0" trace
 
 expect "stat Ok free=4" stat
 expect "$(printf 'alloc Ok page=3 device=gpu0\nalloc Ok page=2 device=gpu1\nstat Ok free=2\nfree Ok page=3\nstat Ok free=3')" \
@@ -71,7 +71,7 @@ case "$line1" in
 esac
 want=$((base_n + 1))
 case "$line2" in
-    "trace Ok records=${want} gaps="*" p95_gap_us="[0-9]*" p99_gap_us="[0-9]*) ;;
+    "trace Ok records=${want} gaps="*" p95_gap_us="[0-9]*" p99_gap_us="[0-9]*" evicts="[0-9]*) ;;
     *) echo "FAIL: trace line: [$line2] want records=$want"; printf '%s\n' "$trace_out"; exit 1 ;;
 esac
 

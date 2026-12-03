@@ -113,7 +113,7 @@ int main() {
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     CHECK(out.find("alloc Ok page=3 ") == 0);
     CHECK(out.find("fill Ok page=3\n") != std::string::npos);
-    CHECK(out.find("reads=1\n") != std::string::npos);
+    CHECK(out.find("reads=1 evicts=") != std::string::npos);
 
     char* bad_args[] = {const_cast<char*>(vela), const_cast<char*>("--socket"), sock,
                         const_cast<char*>("alloc"), const_cast<char*>("gpu0"),

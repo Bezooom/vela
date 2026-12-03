@@ -51,6 +51,10 @@ add_test(NAME fill_proto COMMAND test_fill_proto)
 set_tests_properties(fill_proto PROPERTIES ENVIRONMENT "VELAD_BIN=$<TARGET_FILE:velad>")
 add_test(NAME cli COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.sh
          $<TARGET_FILE:velad> $<TARGET_FILE:vela>)
+add_executable(test_budget tests/test_budget.cpp)
+target_include_directories(test_budget PRIVATE src)
+add_test(NAME budget COMMAND test_budget)
+set_tests_properties(budget PROPERTIES ENVIRONMENT "VELAD_BIN=$<TARGET_FILE:velad>")
 add_test(NAME uring_shard COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_uring_shard.sh
          $<TARGET_FILE:velad> $<TARGET_FILE:vela>)
 add_test(NAME pack COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pack.sh
@@ -145,6 +149,11 @@ add_test(NAME rt_gdn COMMAND test_gdn)
 add_executable(test_kv_arena tests/test_kv_arena.cpp)
 target_link_libraries(test_kv_arena PRIVATE vela_rt)
 add_test(NAME kv_arena COMMAND test_kv_arena)
+
+add_executable(test_arena_budget tests/test_arena_budget.cpp)
+target_link_libraries(test_arena_budget PRIVATE vela_rt)
+target_compile_options(test_arena_budget PRIVATE -Wall -Wextra -Werror)
+add_test(NAME arena_budget COMMAND test_arena_budget)
 
 add_executable(test_hadamard tests/test_hadamard.cpp)
 target_link_libraries(test_hadamard PRIVATE vela_rt)

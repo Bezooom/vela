@@ -447,6 +447,10 @@ void daemon_loop() {
                     st = r.status;
                     page_id = r.page_id;
                     if (st == Status::Ok) resp_dev = uint32_t(d);
+                    // Вытесненная страница уходит из кэша арены: её байты больше
+                    // не принадлежат ни одному владельцу.
+                    if (r.evicted != kNoEvict && g_shard != nullptr && g_shard->cache != nullptr)
+                        g_shard->cache->forget(r.evicted);
                 }
                 break;
             }
@@ -485,6 +489,9 @@ void daemon_loop() {
                         resp_dev = uint32_t(g_pager->page(f.page_id).device);
                 } else {
                     st = fill_owned(f.page_id, c.extra, c.conn_id, resp_dev);
+                    // Реальное обращение: метки политики (tick, uses) обновляет
+                    // Fill, а не только alloc. Иначе UseCount считает заявки.
+                    if (st == Status::Ok) g_pager->use(f.page_id);
                 }
                 page_id = f.page_id;
                 break;
@@ -506,6 +513,7 @@ void daemon_loop() {
             case Op::Sum: {
                 uint64_t sum = 0;
                 st = sum_owned(f.page_id, c.conn_id, sum, resp_dev);
+                if (st == Status::Ok) g_pager->use(f.page_id);
                 page_id = f.page_id;
                 if (st == Status::Ok && fd > 0) {
                     uint8_t pkt[kFrameBytes + 8];
@@ -538,6 +546,8 @@ int main(int argc, char** argv) {
     bool strict = false;
     bool prefetch = false;
     bool use_uring = false;
+    uint32_t budget = 48;  // страниц на владельца, 0 = выключен (v1)
+    const char* policy_s = "recency";
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--pages") == 0 && i + 1 < argc) pages = (uint32_t)std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) sock_path = argv[++i];
@@ -546,8 +556,11 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--strict") == 0) strict = true;
         else if (std::strcmp(argv[i], "--prefetch") == 0) prefetch = true;
         else if (std::strcmp(argv[i], "--uring") == 0) use_uring = true;
+        else if (std::strcmp(argv[i], "--budget") == 0 && i + 1 < argc) budget = (uint32_t)std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--policy") == 0 && i + 1 < argc) policy_s = argv[++i];
         else {
-            std::printf("usage: velad [--pages N] [--socket PATH] [--shard PATH] [--cuda] [--strict] [--prefetch] [--uring]\n");
+            std::printf("usage: velad [--pages N] [--socket PATH] [--shard PATH] [--cuda] [--strict] [--prefetch] [--uring]"
+                        " [--budget N] [--policy recency|use]\n");
             return 2;
         }
     }
@@ -588,6 +601,11 @@ int main(int argc, char** argv) {
 
     Pager pager(pages);
     g_pager = &pager;
+    EvictPolicy policy = EvictPolicy::Recency;
+    if (std::strcmp(policy_s, "recency") == 0) policy = EvictPolicy::Recency;
+    else if (std::strcmp(policy_s, "use") == 0) policy = EvictPolicy::UseCount;
+    else { std::printf("bad policy\n"); return 2; }
+    pager.configure_budget(budget, policy);
     if (use_cuda) {
         pager.configure_device(Device::Gpu0, uint64_t(std::uintptr_t(pools[0].base)), pools[0].pages);
         pager.configure_device(Device::Gpu1, uint64_t(std::uintptr_t(pools[1].base)), pools[1].pages);
@@ -623,7 +641,8 @@ int main(int argc, char** argv) {
     CHECK_DIE(listen(lfd, 16) == 0);
     chmod(sock_path, 0600);
 
-    std::printf("velad up pages=%u socket=%s\n", pages, sock_path);
+    std::printf("velad up pages=%u socket=%s budget=%u policy=%s\n", pages, sock_path,
+                pager.budget(), pager.budget() == 0 ? "off" : policy_s);
     std::fflush(stdout);
 
     // Один поток сокета + основной поток демона. Оба созданы до сервиса.

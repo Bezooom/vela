@@ -280,19 +280,21 @@ int main(int argc, char** argv) {
             const uint32_t nrec = resp.payload_len / kTraceWireBytes;
             uint64_t ts[kTraceRing];
             uint32_t reads = 0;
+            uint32_t evicts = 0;
             for (uint32_t k = 0; k < nrec; ++k) {
                 const TraceRec rec = unpack_trace(body + k * kTraceWireBytes);
                 ts[k] = rec.ns;
                 if (rec.stage == kStageRead) ++reads;
+                if (rec.stage == kStageEvict) ++evicts;
             }
             const GapStats p = gap_stats(ts, nrec);
             if (!p.ok) {
-                std::printf("trace Ok records=%u gaps=0 p95_gap_us=na p99_gap_us=na reads=%u\n",
-                            nrec, reads);
+                std::printf("trace Ok records=%u gaps=0 p95_gap_us=na p99_gap_us=na reads=%u evicts=%u\n",
+                            nrec, reads, evicts);
             } else {
-                std::printf("trace Ok records=%u gaps=%u p95_gap_us=%llu p99_gap_us=%llu reads=%u\n",
+                std::printf("trace Ok records=%u gaps=%u p95_gap_us=%llu p99_gap_us=%llu reads=%u evicts=%u\n",
                             nrec, p.gaps, (unsigned long long)(p.p95_ns / 1000ull),
-                            (unsigned long long)(p.p99_ns / 1000ull), reads);
+                            (unsigned long long)(p.p99_ns / 1000ull), reads, evicts);
             }
             break;
         }

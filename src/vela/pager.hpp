@@ -24,6 +24,11 @@ enum class Status : int32_t {
     Ok = 0, Full = 1, BadId = 2, BadOp = 3, Denied = 4, Busy = 5
 };
 
+// Политика выбора жертвы при бюджете (ADR-0019). Recency – давность последнего
+// обращения; UseCount – частота обращений, при равенстве побеждает давность.
+enum class EvictPolicy : uint8_t { Recency = 0, UseCount = 1 };
+inline constexpr uint32_t kNoEvict = 0xFFFFFFFFu;
+
 struct Page {
     uint32_t id;
     uint32_t owner;  // 0 = нет, иначе id соединения
@@ -32,6 +37,8 @@ struct Page {
     uint8_t pad[6];
     uint64_t host_off;
     uint64_t dev_addr;  // 0, пока нет устройства
+    uint64_t tick;      // метка последнего alloc/Fill/Sum (логические часы демона)
+    uint32_t uses;      // число обращений для UseCount
 };
 
 struct Frame {
@@ -47,7 +54,8 @@ struct Frame {
 static_assert(sizeof(Frame) == kFrameBytes);
 
 // След: кольцо kTraceRing, затирает старые. Стадии по контракту.
-enum Stage : uint8_t { kStageAlloc = 0, kStageFree = 1, kStageRead = 2, kStageH2D = 3 };
+enum Stage : uint8_t { kStageAlloc = 0, kStageFree = 1, kStageRead = 2, kStageH2D = 3,
+                       kStageEvict = 4 };
 
 struct TraceRec {
     uint32_t page_id;
@@ -140,7 +148,7 @@ public:
           top_(page_count) {
         for (uint32_t i = 0; i < page_count; ++i) {
             pages_[i] = Page{i, 0, Device::Host, State::Free, {0},
-                             uint64_t(i) * kPageBytes, 0};
+                             uint64_t(i) * kPageBytes, 0, 0, 0};
             stack_[i] = i;  // LIFO: верх стека — последний id
         }
     }
@@ -166,13 +174,38 @@ public:
     struct Result {
         Status status;
         uint32_t page_id;
+        uint32_t evicted = kNoEvict;  // id вытесненной страницы, kNoEvict = не было
     };
+
+    // Бюджет на владельца (ADR-0019): 0 = выключен, поведение v1. При включённом
+    // бюджете владелец не держит больше per_owner страниц:_alloc вытесняет его
+    // собственную страницу по политике; при пустом пуле жертва ищется по всей
+    // арене. Страницы – кэш весов, вытеснение безопасно: данные вернутся с диска.
+    // Бюджет включается только когда он ёмкости меньше: иначе он ничего
+    // не ограничивает и v1-поведение (Full на пустом пуле) остаётся.
+    void configure_budget(uint32_t per_owner, EvictPolicy policy) {
+        budget_ = (per_owner != 0 && per_owner < count_) ? per_owner : 0;
+        policy_ = policy;
+    }
+    uint32_t budget() const { return budget_; }
+    EvictPolicy policy() const { return policy_; }
+    uint32_t evicts() const { return evicts_; }
 
     // Срез 0: Free сразу в Resident, диска нет. owner = id соединения, 0 = без владельца.
     Result alloc(uint32_t owner, Device device) {
+        uint32_t evicted = kNoEvict;
+        if (owner != 0 && owner <= kCmdRing && budget_ != 0 &&
+            owner_cnt_[owner] >= budget_) {
+            const int v = victim_of(owner);
+            if (v >= 0) { evict(uint32_t(v)); evicted = uint32_t(v); }
+        }
+        if (top_ == 0 && budget_ != 0) {
+            const int v = victim_any();
+            if (v >= 0) { evict(uint32_t(v)); evicted = uint32_t(v); }
+        }
         if (top_ == 0) {
             trace(kStageAlloc, 0, Status::Full);
-            return {Status::Full, 0};
+            return {Status::Full, 0, kNoEvict};
         }
         const uint32_t id = stack_[--top_];
         Page& p = pages_[id];
@@ -180,36 +213,52 @@ public:
         p.owner = owner;
         p.device = device;
         p.dev_addr = 0;
+        p.tick = ++clock_;
+        p.uses = 1;
+        if (owner != 0 && owner <= kCmdRing) ++owner_cnt_[owner];
         const uint8_t di = uint8_t(device);
         if (di < 3 && dev_base_[di] != 0 && id < dev_pages_[di]) {
             p.dev_addr = dev_base_[di] + uint64_t(id) * kPageBytes;
         }
         trace(kStageAlloc, id, Status::Ok);
-        return {Status::Ok, id};
+        return {Status::Ok, id, evicted};
+    }
+
+    // Реальное обращение к странице (Fill, Sum): обновляет метки политики.
+    // Без этого UseCount считает только alloc.
+    void use(uint32_t id) {
+        if (id >= count_) return;
+        Page& p = pages_[id];
+        if (p.state == State::Free) return;
+        p.tick = ++clock_;
+        if (p.uses != 0xFFFFFFFFu) ++p.uses;
     }
 
     // Свободная страница: BadId, стек не трогать. Inflight: Busy. Чужой owner: Denied.
     Result free_page(uint32_t id, uint32_t owner) {
         if (id >= count_ || pages_[id].state == State::Free) {
             trace(kStageFree, id, Status::BadId);
-            return {Status::BadId, id};
+            return {Status::BadId, id, kNoEvict};
         }
         Page& p = pages_[id];
         if (p.state == State::Inflight) {
             trace(kStageFree, id, Status::Busy);
-            return {Status::Busy, id};
+            return {Status::Busy, id, kNoEvict};
         }
         if (p.owner != owner) {
             trace(kStageFree, id, Status::Denied);
-            return {Status::Denied, id};
+            return {Status::Denied, id, kNoEvict};
         }
+        if (p.owner != 0 && p.owner <= kCmdRing) --owner_cnt_[p.owner];
         p.state = State::Free;
         p.owner = 0;
         p.device = Device::Host;
         p.dev_addr = 0;
+        p.tick = 0;
+        p.uses = 0;
         stack_[top_++] = id;
         trace(kStageFree, id, Status::Ok);
-        return {Status::Ok, id};
+        return {Status::Ok, id, kNoEvict};
     }
 
     // Обрыв сокета: все страницы owner возвращаются в стек, включая Inflight.
@@ -217,10 +266,13 @@ public:
         for (uint32_t i = 0; i < count_; ++i) {
             Page& p = pages_[i];
             if (p.state != State::Free && p.owner == owner) {
+                if (owner != 0 && owner <= kCmdRing) --owner_cnt_[owner];
                 p.state = State::Free;
                 p.owner = 0;
                 p.device = Device::Host;
                 p.dev_addr = 0;
+                p.tick = 0;
+                p.uses = 0;
                 stack_[top_++] = i;
                 trace(kStageFree, i, Status::Ok);
             }
@@ -239,6 +291,18 @@ public:
 
     const Page& page(uint32_t id) const { return pages_[id]; }
 
+    // Учёт бюджета (ADR-0019): страницы владельца и всего демона. Bytes – ровно
+    // страницы × 4 МиБ, расчёт сходится с учётом без погрешности.
+    uint32_t owner_pages(uint32_t owner) const {
+        return owner != 0 && owner <= kCmdRing ? owner_cnt_[owner] : 0;
+    }
+    uint64_t owner_bytes(uint32_t owner) const {
+        return uint64_t(owner_pages(owner)) * kPageBytes;
+    }
+    uint32_t resident_count() const { return count_ - top_; }
+    uint64_t resident_bytes() const { return uint64_t(resident_count()) * kPageBytes; }
+    uint32_t evict_total() const { return evicts_; }
+
     // Доступ к следу: trace_get(0) — самая свежая запись.
     uint32_t trace_count() const {
         const uint32_t n = trace_total_ > kTraceRing ? kTraceRing : trace_total_;
@@ -251,6 +315,55 @@ public:
     void note(Stage stage, uint32_t page_id, Status status) { trace(stage, page_id, status); }
 
 private:
+    // Жертва среди Resident-страниц владельца; Inflight не вытесняется.
+    int victim_of(uint32_t owner) const {
+        int best = -1;
+        for (uint32_t i = 0; i < count_; ++i) {
+            const Page& p = pages_[i];
+            if (p.state != State::Resident || p.owner != owner) continue;
+            if (best < 0) { best = int(i); continue; }
+            const Page& b = pages_[best];
+            const bool take = policy_ == EvictPolicy::Recency
+                                  ? p.tick < b.tick
+                                  : (p.uses != b.uses ? p.uses < b.uses : p.tick < b.tick);
+            if (take) best = int(i);
+        }
+        return best;
+    }
+
+    // Жертва по всей арене, когда пул пуст (страницы – кэш, данные вернутся с диска).
+    int victim_any() const {
+        int best = -1;
+        for (uint32_t i = 0; i < count_; ++i) {
+            const Page& p = pages_[i];
+            if (p.state != State::Resident || p.owner == 0) continue;
+            if (best < 0) { best = int(i); continue; }
+            const Page& b = pages_[best];
+            const bool take = policy_ == EvictPolicy::Recency
+                                  ? p.tick < b.tick
+                                  : (p.uses != b.uses ? p.uses < b.uses : p.tick < b.tick);
+            if (take) best = int(i);
+        }
+        return best;
+    }
+
+    // Вытеснение = free с другой стадией в следе: страница возвращается в стек,
+    // владелец теряет её из учёта. Вытесненный id уходит вызывающему, чтобы тот
+    // почистил кэш арены (владелец кэша – velad, не пейджер).
+    void evict(uint32_t id) {
+        Page& p = pages_[id];
+        if (p.owner != 0 && p.owner <= kCmdRing) --owner_cnt_[p.owner];
+        p.state = State::Free;
+        p.owner = 0;
+        p.device = Device::Host;
+        p.dev_addr = 0;
+        p.tick = 0;
+        p.uses = 0;
+        stack_[top_++] = id;
+        ++evicts_;
+        trace(kStageEvict, id, Status::Ok);
+    }
+
     void trace(Stage stage, uint32_t page_id, Status status) {
         timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -271,6 +384,12 @@ private:
     uint32_t trace_total_ = 0;
     uint64_t dev_base_[3] = {};
     uint32_t dev_pages_[3] = {};
+    // Бюджет: 0 = выключен (v1). owner_cnt_ индексируется conn_id 1..kCmdRing.
+    uint32_t budget_ = 0;
+    EvictPolicy policy_ = EvictPolicy::Recency;
+    uint32_t owner_cnt_[kCmdRing + 1] = {};
+    uint64_t clock_ = 0;
+    uint32_t evicts_ = 0;
 };
 
 }  // namespace vela
