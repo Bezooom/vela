@@ -8,12 +8,12 @@
 | Требование | Вердикт | Факт (evidence) |
 | --- | --- | --- |
 | Страница 4 МиБ, freelist без фрагментации | PASS | `ctest` pager: LIFO, Full, BadId, Busy, возврат по обрыву сокета, 100 тыс. alloc/free без аллокаций |
-| Два контекста CUDA, бюджет по `cudaMemGetInfo` | PASS | 2026-12-05: `nvcc` 12.4.131, `ctest` в `build-cuda` 32/32, включая `cuda_start`, `h2d`, `prefetch`, `page_sum`, `fill_addr` и `rt_*_gpu`; замер 27.11: GPU0 5555 страниц, GPU1 2048, `back=0` |
+| Два контекста CUDA, бюджет по `cudaMemGetInfo` | PASS | 2026-12-05: `nvcc` 12.4.131, `ctest` в `build-cuda` 33/33, включая `cuda_start`, `h2d`, `prefetch`, `page_sum`, `fill_addr` и `rt_*_gpu`; замер 27.11: GPU0 5555 страниц, GPU1 2048, `back=0` |
 | Сокет v1, два клиента, битый кадр не роняет демон | PASS | `ctest` socket, fill_proto, cli |
 | `Fill` пишет в выданную страницу, `Sum` считает её ядром | PASS | `test_page_sum`: `0xA1A1A1A1 × 1M`; контракт `Fill=6`, `Sum=7`, `Hint=8` |
 | `Hint` не ждёт диск | PASS | `hint_latency`: ответ 0,2 мс, следующий `Alloc` 0,2 мс, промах 101,2 мс |
 | Свой io_uring и `O_DIRECT` | PASS | `ctest` uring, uring_shard; чтение 4 МиБ с `O_DIRECT` |
-| GGUF Bonsai и деквант PTQ1_0 | PASS | `velart gguf-inspect`: 851 тензор, payload совпал; `gguf-verify` на 8192 блоках; хост и GPU бит-в-бит (2026-12-05: `rt_ptq1_gpu` в составе 32/32) |
+| GGUF Bonsai и деквант PTQ1_0 | PASS | `velart gguf-inspect`: 851 тензор, payload совпал; `gguf-verify` на 8192 блоках; хост и GPU бит-в-бит (2026-12-05: `rt_ptq1_gpu` в составе 33/33) |
 | Hadamard 1024 и знаки | PASS | `embd_parity`: узлы `GET_ROWS`, `MUL_MAT(H)`, `MUL(signs)` совпали с Prism |
 | Forward слоя 0 (Gated DeltaNet) | PASS | `layer0_parity.sh`: все узлы в бюджете, `l_out-0` 0,04 при L1 1068 |
 | Forward attention-слоёв | PASS | слои 3 и 7, 1/2/6 токенов; суммы в бюджете, значения – по полосе `1% + max(0.02, 2·|cpu−gpu|)` |

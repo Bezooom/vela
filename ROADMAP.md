@@ -55,7 +55,7 @@ Vela – слой памяти для локального роя LLM-агент
 | 100 тыс. alloc/free без новых аллокаций, LIFO без фрагментации | `ctest` pager |
 | Чтение весов с диска: свой io_uring, `O_DIRECT`, страница 4 МиБ | `ctest` uring, uring_shard |
 | `Hint` не блокирует поток демона | `hint_latency`: 0,2 мс против 101,2 мс промаха |
-| Две карты CUDA, H2D 12,0/6,5 ГБ/с, сумма страницы ядром; CUDA-набор после восстановления тулкита | `docs/stand.md`, `ctest` в `build-cuda` 32/32 |
+| Две карты CUDA, H2D 12,0/6,5 ГБ/с, сумма страницы ядром; CUDA-набор после восстановления тулкита | `docs/stand.md`, `ctest` в `build-cuda` 33/33 |
 | Forward Bonsai: слой 0 (GDN), attention 3 и 7, логиты, top-1 | `tools/layer0_parity.sh`, `attn_parity.sh`, `logits_parity.sh` |
 | Арена SSM: страница, переезд, две политики, откат реплеем 1/3/7 токенов бит-в-бит | `ctest` kv_arena |
 | Бюджет 48 страниц на агента в демоне, вытеснение по владельцу и по арене | `ctest` budget, arena_budget |
@@ -154,7 +154,7 @@ flowchart LR
 **Приёмка.** `ctest --no-tests=error -R 'rt_ptq1_gpu|cuda_start|h2d|prefetch|page_sum|fill_addr|rt_dequant_gpu|rt_hadamard_gpu'`
 зелёный; деквант бит-в-бит; H2D 12,0/6,5 ГБ/с подтверждены повторно.
 
-**Зависит от:** M1. Тулкит установлен 2026-12-05, CUDA-набор 32/32; M3 остаётся про перенос арены на
+**Зависит от:** M1. Тулкит установлен 2026-12-05, CUDA-набор 33/33; M3 остаётся про перенос арены на
 CUDA, а не про установку.
 
 **Риск.** Тулкит 13.0 не собирает пробник; ставить 12.4. Драйвер и обе карты на месте.
@@ -250,7 +250,7 @@ fuzz без падений; p99 записан в README.
 
 ## 7. Что нужно от вас
 
-Закрыто 2026-12-05: CUDA 12.4.131 установлен, CUDA-набор 32/32; вторая модель – Nemotron (Inkling
+Закрыто 2026-12-05: CUDA 12.4.131 установлен, CUDA-набор 33/33; вторая модель – Nemotron (Inkling
 отложен).
 
 1. **Лицензия Nemotron.** Подтвердите режим: research/evaluation или коммерция. Для коммерции нужно
@@ -296,7 +296,7 @@ v1, срезы 0–16: закрыты (пейджер, сокет, диск, ш�
 | --- | --- | --- |
 | S1. GGUF и PTQ1_0 | `src/rt/gguf.*`, `src/rt/ptq1.hpp` | закрыт |
 | S2. safetensors и NVFP4/MXFP8 | `src/rt/safetensors.*`, `dequant.*` | закрыт |
-| S3. CUDA PTQ1_0 | `src/rt/ptq1.cu` | закрыт, перепроверен 2026-12-05 (CUDA-набор 32/32) |
+| S3. CUDA PTQ1_0 | `src/rt/ptq1.cu` | закрыт, перепроверен 2026-12-05 (CUDA-набор 33/33) |
 | S4. Hadamard и знаки | `src/rt/hadamard.*`, `fwht.cu` | закрыт |
 | S5. Forward Bonsai | `src/rt/layer.cpp`, `velart layers/logits` | закрыт |
 | S6. Арена KV/SSM | `src/rt/kv_arena.hpp` | частично: бюджет и вытеснение закрыты; арена вне forward, KV-страниц нет |
