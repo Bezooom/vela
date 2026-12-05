@@ -72,6 +72,9 @@ flowchart LR
   M5 --> M6["M6. Деплой и надёжность"]
 ```
 
+Во всех приёмках ниже `ctest` идёт с `--no-tests=error`: шаблон, не нашедший ни одного теста, –
+провал, а не PASS.
+
 ### M1. Арена в forward (закрывает S6)
 
 **Цель.** `velart layers` берёт страницу из арены, а не из кучи: состояние GDN, окно свёртки и журнал
@@ -84,7 +87,7 @@ flowchart LR
 4. Режим `velart layers --arena` и тест `test_layer_arena`.
 
 **Приёмка.** Паритет слоёв 3 и 7 не хуже текущего (те же допуски); откат на живом слое даёт тот же
-`l_out`, что прогон без черновика; `ctest -R 'kv_arena|budget|arena_budget|layer_arena'` и TSan зелёные;
+`l_out`, что прогон без черновика; `ctest --no-tests=error -R 'kv_arena|budget|arena_budget|layer_arena'` и TSan зелёные;
 учёт памяти: 48 страниц × 4 МиБ = 192 МиБ на агента, факт совпадает с расчётом.
 
 **Зависит от:** ничего, хост-путь.
@@ -118,7 +121,7 @@ flowchart LR
 **Что сделать.** Прогнать сценарий: draft 7 токенов, принять 1, 3, 7, сравнить `conv_output` и `l_out`
 с прогоном без черновика на том же слое.
 
-**Приёмка.** Совпадение в текущих допусках (значения, не только байты); `ctest -R conv_replay`.
+**Приёмка.** Совпадение в текущих допусках (значения, не только байты); `ctest --no-tests=error -R conv_replay`.
 
 **Зависит от:** M1.
 
@@ -135,7 +138,7 @@ flowchart LR
 3. Деквант PTQ1_0 в страницу арены, бит-в-бит с хостом.
 4. Перепроверить весь CUDA-набор.
 
-**Приёмка.** `ctest -R 'rt_ptq1_gpu|rt_h2d|rt_prefetch|rt_fill_addr|rt_page_sum|rt_dequant_gpu|rt_hadamard_gpu|cuda_start'`
+**Приёмка.** `ctest --no-tests=error -R 'rt_ptq1_gpu|cuda_start|h2d|prefetch|page_sum|fill_addr|rt_dequant_gpu|rt_hadamard_gpu'`
 зелёный; деквант бит-в-бит; H2D 12,0/6,5 ГБ/с подтверждены повторно.
 
 **Зависит от:** M1; установка тулкита (root).
