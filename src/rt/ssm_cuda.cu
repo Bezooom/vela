@@ -45,6 +45,25 @@ __global__ void decay_beta_kernel(const float* alpha, const float* beta_in, cons
     beta[i] = 1.0f / (1.0f + expf(-beta_in[i]));
 }
 
+__global__ void gdn_gate_kernel(const float* y, const float* z, const float* w, float* out,
+                                uint32_t hv, uint32_t hk, uint32_t s, float eps) {
+    const uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= hv) return;
+    const float* yh = y + static_cast<size_t>(h) * s;
+    double ss = 0.0;
+    for (uint32_t j = 0; j < s; ++j) ss += static_cast<double>(yh[j]) * yh[j];
+    const float r = 1.0f / sqrtf(static_cast<float>(ss / s) + eps);
+    const uint32_t oh = 3u * (h % hk) + h / hk;
+    float* o = out + static_cast<size_t>(oh) * s;
+    const float* zh = z + static_cast<size_t>(h) * s;
+    for (uint32_t j = 0; j < s; ++j) {
+        const float no = yh[j] * r;
+        const float gb = no * w[j];
+        const float zc = zh[j];
+        o[j] = gb * (zc / (1.0f + expf(-zc)));
+    }
+}
+
 // Один блок на голову значения; потоки покрывают s. Порядок сложения как у host.
 __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, const float* q,
                            const float* k, const float* v, const float* decay, const float* beta,
@@ -84,6 +103,13 @@ __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, c
 }
 
 }  // namespace
+
+bool gdn_gate_cuda(const float* d_y, const float* d_z, const float* d_weight, float* d_out,
+                   uint32_t hv, uint32_t hk, uint32_t s, float eps) {
+    if (!d_y || !d_z || !d_weight || !d_out || hv == 0 || hk == 0 || s == 0) return false;
+    gdn_gate_kernel<<<(hv + 63) / 64, 64>>>(d_y, d_z, d_weight, d_out, hv, hk, s, eps);
+    return cudaGetLastError() == cudaSuccess;
+}
 
 bool conv_silu_cuda(const float* d_qkv, const float* d_cw, const float* d_hist, float* d_sil,
                     uint32_t channels) {

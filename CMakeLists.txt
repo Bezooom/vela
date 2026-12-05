@@ -199,3 +199,16 @@ if(VELA_BONSAI_GGUF)
   add_test(NAME generate COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generate.sh
            $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF})
 endif()
+
+if(VELA_CUDA)
+  add_executable(test_layer0_gpu tests/test_layer0_gpu.cpp
+                 src/rt/matvec_ptq1.cu src/rt/ssm_cuda.cu src/rt/attn_cuda.cu
+                 src/rt/ffn_cuda.cu src/rt/fwht.cu)
+  target_link_libraries(test_layer0_gpu PRIVATE vela_rt)
+  target_include_directories(test_layer0_gpu PRIVATE src)
+  target_compile_options(test_layer0_gpu PRIVATE
+                         $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
+  if(VELA_BONSAI_GGUF)
+    add_test(NAME rt_layer0_gpu COMMAND test_layer0_gpu $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF})
+  endif()
+endif()

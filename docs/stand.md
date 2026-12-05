@@ -13,7 +13,7 @@
 | GPU1 линк | ограничение | Корень `00:02.0` gen3 x16, мост `08:11.0` max x8. Под H2D/D2H gen3 x8 |
 | NVMe | PASS | Gigabyte 954 ГБ на `02:00.0`, gen3 x4, порт `00:01.1`. Toshiba 477 ГБ на `09:00.0`, gen3 x4, тот же PLX, что GPU1 |
 | P2P | нет | `nvidia-smi topo`: PHB. NVLink нет |
-| CUDA | PASS | 2026-12-05: пакет `nvidia-cuda-toolkit` 12.4.131, `/usr/bin/nvcc` 12.4; `ctest` в `build-cuda` 39/39. `/usr/local/cuda` нет; 13.0 пробник не собирал |
+| CUDA | PASS | 2026-12-05: пакет `nvidia-cuda-toolkit` 12.4.131, `/usr/bin/nvcc` 12.4; `ctest` в `build-cuda` 40/40. `/usr/local/cuda` нет; 13.0 пробник не собирал |
 | Санитайзеры | PASS | 2026-11-27: ASan+UBSan – pager, gguf, arena, socket, touch, все rc=0; TSan socket – 0 предупреждений после замены `g_conns` на `std::atomic<int>`. До правки TSan находил гонку между socket_loop и daemon_loop |
 | io_uring | PASS, свой бэкенд | `CONFIG_IO_URING=y`, `io_uring_disabled=0`, `liburing.h` нет; свой `uring.cpp` на `io_uring_setup`/`mmap`/`io_uring_enter` читает 4 МиБ с O_DIRECT и работает в `velad --shard --uring`. Чужая библиотека не нужна |
 | cudaMallocHost | PASS | При `ulimit -l` = 8192 КБ: 64 МиБ, 8 ГиБ и 32 ГиБ, `err=0`. Memlock пейджер не блокирует |
