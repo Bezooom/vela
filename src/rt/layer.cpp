@@ -295,6 +295,15 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
     uint32_t arena_state_bytes = 0;
     uint32_t arena_conv_channels = 0;
 
+    // M1b: KV полного внимания в отдельных страницах (K-плоскость, затем V).
+    std::unique_ptr<BudgetedArena> kv_arena;
+    uint32_t kv_n_kv = 0;
+    uint32_t kv_head_dim = 0;
+    uint32_t kv_cap = 0;   // токенов на страницу
+    uint32_t kv_plane = 0; // float на K-плоскость страницы
+    uint32_t kv_pages_total = 0;
+    uint32_t kv_pages_max = 0;
+
     for (int il = 0; il <= last_layer; ++il) {
         const bool is_attn = g.find(tensor_name(il, "attn_q.weight")) != nullptr;
         if (!is_attn) {
@@ -545,8 +554,81 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
         std::vector<float> obuf(static_cast<size_t>(n_head) * head);
         std::vector<float> scores(tokens.size());
         std::vector<float> res(hidden), lout(hidden);
-        std::vector<float> kcache(static_cast<size_t>(n_kv) * tokens.size() * head);
-        std::vector<float> vcache(static_cast<size_t>(n_kv) * tokens.size() * head);
+        // M1b: KV полного внимания в страницах арены. Страница держит блок из kv_cap
+        // токенов: сначала K-плоскость, затем V-плоскость. В layer-major проходе KV
+        // нужен только внутри слоя, поэтому страницы возвращаются в арену после слоя.
+        std::vector<float> kcache, vcache;
+        std::vector<int> kv_slots;
+        if (use_arena) {
+            const uint64_t per_token = 2ull * n_kv * head * sizeof(float);
+            if (per_token == 0) {
+                std::fprintf(stderr, "velart: layer %d: kv dims are zero\n", il);
+                return 1;
+            }
+            if (kv_cap == 0) {
+                const uint64_t room = kArenaPageBytes - kArenaHeaderBytes - 4096;
+                kv_cap = static_cast<uint32_t>(room / per_token);
+                if (kv_cap == 0) {
+                    std::fprintf(stderr, "velart: layer %d: kv page cannot hold a token\n", il);
+                    return 1;
+                }
+                kv_plane = kv_cap * n_kv * head;
+                const uint32_t state_bytes = static_cast<uint32_t>(
+                    static_cast<uint64_t>(kv_plane) * 2 * sizeof(float));
+                const uint32_t pages = static_cast<uint32_t>((tokens.size() + kv_cap - 1) / kv_cap);
+                kv_arena = std::make_unique<BudgetedArena>(pages, state_bytes, 1, 1, 1, 4, pages);
+                if (!kv_arena->valid()) {
+                    std::fprintf(stderr, "velart: layer %d: kv page does not fit\n", il);
+                    return 1;
+                }
+                kv_n_kv = n_kv;
+                kv_head_dim = head;
+            } else if (n_kv != kv_n_kv || head != kv_head_dim) {
+                std::fprintf(stderr, "velart: layer %d: kv dims differ from layer 0\n", il);
+                return 1;
+            }
+            const uint32_t pages = static_cast<uint32_t>((tokens.size() + kv_cap - 1) / kv_cap);
+            if (pages > kv_arena->slots()) {
+                std::fprintf(stderr, "velart: layer %d: kv pages %u > arena slots %u\n", il, pages,
+                             kv_arena->slots());
+                return 1;
+            }
+            kv_slots.assign(pages, -1);
+            for (uint32_t p = 0; p < pages; ++p) {
+                const int slot = kv_arena->alloc(1, p, 1);
+                if (slot < 0) {
+                    std::fprintf(stderr, "velart: layer %d: kv alloc failed\n", il);
+                    return 1;
+                }
+                kv_slots[p] = slot;
+                std::memset(kv_arena->arena().state(slot), 0,
+                            static_cast<uint64_t>(kv_plane) * 2 * sizeof(float));
+            }
+            kv_pages_total += pages;
+            if (pages > kv_pages_max) kv_pages_max = pages;
+        } else {
+            kcache.assign(static_cast<size_t>(n_kv) * tokens.size() * head, 0.0f);
+            vcache.assign(static_cast<size_t>(n_kv) * tokens.size() * head, 0.0f);
+        }
+        auto kv_k = [&](uint32_t h, size_t t) -> float* {
+            if (use_arena) {
+                const size_t p = t / kv_cap;
+                const size_t off = t % kv_cap;
+                float* base = reinterpret_cast<float*>(kv_arena->arena().state(kv_slots[p]));
+                return base + (static_cast<size_t>(h) * kv_cap + off) * head;
+            }
+            return kcache.data() + (static_cast<size_t>(h) * tokens.size() + t) * head;
+        };
+        auto kv_v = [&](uint32_t h, size_t t) -> float* {
+            if (use_arena) {
+                const size_t p = t / kv_cap;
+                const size_t off = t % kv_cap;
+                float* base =
+                    reinterpret_cast<float*>(kv_arena->arena().state(kv_slots[p])) + kv_plane;
+                return base + (static_cast<size_t>(h) * kv_cap + off) * head;
+            }
+            return vcache.data() + (static_cast<size_t>(h) * tokens.size() + t) * head;
+        };
         FfnBuf fb;
         fb.norm_r.resize(hidden);
         fb.attn_post.resize(hidden);
@@ -604,8 +686,8 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
 
             // KV-кэш движка f16: паритет считает по округлённым k/v.
             for (uint32_t h = 0; h < n_kv; ++h) {
-                float* kd = kcache.data() + (static_cast<size_t>(h) * tokens.size() + t) * head;
-                float* vd = vcache.data() + (static_cast<size_t>(h) * tokens.size() + t) * head;
+                float* kd = kv_k(h, t);
+                float* vd = kv_v(h, t);
                 for (uint32_t i = 0; i < head; ++i) {
                     kd[i] = round_f16(kbuf[static_cast<size_t>(h) * head + i]);
                     vd[i] = round_f16(vbuf[static_cast<size_t>(h) * head + i]);
@@ -621,7 +703,7 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
                 // v — из f16-кэша. Это свойство их ядра, а не модели: без округления q
                 // суммы расходятся на 0.1% (проверено, layer 7).
                 for (size_t j = 0; j <= t; ++j) {
-                    const float* kp = kcache.data() + (static_cast<size_t>(kh) * tokens.size() + j) * head;
+                    const float* kp = kv_k(kh, j);
                     float s = 0.0f;
                     for (uint32_t i = 0; i < head; ++i) s += round_f16(qp[i]) * kp[i];
                     s *= scale;
@@ -637,7 +719,7 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
                 std::memset(op, 0, head * sizeof(float));
                 for (size_t j = 0; j <= t; ++j) {
                     const float p = scores[j] / sum;
-                    const float* vp = vcache.data() + (static_cast<size_t>(kh) * tokens.size() + j) * head;
+                    const float* vp = kv_v(kh, j);
                     for (uint32_t i = 0; i < head; ++i) op[i] += p * vp[i];
                 }
             }
@@ -660,8 +742,17 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
             ffn_block(g, hm, il, eps, hidden, ffn, res.data(), lout.data(), fb, row, aq, ad, acc, t);
             std::memcpy(x, lout.data(), hidden * sizeof(float));
         }
+        if (use_arena) {
+            for (int slot : kv_slots) kv_arena->free(slot);
+            kv_slots.clear();
+        }
     }
 
+    if (kv_arena) {
+        std::fprintf(stderr, "kv pages=%u max_per_layer=%u bytes=%llu cap=%u\n", kv_pages_total,
+                     kv_pages_max,
+                     static_cast<unsigned long long>(kv_pages_total) * kArenaPageBytes, kv_cap);
+    }
     if (arena) {
         std::fprintf(stderr, "arena pages=%u bytes=%llu evicts=%u\n", arena->used(),
                      static_cast<unsigned long long>(arena->arena_bytes()), arena->evicts());
