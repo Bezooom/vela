@@ -8,9 +8,14 @@ namespace vela::rt {
 bool matvec_ptq1_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
                       const int8_t* d_aq, const float* d_ad, float* d_out);
 
-// Вариант с делением строки на 4 нити: выше занятость на формах с малым числом строк.
+// Строка делится на 4 нити, декод тритов через LUT и `__dp4a`: рабочая версия сессии.
 bool matvec_ptq1_split4_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
                              const int8_t* d_aq, const float* d_ad, float* d_out);
+
+// Предикат предыдущей версии: трит считается арифметикой без LUT, float-MAC на элемент.
+// Оставлен для сверки с dp4a-путём на тех же байтах.
+bool matvec_ptq1_split4_ref_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                 const int8_t* d_aq, const float* d_ad, float* d_out);
 
 // Q8_0-квантование активации на GPU: d_q – cols байт, d_scale – cols/32 float.
 bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols);

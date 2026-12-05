@@ -1,6 +1,7 @@
 // M4c: attention-ядра GPU. Семантика повторяет host layer.cpp: RMS по головам,
 // RoPE (NEOX-пары), KV с округлением к f16, softmax и гейт sigmoid.
 #include <rt/attn_cuda.hpp>
+#include <rt/stream.hpp>
 
 #include <cuda_runtime.h>
 
@@ -78,9 +79,10 @@ __global__ void rms_heads_kernel(float* x, uint32_t heads, uint32_t s, const flo
 }
 
 __global__ void rope_kernel(float* x, uint32_t heads, uint32_t head_dim, uint32_t n_rot,
-                            uint32_t pos, float base) {
+                            const uint32_t* d_pos, float base) {
     const uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= heads) return;
+    const uint32_t pos = *d_pos;
     float* p = x + static_cast<size_t>(h) * head_dim;
     const float scale = powf(base, -2.0f / static_cast<float>(n_rot));
     const uint32_t half = n_rot / 2;
@@ -97,9 +99,10 @@ __global__ void rope_kernel(float* x, uint32_t heads, uint32_t head_dim, uint32_
 }
 
 __global__ void kv_store_kernel(const float* k, const float* v, uint32_t n_kv, uint32_t head,
-                                float* kc, float* vc, uint32_t pos, uint32_t cap) {
+                                float* kc, float* vc, const uint32_t* d_pos, uint32_t cap) {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_kv * head) return;
+    const uint32_t pos = *d_pos;
     const uint32_t h = idx / head;
     const uint32_t i = idx % head;
     const size_t off = (static_cast<size_t>(h) * cap + pos) * head + i;
@@ -108,11 +111,24 @@ __global__ void kv_store_kernel(const float* k, const float* v, uint32_t n_kv, u
 }
 
 // Один блок на голову: потоки покрывают позиции score и измерения выхода.
+// q/gate приходят одной полосой [голова][2*head]: q в первой половине, гейт во второй.
+__global__ void split_qg_kernel(const float* qg, uint32_t n_head, uint32_t head, float* q,
+                                float* gate) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t total = n_head * head;
+    if (idx >= total) return;
+    const uint32_t h = idx / head;
+    const uint32_t i = idx % head;
+    q[idx] = qg[static_cast<size_t>(h) * 2 * head + i];
+    gate[idx] = qg[static_cast<size_t>(h) * 2 * head + head + i];
+}
+
 __global__ void attention_kernel(const float* q, const float* kc, const float* vc,
-                                 uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos,
-                                 uint32_t cap, uint32_t ctx, const float* gate, float* out,
-                                 float* scores) {
+                                 uint32_t n_head, uint32_t n_kv, uint32_t head,
+                                 const uint32_t* d_pos, uint32_t cap, uint32_t ctx,
+                                 const float* gate, float* out, float* scores) {
     const uint32_t h = blockIdx.x;
+    const uint32_t pos = *d_pos;
     const uint32_t t = threadIdx.x;
     const uint32_t group = n_head / n_kv;
     const uint32_t kh = h / group;
@@ -162,38 +178,47 @@ __global__ void attention_kernel(const float* q, const float* kc, const float* v
 bool rms_norm_heads_cuda(float* d_x, uint32_t heads, uint32_t s, const float* d_weight,
                          float eps) {
     if (!d_x || !d_weight || heads == 0 || s == 0) return false;
-    rms_heads_kernel<<<heads, 256>>>(d_x, heads, s, d_weight, eps);
+    rms_heads_kernel<<<heads, 256, 0, rt_stream()>>>(d_x, heads, s, d_weight, eps);
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool rope_cuda(float* d_x, uint32_t heads, uint32_t head_dim, uint32_t n_rot, uint32_t pos,
-               float base) {
-    if (!d_x || heads == 0 || head_dim == 0 || n_rot == 0 || n_rot > head_dim) return false;
-    rope_kernel<<<(heads + 63) / 64, 64>>>(d_x, heads, head_dim, n_rot, pos, base);
+bool rope_cuda(float* d_x, uint32_t heads, uint32_t head_dim, uint32_t n_rot,
+               const uint32_t* d_pos, float base) {
+    if (!d_x || !d_pos || heads == 0 || head_dim == 0 || n_rot == 0 || n_rot > head_dim) {
+        return false;
+    }
+    rope_kernel<<<(heads + 63) / 64, 64, 0, rt_stream()>>>(d_x, heads, head_dim, n_rot, d_pos,
+                                                          base);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool kv_store_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
-                   float* d_kcache, float* d_vcache, uint32_t pos, uint32_t cap) {
-    if (!d_k || !d_v || !d_kcache || !d_vcache || n_kv == 0 || head == 0 || pos >= cap) {
+                   float* d_kcache, float* d_vcache, const uint32_t* d_pos, uint32_t cap) {
+    if (!d_k || !d_v || !d_kcache || !d_vcache || !d_pos || n_kv == 0 || head == 0) {
         return false;
     }
     const uint32_t total = n_kv * head;
-    kv_store_kernel<<<(total + 255) / 256, 256>>>(d_k, d_v, n_kv, head, d_kcache, d_vcache, pos,
-                                                  cap);
+    kv_store_kernel<<<(total + 255) / 256, 256, 0, rt_stream()>>>(d_k, d_v, n_kv, head, d_kcache,
+                                                                 d_vcache, d_pos, cap);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool split_qgate_cuda(const float* d_qg, uint32_t n_head, uint32_t head, float* d_q, float* d_gate) {
+    if (!d_qg || !d_q || !d_gate || n_head == 0 || head == 0) return false;
+    const uint32_t total = n_head * head;
+    split_qg_kernel<<<(total + 255) / 256, 256, 0, rt_stream()>>>(d_qg, n_head, head, d_q, d_gate);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool attention_cuda(const float* d_q, const float* d_kcache, const float* d_vcache,
-                    uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos, uint32_t cap,
-                    uint32_t ctx, const float* d_gate, float* d_out, float* d_scores) {
-    if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_scores || n_head == 0 ||
-        n_kv == 0 || head == 0 || n_head % n_kv != 0 || pos >= cap || pos >= ctx ||
-        head > 256) {
+                    uint32_t n_head, uint32_t n_kv, uint32_t head, const uint32_t* d_pos,
+                    uint32_t cap, uint32_t ctx, const float* d_gate, float* d_out, float* d_scores) {
+    if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_scores || !d_pos || n_head == 0 ||
+        n_kv == 0 || head == 0 || n_head % n_kv != 0 || head > 256) {
         return false;
     }
-    attention_kernel<<<n_head, 256>>>(d_q, d_kcache, d_vcache, n_head, n_kv, head, pos, cap, ctx,
-                                      d_gate, d_out, d_scores);
+    attention_kernel<<<n_head, 256, 0, rt_stream()>>>(d_q, d_kcache, d_vcache, n_head, n_kv, head,
+                                                      d_pos, cap, ctx, d_gate, d_out, d_scores);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -113,24 +113,55 @@ int main() {
         ++failures;
     }
 
-    for (int i = 0; i < 2; ++i) CHECK(matvec_ptq1_cuda(d_blocks, cols, rows, d_aq, d_ad, d_out));
+    // dp4a-путь на тех же байтах: сверка с host и с прежним split4.
+    for (int i = 0; i < 2; ++i) {
+        CHECK(matvec_ptq1_split4_cuda(d_blocks, cols, rows, d_aq, d_ad, d_out));
+    }
+    std::vector<float> dev_ref(rows), dev_dp(rows);
+    CHECK(matvec_ptq1_split4_ref_cuda(d_blocks, cols, rows, d_aq, d_ad, d_out));
+    CHECK(cudaMemcpy(dev_ref.data(), d_out, rows * sizeof(float), cudaMemcpyDeviceToHost) ==
+          cudaSuccess);
+    CHECK(matvec_ptq1_split4_cuda(d_blocks, cols, rows, d_aq, d_ad, d_out));
+    CHECK(cudaMemcpy(dev_dp.data(), d_out, rows * sizeof(float), cudaMemcpyDeviceToHost) ==
+          cudaSuccess);
+    double dp_host = 0.0, dp_ref = 0.0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const double h = std::fabs(static_cast<double>(host[r]));
+        dp_host = std::max(dp_host, std::fabs(static_cast<double>(host[r]) - dev_dp[r]) /
+                                          std::max(1.0, h));
+        dp_ref = std::max(dp_ref, std::fabs(static_cast<double>(dev_ref[r]) - dev_dp[r]) /
+                                         std::max(1.0, h));
+    }
+    if (dp_host > 1e-5 || dp_ref > 1e-5) {
+        std::printf("FAIL dp4a maxdiff host %.3e ref %.3e\n", dp_host, dp_ref);
+        ++failures;
+    }
+
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
-    const int iters = 10;
-    cudaEventRecord(e0);
-    for (int i = 0; i < iters; ++i) {
-        CHECK(matvec_ptq1_cuda(d_blocks, cols, rows, d_aq, d_ad, d_out));
-    }
-    cudaEventRecord(e1);
-    cudaEventSynchronize(e1);
-    float gpu_ms = 0.0f;
-    cudaEventElapsedTime(&gpu_ms, e0, e1);
-    gpu_ms /= iters;
+    const int iters = 20;
+    auto bench = [&](bool dp4a) {
+        cudaEventRecord(e0);
+        for (int i = 0; i < iters; ++i) {
+            CHECK(dp4a ? matvec_ptq1_split4_cuda(d_blocks, cols, rows, d_aq, d_ad, d_out)
+                       : matvec_ptq1_split4_ref_cuda(d_blocks, cols, rows, d_aq, d_ad, d_out));
+        }
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        return static_cast<double>(ms) / iters;
+    };
+    const double ref_ms = bench(false);
+    const double dp_ms = bench(true);
+    const double gb = static_cast<double>(blocks.size()) / (dp_ms * 1e6);
 
     if (failures == 0) {
-        std::printf("OK: rt matvec gpu host %.1f ms gpu %.3f ms weights %.1f GB/s maxdiff %.2e\n",
-                    host_ms, gpu_ms, static_cast<double>(blocks.size()) / (gpu_ms * 1e6), maxdiff);
+        std::printf(
+            "OK: rt matvec gpu host %.1f ms split4 %.3f ms dp4a %.3f ms (%.0f GB/s, %.2fx) "
+            "maxdiff strict %.2e dp4a %.2e\n",
+            host_ms, ref_ms, dp_ms, gb, ref_ms / dp_ms, maxdiff, dp_host);
     }
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);

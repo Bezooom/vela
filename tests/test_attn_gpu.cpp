@@ -14,6 +14,14 @@ using namespace vela::rt;
 
 static int failures = 0;
 
+// pos читается ядром с устройства: тест держит его в device-скаляре.
+static const uint32_t* pos_dev(uint32_t pos) {
+    static uint32_t* d = nullptr;
+    if (!d) cudaMalloc(reinterpret_cast<void**>(&d), sizeof(uint32_t));
+    cudaMemcpy(d, &pos, sizeof pos, cudaMemcpyHostToDevice);
+    return d;
+}
+
 #define CHECK(cond)                                                          \
     do {                                                                     \
         if (!(cond)) {                                                       \
@@ -101,7 +109,7 @@ int main() {
         }
         float* d_x = nullptr;
         CHECK(to_dev(v.data(), v.size() * 4, reinterpret_cast<void**>(&d_x)));
-        CHECK(rope_cuda(d_x, heads, head_dim, n_rot, pos, 1e7f));
+        CHECK(rope_cuda(d_x, heads, head_dim, n_rot, pos_dev(pos), 1e7f));
         std::vector<float> dev(v.size());
         CHECK(cudaMemcpy(dev.data(), d_x, v.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
         const double md = max_rel(host, dev);
@@ -135,7 +143,7 @@ int main() {
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_vc), vc.size() * 4) == cudaSuccess);
         CHECK(cudaMemset(d_kc, 0, kc.size() * 4) == cudaSuccess);
         CHECK(cudaMemset(d_vc, 0, vc.size() * 4) == cudaSuccess);
-        CHECK(kv_store_cuda(d_k, d_v, n_kv, head, d_kc, d_vc, pos, cap));
+        CHECK(kv_store_cuda(d_k, d_v, n_kv, head, d_kc, d_vc, pos_dev(pos), cap));
         std::vector<float> kdev(kc.size()), vdev(vc.size());
         CHECK(cudaMemcpy(kdev.data(), d_kc, kc.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
         CHECK(cudaMemcpy(vdev.data(), d_vc, vc.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
@@ -199,8 +207,8 @@ int main() {
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_out), host.size() * 4) == cudaSuccess);
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_scores),
                          static_cast<size_t>(n_head) * ctx * 4) == cudaSuccess);
-        CHECK(attention_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, pos, cap, ctx, d_gate, d_out,
-                             d_scores));
+        CHECK(attention_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, pos_dev(pos), cap, ctx,
+                             d_gate, d_out, d_scores));
         std::vector<float> dev(host.size());
         CHECK(cudaMemcpy(dev.data(), d_out, host.size() * 4, cudaMemcpyDeviceToHost) ==
               cudaSuccess);

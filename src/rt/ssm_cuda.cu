@@ -1,5 +1,6 @@
 // M4c: SSM-ядра GPU. Семантика повторяет host layer.cpp и gdn.hpp.
 #include <rt/ssm_cuda.hpp>
+#include <rt/stream.hpp>
 
 #include <cuda_runtime.h>
 
@@ -16,13 +17,21 @@ __global__ void conv_silu_kernel(const float* qkv, const float* cw, const float*
 }
 
 __global__ void l2_kernel(float* x, uint32_t groups, uint32_t s) {
-    const uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t warps = blockDim.x >> 5;
+    const uint32_t g = blockIdx.x * warps + (threadIdx.x >> 5);
     if (g >= groups) return;
+    const uint32_t lane = threadIdx.x & 31;
     float* p = x + static_cast<size_t>(g) * s;
+    // Сумма в double: одна нить на группу давала 19-22 мкс и не грузила SM.
     double ss = 0.0;
-    for (uint32_t i = 0; i < s; ++i) ss += static_cast<double>(p[i]) * p[i];
+    for (uint32_t i = lane; i < s; i += 32) {
+        const double v = p[i];
+        ss += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    ss = __shfl_sync(0xffffffffu, ss, 0);
     const float k = 1.0f / sqrtf(static_cast<float>(ss) + 1e-6f);
-    for (uint32_t i = 0; i < s; ++i) p[i] *= k;
+    for (uint32_t i = lane; i < s; i += 32) p[i] *= k;
 }
 
 // Строгий порядок, как у host: одна нить на строку. Держим для паритет-теста.
@@ -61,16 +70,24 @@ __global__ void decay_beta_kernel(const float* alpha, const float* beta_in, cons
 
 __global__ void gdn_gate_kernel(const float* y, const float* z, const float* w, float* out,
                                 uint32_t hv, uint32_t hk, uint32_t s, float eps) {
-    const uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t warps = blockDim.x >> 5;
+    const uint32_t h = blockIdx.x * warps + (threadIdx.x >> 5);
     if (h >= hv) return;
+    const uint32_t lane = threadIdx.x & 31;
     const float* yh = y + static_cast<size_t>(h) * s;
-    double ss = 0.0;
-    for (uint32_t j = 0; j < s; ++j) ss += static_cast<double>(yh[j]) * yh[j];
-    const float r = 1.0f / sqrtf(static_cast<float>(ss / s) + eps);
+    // Варп на голову вместо одной нити: 48 голов по 5120 элементов держали SM пустыми.
+    float ss = 0.0f;
+    for (uint32_t j = lane; j < s; j += 32) {
+        const float v = yh[j];
+        ss += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    ss = __shfl_sync(0xffffffffu, ss, 0);
+    const float r = 1.0f / sqrtf(ss / static_cast<float>(s) + eps);
     const uint32_t oh = 3u * (h % hk) + h / hk;
     float* o = out + static_cast<size_t>(oh) * s;
     const float* zh = z + static_cast<size_t>(h) * s;
-    for (uint32_t j = 0; j < s; ++j) {
+    for (uint32_t j = lane; j < s; j += 32) {
         const float no = yh[j] * r;
         const float gb = no * w[j];
         const float zc = zh[j];
@@ -95,24 +112,60 @@ __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, c
     float* S = state + static_cast<size_t>(h) * s * s;
     const float g = decay[h];
     const float b = beta[h];
+    // Четыре независимых аккумулятора: цепочка из 128 зависимых FMA давала 47-55 мкс.
     for (uint32_t j = t; j < s; j += blockDim.x) {
-        float acc = 0.0f;
-        for (uint32_t i = 0; i < s; ++i) acc += S[static_cast<size_t>(i) * s + j] * kk[i];
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint32_t i = 0;
+        for (; i + 3 < s; i += 4) {
+            const float* r = S + static_cast<size_t>(i) * s + j;
+            a0 += r[0] * kk[i];
+            a1 += r[s] * kk[i + 1];
+            a2 += r[2 * s] * kk[i + 2];
+            a3 += r[3 * s] * kk[i + 3];
+        }
+        for (; i < s; ++i) a0 += S[static_cast<size_t>(i) * s + j] * kk[i];
+        const float acc = (a0 + a1) + (a2 + a3);
         kv[j] = acc;
         delta[j] = (vh[j] - g * acc) * b;
     }
     __syncthreads();
-    for (uint32_t i = t; i < s; i += blockDim.x) {
-        const float ki = kk[i];
-        float* row = S + static_cast<size_t>(i) * s;
-        for (uint32_t j = 0; j < s; ++j) row[j] = g * row[j] + ki * delta[j];
+    if ((s & 3u) == 0) {
+        const uint32_t n4 = s / 4;
+        const float4* d4 = reinterpret_cast<const float4*>(delta);
+        for (uint32_t i = t; i < s; i += blockDim.x) {
+            const float ki = kk[i];
+            float4* row = reinterpret_cast<float4*>(S + static_cast<size_t>(i) * s);
+            for (uint32_t c = 0; c < n4; ++c) {
+                const float4 dv = d4[c];
+                float4 x = row[c];
+                x.x = fmaf(ki, dv.x, g * x.x);
+                x.y = fmaf(ki, dv.y, g * x.y);
+                x.z = fmaf(ki, dv.z, g * x.z);
+                x.w = fmaf(ki, dv.w, g * x.w);
+                row[c] = x;
+            }
+        }
+    } else {
+        for (uint32_t i = t; i < s; i += blockDim.x) {
+            const float ki = kk[i];
+            float* row = S + static_cast<size_t>(i) * s;
+            for (uint32_t j = 0; j < s; ++j) row[j] = g * row[j] + ki * delta[j];
+        }
     }
     __syncthreads();
     const float inv = 1.0f / sqrtf(static_cast<float>(s));
     for (uint32_t j = t; j < s; j += blockDim.x) {
-        float acc = 0.0f;
-        for (uint32_t i = 0; i < s; ++i) acc += S[static_cast<size_t>(i) * s + j] * qh[i];
-        out[static_cast<size_t>(h) * s + j] = acc * inv;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint32_t i = 0;
+        for (; i + 3 < s; i += 4) {
+            const float* r = S + static_cast<size_t>(i) * s + j;
+            a0 += r[0] * qh[i];
+            a1 += r[s] * qh[i + 1];
+            a2 += r[2 * s] * qh[i + 2];
+            a3 += r[3 * s] * qh[i + 3];
+        }
+        for (; i < s; ++i) a0 += S[static_cast<size_t>(i) * s + j] * qh[i];
+        out[static_cast<size_t>(h) * s + j] = ((a0 + a1) + (a2 + a3)) * inv;
     }
 }
 
@@ -120,56 +173,52 @@ __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, c
 
 bool conv_push_cuda(float* d_hist, const float* d_qkv, float* d_tmp, uint32_t channels) {
     if (!d_hist || !d_qkv || !d_tmp || channels == 0) return false;
+    // Порядок важен: ядра шага идут в rt_stream(), поэтому копии тоже в него.
     const size_t two = 2ull * channels * sizeof(float);
-    if (cudaMemcpy(d_tmp, d_hist + channels, two, cudaMemcpyDeviceToDevice) != cudaSuccess) {
-        return false;
-    }
-    if (cudaMemcpy(d_hist, d_tmp, two, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
-    if (cudaMemcpy(d_hist + 2ull * channels, d_qkv, channels * sizeof(float),
-                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
-        return false;
-    }
-    return true;
+    if (!rt_copy_async(d_tmp, d_hist + channels, two, cudaMemcpyDeviceToDevice)) return false;
+    if (!rt_copy_async(d_hist, d_tmp, two, cudaMemcpyDeviceToDevice)) return false;
+    return rt_copy_async(d_hist + 2ull * channels, d_qkv, channels * sizeof(float),
+                         cudaMemcpyDeviceToDevice);
 }
 
 bool gdn_gate_cuda(const float* d_y, const float* d_z, const float* d_weight, float* d_out,
                    uint32_t hv, uint32_t hk, uint32_t s, float eps) {
     if (!d_y || !d_z || !d_weight || !d_out || hv == 0 || hk == 0 || s == 0) return false;
-    gdn_gate_kernel<<<(hv + 63) / 64, 64>>>(d_y, d_z, d_weight, d_out, hv, hk, s, eps);
+    gdn_gate_kernel<<<(hv + 7) / 8, 256, 0, rt_stream()>>>(d_y, d_z, d_weight, d_out, hv, hk, s, eps);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool conv_silu_cuda(const float* d_qkv, const float* d_cw, const float* d_hist, float* d_sil,
                     uint32_t channels) {
     if (!d_qkv || !d_cw || !d_hist || !d_sil || channels == 0) return false;
-    conv_silu_kernel<<<(channels + 255) / 256, 256>>>(d_qkv, d_cw, d_hist, d_sil, channels);
+    conv_silu_kernel<<<(channels + 255) / 256, 256, 0, rt_stream()>>>(d_qkv, d_cw, d_hist, d_sil, channels);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool l2_norm_cuda(float* d_x, uint32_t groups, uint32_t s) {
     if (!d_x || groups == 0 || s == 0) return false;
-    l2_kernel<<<(groups + 127) / 128, 128>>>(d_x, groups, s);
+    l2_kernel<<<(groups + 7) / 8, 256, 0, rt_stream()>>>(d_x, groups, s);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool matvec_f32_cuda(const float* d_w, uint32_t cols, uint32_t rows, const float* d_a,
                      float* d_out) {
     if (!d_w || !d_a || !d_out || rows == 0 || cols == 0) return false;
-    matvec_f32_kernel<<<(rows + 127) / 128, 128>>>(d_w, cols, rows, d_a, d_out);
+    matvec_f32_kernel<<<(rows + 127) / 128, 128, 0, rt_stream()>>>(d_w, cols, rows, d_a, d_out);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool matvec_f32_warp_cuda(const float* d_w, uint32_t cols, uint32_t rows, const float* d_a,
                          float* d_out) {
     if (!d_w || !d_a || !d_out || rows == 0 || cols == 0) return false;
-    matvec_f32_warp_kernel<<<(rows * 32 + 127) / 128, 128>>>(d_w, cols, rows, d_a, d_out);
+    matvec_f32_warp_kernel<<<(rows * 32 + 127) / 128, 128, 0, rt_stream()>>>(d_w, cols, rows, d_a, d_out);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool decay_beta_cuda(const float* d_alpha, const float* d_beta_in, const float* d_dt,
                      const float* d_a, float* d_decay, float* d_beta, uint32_t n) {
     if (!d_alpha || !d_beta_in || !d_dt || !d_a || !d_decay || !d_beta || n == 0) return false;
-    decay_beta_kernel<<<(n + 127) / 128, 128>>>(d_alpha, d_beta_in, d_dt, d_a, d_decay, d_beta, n);
+    decay_beta_kernel<<<(n + 127) / 128, 128, 0, rt_stream()>>>(d_alpha, d_beta_in, d_dt, d_a, d_decay, d_beta, n);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -181,7 +230,7 @@ bool gdn_step_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const f
         return false;
     }
     const size_t shared = 2ull * s * sizeof(float);
-    gdn_kernel<<<hv, 128, shared>>>(d_state, s, hk, hv, d_q, d_k, d_v, d_decay, d_beta, d_out);
+    gdn_kernel<<<hv, 128, shared, rt_stream()>>>(d_state, s, hk, hv, d_q, d_k, d_v, d_decay, d_beta, d_out);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -19,6 +19,14 @@
 
 using namespace vela::rt;
 
+// pos читается ядром с устройства: тест держит его в device-скаляре.
+static const uint32_t* pos_dev(uint32_t pos) {
+    static uint32_t* d = nullptr;
+    if (!d) cudaMalloc(reinterpret_cast<void**>(&d), sizeof(uint32_t));
+    cudaMemcpy(d, &pos, sizeof pos, cudaMemcpyHostToDevice);
+    return d;
+}
+
 static std::string tn(int il, const char* s) {
     char b[96];
     std::snprintf(b, sizeof b, "blk.%d.%s", il, s);
@@ -355,21 +363,21 @@ static bool run_attn_layer(const GgufFile& g, const HadamardMeta& hm, int il, ui
         return false;
     }
     if (!rms_norm_heads_cuda(d_qh, n_head, head, d_qn, eps) ||
-        !rope_cuda(d_qh, n_head, head, n_rot, pos, rope_base)) {
+        !rope_cuda(d_qh, n_head, head, n_rot, pos_dev(pos), rope_base)) {
         err = "q norm/rope";
         return false;
     }
     if (!rms_norm_heads_cuda(d_kbuf, n_kv, head, d_kn, eps) ||
-        !rope_cuda(d_kbuf, n_kv, head, n_rot, pos, rope_base)) {
+        !rope_cuda(d_kbuf, n_kv, head, n_rot, pos_dev(pos), rope_base)) {
         err = "k norm/rope";
         return false;
     }
-    if (!kv_store_cuda(d_kbuf, d_vbuf, n_kv, head, d_kc, d_vc, pos, ctx)) {
+    if (!kv_store_cuda(d_kbuf, d_vbuf, n_kv, head, d_kc, d_vc, pos_dev(pos), ctx)) {
         err = "kv store";
         return false;
     }
-    if (!attention_cuda(d_qh, d_kc, d_vc, n_head, n_kv, head, pos, ctx, ctx, d_gate, d_obuf,
-                        d_scores)) {
+    if (!attention_cuda(d_qh, d_kc, d_vc, n_head, n_kv, head, pos_dev(pos), ctx, ctx,
+                        d_gate, d_obuf, d_scores)) {
         err = "attention";
         return false;
     }

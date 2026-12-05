@@ -1,5 +1,6 @@
 // Один CUDA-блок на сегмент block_size; бабочки в shared-памяти.
 #include <rt/fwht_cuda.hpp>
+#include <rt/stream.hpp>
 
 #include <cuda_runtime.h>
 
@@ -29,7 +30,8 @@ __global__ void fwht_kernel(float* x, uint32_t block) {
 bool fwht_blocks_cuda(float* d_x, uint32_t width, uint32_t block_size) {
     if (!d_x || width == 0 || block_size == 0 || width % block_size != 0) return false;
     if (block_size > 1024) return false;  // больше потоков на блок не бывает без итераций
-    fwht_kernel<<<width / block_size, block_size, static_cast<size_t>(block_size) * sizeof(float)>>>(
+    fwht_kernel<<<width / block_size, block_size, static_cast<size_t>(block_size) * sizeof(float),
+                  rt_stream()>>>(
         d_x, block_size);
     return cudaGetLastError() == cudaSuccess;
 }

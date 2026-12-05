@@ -9,6 +9,7 @@
 #include <rt/matvec_ptq1_cuda.hpp>
 #include <rt/ptq1.hpp>
 #include <rt/ssm_cuda.hpp>
+#include <rt/stream.hpp>
 
 #include <cuda_runtime.h>
 
@@ -38,7 +39,7 @@ public:
     }
     template <class T>
     T* alloc(size_t n) {
-        if (n == 0) return nullptr;
+        if (n == 0) n = 1;  // префикс без attention-слоёв не должен падать на пустом буфере
         T* p = nullptr;
         if (cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)) != cudaSuccess) return nullptr;
         ptrs_.push_back(p);
@@ -103,10 +104,19 @@ struct Layer {
 };
 
 struct Session {
+    ~Session() {
+        if (graph) cudaGraphExecDestroy(graph);
+        if (stream) cudaStreamDestroy(stream);
+    }
     GgufFile g;
     HadamardMeta hm;
     std::string err;
     DevPool dev;
+
+    // Единый поток шага: ядра, копии и захваченный граф живут в нём.
+    cudaStream_t stream = nullptr;
+    uint32_t* d_pos = nullptr;
+    cudaGraphExec_t graph = nullptr;
 
     uint32_t hidden = 0;
     uint32_t vocab = 0;
@@ -414,25 +424,48 @@ bool alloc_state(Session& s, uint32_t ctx) {
         s.err = "scratch allocation failed";
         return false;
     }
+    if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
+        s.err = "stream creation failed";
+        return false;
+    }
+    rt_set_stream(s.stream);
+    if (!(s.d_pos = s.dev.alloc<uint32_t>(1))) {
+        s.err = "pos allocation failed";
+        return false;
+    }
+    if (cudaMemcpyAsync(s.d_pos, &s.context, sizeof(uint32_t), cudaMemcpyHostToDevice,
+                        s.stream) != cudaSuccess) {
+        s.err = "pos init failed";
+        return false;
+    }
     return true;
+}
+
+bool q8(Session& s, const float* d_a, uint32_t cols) {
+    return quantize_q8_cuda(d_a, s.d_aq, s.d_ad, cols);
+}
+
+// matvec по уже квантованной активации: одна активация идёт в q/k/v и gate/up.
+bool mvq(Session& s, const uint8_t* d_w, uint32_t cols, uint32_t rows, float* d_out) {
+    return matvec_ptq1_split4_cuda(d_w, cols, rows, s.d_aq, s.d_ad, d_out);
 }
 
 bool mv(Session& s, const uint8_t* d_w, uint32_t cols, uint32_t rows, const float* d_a,
         float* d_out) {
-    if (!quantize_q8_cuda(d_a, s.d_aq, s.d_ad, cols)) return false;
-    return matvec_ptq1_split4_cuda(d_w, cols, rows, s.d_aq, s.d_ad, d_out);
+    return q8(s, d_a, cols) && mvq(s, d_w, cols, rows, d_out);
 }
 
 bool copy_dev(float* dst, const float* src, size_t n) {
-    return cudaMemcpy(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess;
+    return rt_copy_async(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice);
 }
 
 bool run_ffn(Session& s, Layer& L, const float* in, float* out) {
     if (!copy_dev(s.d_post, in, s.hidden)) return false;
     if (!rms_norm_heads_cuda(s.d_post, 1, s.hidden, L.pn, s.eps)) return false;
     if (!hadamard_fold_cuda(s.d_post, s.hidden, L.sh, s.hm.block_size)) return false;
-    if (!mv(s, L.fgt, s.hidden, L.ffn, s.d_post, s.d_g)) return false;
-    if (!mv(s, L.fup, s.hidden, L.ffn, s.d_post, s.d_u)) return false;
+    if (!q8(s, s.d_post, s.hidden)) return false;
+    if (!mvq(s, L.fgt, s.hidden, L.ffn, s.d_g)) return false;
+    if (!mvq(s, L.fup, s.hidden, L.ffn, s.d_u)) return false;
     if (!swiglu_cuda(s.d_g, s.d_u, s.d_sw, L.ffn)) return false;
     if (!hadamard_fold_cuda(s.d_sw, L.ffn, L.sf, s.hm.block_size)) return false;
     if (!mv(s, L.fdn, L.ffn, s.hidden, s.d_sw, s.d_down)) return false;
@@ -444,7 +477,8 @@ bool run_ssm(Session& s, Layer& L, const float* in, float* out) {
     if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
     if (!copy_dev(s.d_a, s.d_attn, s.hidden)) return false;
     if (!hadamard_fold_cuda(s.d_a, s.hidden, L.sh, s.hm.block_size)) return false;
-    if (!mv(s, L.wqkv, s.hidden, L.conv_out, s.d_a, s.d_qkv)) return false;
+    if (!q8(s, s.d_a, s.hidden)) return false;
+    if (!mvq(s, L.wqkv, s.hidden, L.conv_out, s.d_qkv)) return false;
     if (!conv_silu_cuda(s.d_qkv, L.cw, L.hist, s.d_sil, L.conv_out)) return false;
     if (!conv_push_cuda(L.hist, s.d_qkv, L.tmp, L.conv_out)) return false;
     if (!l2_norm_cuda(s.d_sil, 2 * L.hk, L.s)) return false;
@@ -455,7 +489,7 @@ bool run_ssm(Session& s, Layer& L, const float* in, float* out) {
     if (!gdn_step_cuda(L.state, L.s, L.hk, L.hv, s.d_sil, s.d_sil + L.hk * L.s,
                        s.d_sil + 2ull * L.hk * L.s, s.d_decay, s.d_beta, s.d_y))
         return false;
-    if (!mv(s, L.wg, s.hidden, L.inner, s.d_a, s.d_z)) return false;
+    if (!mvq(s, L.wg, s.hidden, L.inner, s.d_z)) return false;
     if (!gdn_gate_cuda(s.d_y, s.d_z, L.gn, s.d_fout, L.hv, L.hk, L.s, s.eps)) return false;
     if (!hadamard_fold_cuda(s.d_fout, L.inner, L.si, s.hm.block_size)) return false;
     if (!mv(s, L.wo_ssm, L.inner, s.hidden, s.d_fout, s.d_linear)) return false;
@@ -463,40 +497,23 @@ bool run_ssm(Session& s, Layer& L, const float* in, float* out) {
     return run_ffn(s, L, s.d_res, out);
 }
 
-bool run_attn(Session& s, Layer& L, const float* in, float* out, uint32_t pos) {
+bool run_attn(Session& s, Layer& L, const float* in, float* out) {
     if (!copy_dev(s.d_attn, in, s.hidden)) return false;
     if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
     if (!copy_dev(s.d_a, s.d_attn, s.hidden)) return false;
     if (!hadamard_fold_cuda(s.d_a, s.hidden, L.sh, s.hm.block_size)) return false;
-    if (!mv(s, L.wq, s.hidden, L.q_out, s.d_a, s.d_qg)) return false;
-    if (!mv(s, L.wk, s.hidden, L.kv_out, s.d_a, s.d_kbuf)) return false;
-    if (!mv(s, L.wv, s.hidden, L.kv_out, s.d_a, s.d_vbuf)) return false;
-    s.qg.resize(L.q_out);
-    if (cudaMemcpy(s.qg.data(), s.d_qg, L.q_out * sizeof(float), cudaMemcpyDeviceToHost) !=
-        cudaSuccess)
-        return false;
-    s.qh.resize(static_cast<size_t>(L.n_head) * L.head);
-    s.gate.resize(static_cast<size_t>(L.n_head) * L.head);
-    for (uint32_t h = 0; h < L.n_head; ++h) {
-        std::memcpy(s.qh.data() + static_cast<size_t>(h) * L.head,
-                    s.qg.data() + static_cast<size_t>(h) * 2 * L.head, L.head * sizeof(float));
-        std::memcpy(s.gate.data() + static_cast<size_t>(h) * L.head,
-                    s.qg.data() + (static_cast<size_t>(h) * 2 + 1) * L.head,
-                    L.head * sizeof(float));
-    }
-    if (cudaMemcpy(s.d_qh, s.qh.data(), s.qh.size() * sizeof(float), cudaMemcpyHostToDevice) !=
-        cudaSuccess)
-        return false;
-    if (cudaMemcpy(s.d_gate, s.gate.data(), s.gate.size() * sizeof(float),
-                   cudaMemcpyHostToDevice) != cudaSuccess)
-        return false;
+    if (!q8(s, s.d_a, s.hidden)) return false;
+    if (!mvq(s, L.wq, s.hidden, L.q_out, s.d_qg)) return false;
+    if (!mvq(s, L.wk, s.hidden, L.kv_out, s.d_kbuf)) return false;
+    if (!mvq(s, L.wv, s.hidden, L.kv_out, s.d_vbuf)) return false;
+    if (!split_qgate_cuda(s.d_qg, L.n_head, L.head, s.d_qh, s.d_gate)) return false;
     if (!rms_norm_heads_cuda(s.d_qh, L.n_head, L.head, L.qn, s.eps)) return false;
-    if (!rope_cuda(s.d_qh, L.n_head, L.head, L.n_rot, pos, s.rope_base)) return false;
+    if (!rope_cuda(s.d_qh, L.n_head, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
     if (!rms_norm_heads_cuda(s.d_kbuf, L.n_kv, L.head, L.kn, s.eps)) return false;
-    if (!rope_cuda(s.d_kbuf, L.n_kv, L.head, L.n_rot, pos, s.rope_base)) return false;
-    if (!kv_store_cuda(s.d_kbuf, s.d_vbuf, L.n_kv, L.head, L.kc, L.vc, pos, s.context))
+    if (!rope_cuda(s.d_kbuf, L.n_kv, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
+    if (!kv_store_cuda(s.d_kbuf, s.d_vbuf, L.n_kv, L.head, L.kc, L.vc, s.d_pos, s.context))
         return false;
-    if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, pos, s.context, s.context,
+    if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos, s.context, s.context,
                         s.d_gate, s.d_obuf, s.d_scores))
         return false;
     if (!hadamard_fold_cuda(s.d_obuf, L.n_head * L.head, L.so, s.hm.block_size)) return false;
@@ -514,17 +531,24 @@ bool embed(Session& s, int token, float* dst) {
     s.host_emb.assign(s.hidden, 0.0f);
     ptq1_dequant(s.g.data(*s.emb) + off, s.hidden / kPtq1Group, s.host_emb.data());
     hadamard_unfold(s.host_emb.data(), s.hidden, s.hm);
-    return cudaMemcpy(dst, s.host_emb.data(), s.hidden * sizeof(float),
-                      cudaMemcpyHostToDevice) == cudaSuccess;
+    return rt_copy_async(dst, s.host_emb.data(), s.hidden * sizeof(float),
+                         cudaMemcpyHostToDevice);
 }
 
-bool head_logits(Session& s, const float* d_hidden) {
+// Устройственная часть головы: входит в захваченный граф.
+bool head_gpu(Session& s, const float* d_hidden) {
     if (!copy_dev(s.d_attn, d_hidden, s.hidden)) return false;
     if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, s.d_on, s.eps)) return false;
     if (!hadamard_fold_cuda(s.d_attn, s.hidden, s.d_sh, s.hm.block_size)) return false;
-    if (!mv(s, s.d_ow, s.hidden, s.vocab, s.d_attn, s.d_logits)) return false;
-    return cudaMemcpy(s.host_logits.data(), s.d_logits, s.vocab * sizeof(float),
-                      cudaMemcpyDeviceToHost) == cudaSuccess;
+    return mv(s, s.d_ow, s.hidden, s.vocab, s.d_attn, s.d_logits);
+}
+
+bool head_read(Session& s) {
+    if (!rt_copy_async(s.host_logits.data(), s.d_logits, s.vocab * sizeof(float),
+                       cudaMemcpyDeviceToHost)) {
+        return false;
+    }
+    return cudaStreamSynchronize(s.stream) == cudaSuccess;
 }
 
 uint32_t argmax(const std::vector<float>& v) {
@@ -532,18 +556,70 @@ uint32_t argmax(const std::vector<float>& v) {
         std::max_element(v.begin(), v.end()) - v.begin());
 }
 
-bool step(Session& s, int token, uint32_t pos, const float** hidden_out) {
+// Слой-стек на устройстве; embed и чтение логитов остаются снаружи, в граф не входят.
+bool forward_layers(Session& s, const float** hidden_out) {
     float* in = s.d_x;
     float* out = s.d_out;
-    if (!embed(s, token, in)) { s.err = "embedding failed"; return false; }
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
-        const bool ok = L.attn ? run_attn(s, L, in, out, pos) : run_ssm(s, L, in, out);
+        const bool ok = L.attn ? run_attn(s, L, in, out) : run_ssm(s, L, in, out);
         if (!ok) { s.err = "layer " + std::to_string(i) + " failed"; return false; }
         std::swap(in, out);
     }
     *hidden_out = in;
     return true;
+}
+
+bool capture_step_graph(Session& s) {
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
+        s.err = "stream sync before capture failed";
+        return false;
+    }
+    cudaGraph_t raw = nullptr;
+    if (cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        s.err = "graph capture begin failed";
+        return false;
+    }
+    const float* hidden = nullptr;
+    const bool ok = forward_layers(s, &hidden) && head_gpu(s, hidden);
+    const cudaError_t end = cudaStreamEndCapture(s.stream, &raw);
+    if (!ok) return false;
+    if (end != cudaSuccess || !raw) {
+        s.err = std::string("graph capture end failed: ") + cudaGetErrorString(end);
+        return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t inst = cudaGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
+    cudaGraphDestroy(raw);
+    if (inst != cudaSuccess || !exec) {
+        s.err = std::string("graph instantiate failed: ") + cudaGetErrorString(inst);
+        return false;
+    }
+    s.graph = exec;
+    return true;
+}
+
+// Один токен: embed, позиция на устройство, реплей графа, логиты на хост.
+bool run_token(Session& s, int token, uint32_t pos) {
+    if (!embed(s, token, s.d_x)) {
+        s.err = "embedding failed";
+        return false;
+    }
+    if (cudaMemcpyAsync(s.d_pos, &pos, sizeof pos, cudaMemcpyHostToDevice, s.stream) !=
+        cudaSuccess) {
+        s.err = "pos upload failed";
+        return false;
+    }
+    if (s.graph) {
+        if (cudaGraphLaunch(s.graph, s.stream) != cudaSuccess) {
+            s.err = "graph launch failed";
+            return false;
+        }
+    } else {
+        const float* hidden = nullptr;
+        if (!forward_layers(s, &hidden) || !head_gpu(s, hidden)) return false;
+    }
+    return head_read(s);
 }
 
 double now_ms() {
@@ -584,18 +660,18 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     }
     const GgufKv* tk = s.g.find_kv("tokenizer.ggml.tokens");
 
+    // Если драйвер не умеет захват, работаем прямыми запусками: это медленнее, но верно.
+    if (!capture_step_graph(s)) {
+        std::fprintf(stderr, "velart_gpu: graph capture skipped (%s)\n", s.err.c_str());
+        s.err.clear();
+    }
     uint32_t pos = 0;
-    const float* hidden = nullptr;
     const double t0 = now_ms();
     for (int token : p.prompt) {
-        if (!step(s, token, pos++, &hidden)) {
+        if (!run_token(s, token, pos++)) {
             std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
             return 1;
         }
-    }
-    if (!head_logits(s, hidden)) {
-        std::fprintf(stderr, "velart_gpu: head failed\n");
-        return 1;
     }
     uint32_t id = argmax(s.host_logits);
     const double t1 = now_ms();
@@ -607,12 +683,8 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     ++gen;
     if (eos < 0 || static_cast<int>(id) != eos) {
         while (gen < p.max_new) {
-            if (!step(s, static_cast<int>(id), pos++, &hidden)) {
+            if (!run_token(s, static_cast<int>(id), pos++)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
-                return 1;
-            }
-            if (!head_logits(s, hidden)) {
-                std::fprintf(stderr, "velart_gpu: head failed\n");
                 return 1;
             }
             id = argmax(s.host_logits);
