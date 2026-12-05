@@ -255,10 +255,112 @@ bool open_model(const char* path, GgufFile& g, HadamardMeta& hm, ModelDims& d, s
 
 }  // namespace
 
+// M4b: постоянная сессия агента. Состояние SSM и KV живут в страницах арены
+// между шагами; префикс не пересчитывается, decode идёт по одному токену.
+struct Session {
+    std::unique_ptr<BudgetedArena> ssm;
+    std::vector<int> ssm_slots;
+    uint32_t ssm_state_bytes = 0;
+    uint32_t ssm_conv = 0;
+    std::vector<std::unique_ptr<BudgetedArena>> kv;
+    std::vector<std::vector<int>> kv_slots;
+    std::vector<uint32_t> kv_next_page;
+    uint32_t kv_cap = 0;
+    uint32_t kv_plane = 0;
+    uint32_t kv_n_kv = 0;
+    uint32_t kv_head = 0;
+    uint32_t kv_pages_per_layer = 0;
+    uint32_t pages = 0;
+    uint32_t budget_pages = 0;
+    size_t pos = 0;
+    size_t max_ctx = 0;
+};
+
+static bool session_ssm_page(Session& s, uint32_t il, uint32_t n_layer, uint32_t need_state,
+                             uint32_t conv_out, float** state, float** hist) {
+    if (!s.ssm) {
+        s.ssm_slots.assign(n_layer, -1);
+        s.ssm = std::make_unique<BudgetedArena>(n_layer, need_state, conv_out, kArenaConvWindow,
+                                                kArenaReplayTokens, kArenaJournalTokenBytes,
+                                                kAgentPageBudget);
+        if (!s.ssm->valid()) return false;
+        s.ssm_state_bytes = need_state;
+        s.ssm_conv = conv_out;
+        s.budget_pages = kAgentPageBudget;
+    } else if (need_state != s.ssm_state_bytes || conv_out != s.ssm_conv) {
+        return false;
+    }
+    if (il >= s.ssm_slots.size()) return false;
+    if (s.ssm_slots[il] < 0) {
+        const int slot = s.ssm->alloc(1, il, 1);
+        if (slot < 0) return false;
+        std::memset(s.ssm->arena().state(slot), 0, need_state);
+        std::memset(s.ssm->arena().conv_row(slot, 0), 0,
+                    static_cast<size_t>(conv_out) * kArenaConvWindow * sizeof(float));
+        s.ssm_slots[il] = slot;
+        ++s.pages;
+    }
+    *state = reinterpret_cast<float*>(s.ssm->arena().state(s.ssm_slots[il]));
+    *hist = reinterpret_cast<float*>(s.ssm->arena().conv_row(s.ssm_slots[il], 0));
+    return true;
+}
+
+static bool session_kv_touch(Session& s, uint32_t il, uint32_t n_layer, uint32_t n_kv,
+                             uint32_t head, size_t pos) {
+    if (s.kv.empty()) {
+        const uint64_t per_token = 2ull * n_kv * head * sizeof(float);
+        if (per_token == 0) return false;
+        const uint64_t room = kArenaPageBytes - kArenaHeaderBytes - 4096;
+        s.kv_cap = static_cast<uint32_t>(room / per_token);
+        if (s.kv_cap == 0) return false;
+        s.kv_plane = s.kv_cap * n_kv * head;
+        s.kv_n_kv = n_kv;
+        s.kv_head = head;
+        s.kv_pages_per_layer = static_cast<uint32_t>((s.max_ctx + s.kv_cap - 1) / s.kv_cap);
+        if (s.kv_pages_per_layer == 0) return false;
+        const uint64_t total = uint64_t(kAgentPageBudget) + 16ull * s.kv_pages_per_layer;
+        if (total > 4096) return false;  // 16 ГиБ — потолок сессии
+        s.budget_pages = static_cast<uint32_t>(total);
+        s.kv.resize(n_layer);
+        s.kv_slots.resize(n_layer);
+        s.kv_next_page.assign(n_layer, 0);
+    }
+    if (n_kv != s.kv_n_kv || head != s.kv_head) return false;
+    if (il >= s.kv.size()) return false;
+    const uint32_t page = static_cast<uint32_t>(pos / s.kv_cap);
+    if (page >= s.kv_pages_per_layer) return false;
+    if (!s.kv[il]) {
+        const uint32_t state_bytes =
+            static_cast<uint32_t>(static_cast<uint64_t>(s.kv_plane) * 2 * sizeof(float));
+        s.kv[il] = std::make_unique<BudgetedArena>(s.kv_pages_per_layer, state_bytes, 1, 1, 1, 4,
+                                                   s.kv_pages_per_layer);
+        if (!s.kv[il]->valid()) return false;
+        s.kv_slots[il].clear();
+    }
+    while (s.kv_next_page[il] <= page) {
+        const int slot = s.kv[il]->alloc(1, s.kv_next_page[il], 1);
+        if (slot < 0) return false;
+        std::memset(s.kv[il]->arena().state(slot), 0,
+                    static_cast<uint64_t>(s.kv_plane) * 2 * sizeof(float));
+        s.kv_slots[il].push_back(slot);
+        ++s.kv_next_page[il];
+        ++s.pages;
+    }
+    return true;
+}
+
+static float* session_kv_ptr(Session& s, uint32_t il, uint32_t h, size_t pos, bool want_v) {
+    const uint32_t page = static_cast<uint32_t>(pos / s.kv_cap);
+    const uint32_t off = static_cast<uint32_t>(pos % s.kv_cap);
+    float* base = reinterpret_cast<float*>(s.kv[il]->arena().state(s.kv_slots[il][page]));
+    if (want_v) base += s.kv_plane;
+    return base + (static_cast<size_t>(h) * s.kv_cap + off) * s.kv_head;
+}
+
 // Общий проход: embedding и слои 0..last_layer. Узлы копятся в acc, если он не nullptr.
 static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d,
                          const std::vector<int>& tokens, int last_layer, std::vector<float>& xs,
-                         Acc* acc, bool use_arena, bool verbose) {
+                         Acc* acc, bool use_arena, bool verbose, Session* session) {
     std::string err;
     const GgufTensor* emb = g.find("token_embd.weight");
     const uint32_t hidden = d.hidden;
@@ -366,7 +468,15 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
             float* state = nullptr;
             float* hist = nullptr;
             int arena_slot = -1;
-            if (use_arena) {
+            if (session) {
+                if (!session_ssm_page(*session, static_cast<uint32_t>(il), d.n_layer,
+                                      static_cast<uint32_t>(static_cast<size_t>(hv) * s * s *
+                                                            sizeof(float)),
+                                      conv_out, &state, &hist)) {
+                    std::fprintf(stderr, "velart: layer %d: ssm session page failed\n", il);
+                    return 1;
+                }
+            } else if (use_arena) {
                 const uint32_t need_state = static_cast<uint32_t>(
                     static_cast<size_t>(hv) * s * s * sizeof(float));
                 if (!arena) {
@@ -554,14 +664,14 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
         std::vector<float> qg(q_out), kbuf(kv_out), vbuf(kv_out);
         std::vector<float> qh(static_cast<size_t>(n_head) * head);
         std::vector<float> obuf(static_cast<size_t>(n_head) * head);
-        std::vector<float> scores(tokens.size());
+        std::vector<float> scores(session ? session->max_ctx : tokens.size());
         std::vector<float> res(hidden), lout(hidden);
-        // M1b: KV полного внимания в страницах арены. Страница держит блок из kv_cap
-        // токенов: сначала K-плоскость, затем V-плоскость. В layer-major проходе KV
-        // нужен только внутри слоя, поэтому страницы возвращаются в арену после слоя.
+        // KV: куча, локальная арена (--arena) или страницы сессии (M4b).
         std::vector<float> kcache, vcache;
         std::vector<int> kv_slots;
-        if (use_arena) {
+        if (session) {
+            // страницы сессии создаются по мере роста позиции
+        } else if (use_arena) {
             const uint64_t per_token = 2ull * n_kv * head * sizeof(float);
             if (per_token == 0) {
                 std::fprintf(stderr, "velart: layer %d: kv dims are zero\n", il);
@@ -612,24 +722,17 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
             kcache.assign(static_cast<size_t>(n_kv) * tokens.size() * head, 0.0f);
             vcache.assign(static_cast<size_t>(n_kv) * tokens.size() * head, 0.0f);
         }
-        auto kv_k = [&](uint32_t h, size_t t) -> float* {
+        auto kv_ptr = [&](uint32_t h, size_t p, bool want_v) -> float* {
+            if (session) return session_kv_ptr(*session, static_cast<uint32_t>(il), h, p, want_v);
             if (use_arena) {
-                const size_t p = t / kv_cap;
-                const size_t off = t % kv_cap;
-                float* base = reinterpret_cast<float*>(kv_arena->arena().state(kv_slots[p]));
+                const size_t pg = p / kv_cap;
+                const size_t off = p % kv_cap;
+                float* base = reinterpret_cast<float*>(kv_arena->arena().state(kv_slots[pg]));
+                if (want_v) base += kv_plane;
                 return base + (static_cast<size_t>(h) * kv_cap + off) * head;
             }
-            return kcache.data() + (static_cast<size_t>(h) * tokens.size() + t) * head;
-        };
-        auto kv_v = [&](uint32_t h, size_t t) -> float* {
-            if (use_arena) {
-                const size_t p = t / kv_cap;
-                const size_t off = t % kv_cap;
-                float* base =
-                    reinterpret_cast<float*>(kv_arena->arena().state(kv_slots[p])) + kv_plane;
-                return base + (static_cast<size_t>(h) * kv_cap + off) * head;
-            }
-            return vcache.data() + (static_cast<size_t>(h) * tokens.size() + t) * head;
+            return (want_v ? vcache.data() : kcache.data()) +
+                   (static_cast<size_t>(h) * tokens.size() + p) * head;
         };
         FfnBuf fb;
         fb.norm_r.resize(hidden);
@@ -642,6 +745,12 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
 
         for (size_t t = 0; t < tokens.size(); ++t) {
             float* x = xs.data() + t * hidden;
+            const size_t p = (session ? session->pos : 0) + t;
+            if (session && !session_kv_touch(*session, static_cast<uint32_t>(il), d.n_layer, n_kv,
+                                             head, p)) {
+                std::fprintf(stderr, "velart: layer %d: kv session page failed\n", il);
+                return 1;
+            }
             const float rstd = rms_scale(x, hidden, eps);
             for (uint32_t i = 0; i < hidden; ++i) {
                 norm[i] = x[i] * rstd;
@@ -679,17 +788,17 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
 
             for (uint32_t h = 0; h < n_head; ++h)
                 apply_rope(qh.data() + static_cast<size_t>(h) * head, n_rot,
-                           static_cast<uint32_t>(t), rope_base);
+                           static_cast<uint32_t>(p), rope_base);
             for (uint32_t h = 0; h < n_kv; ++h)
                 apply_rope(kbuf.data() + static_cast<size_t>(h) * head, n_rot,
-                           static_cast<uint32_t>(t), rope_base);
+                           static_cast<uint32_t>(p), rope_base);
             add(node_name("q_rope", il), qh.data(), q_out / 2, t);
             add(node_name("k_rope", il), kbuf.data(), kv_out, t);
 
             // KV-кэш движка f16: паритет считает по округлённым k/v.
             for (uint32_t h = 0; h < n_kv; ++h) {
-                float* kd = kv_k(h, t);
-                float* vd = kv_v(h, t);
+                float* kd = kv_ptr(h, p, false);
+                float* vd = kv_ptr(h, p, true);
                 for (uint32_t i = 0; i < head; ++i) {
                     kd[i] = round_f16(kbuf[static_cast<size_t>(h) * head + i]);
                     vd[i] = round_f16(vbuf[static_cast<size_t>(h) * head + i]);
@@ -704,8 +813,8 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
                 // Ядро flash-attention движка берёт q и k в f16 (классический путь CUDA и CPU),
                 // v — из f16-кэша. Это свойство их ядра, а не модели: без округления q
                 // суммы расходятся на 0.1% (проверено, layer 7).
-                for (size_t j = 0; j <= t; ++j) {
-                    const float* kp = kv_k(kh, j);
+                for (size_t j = 0; j <= p; ++j) {
+                    const float* kp = kv_ptr(kh, j, false);
                     float s = 0.0f;
                     for (uint32_t i = 0; i < head; ++i) s += round_f16(qp[i]) * kp[i];
                     s *= scale;
@@ -713,16 +822,16 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
                     maxs = std::max(maxs, s);
                 }
                 float sum = 0.0f;
-                for (size_t j = 0; j <= t; ++j) {
+                for (size_t j = 0; j <= p; ++j) {
                     scores[j] = std::exp(scores[j] - maxs);
                     sum += scores[j];
                 }
                 float* op = obuf.data() + static_cast<size_t>(h) * head;
                 std::memset(op, 0, head * sizeof(float));
-                for (size_t j = 0; j <= t; ++j) {
-                    const float p = scores[j] / sum;
-                    const float* vp = kv_v(kh, j);
-                    for (uint32_t i = 0; i < head; ++i) op[i] += p * vp[i];
+                for (size_t j = 0; j <= p; ++j) {
+                    const float pj = scores[j] / sum;
+                    const float* vp = kv_ptr(kh, j, true);
+                    for (uint32_t i = 0; i < head; ++i) op[i] += pj * vp[i];
                 }
             }
             add(node_name("attn_pregate", il), obuf.data(), static_cast<size_t>(n_head) * head, t);
@@ -744,12 +853,13 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
             ffn_block(g, hm, il, eps, hidden, ffn, res.data(), lout.data(), fb, row, aq, ad, acc, t);
             std::memcpy(x, lout.data(), hidden * sizeof(float));
         }
-        if (use_arena) {
+        if (use_arena && !session) {
             for (int slot : kv_slots) kv_arena->free(slot);
             kv_slots.clear();
         }
     }
 
+    if (session) session->pos += tokens.size();
     if (kv_arena) {
         std::fprintf(stderr, "kv pages=%u max_per_layer=%u bytes=%llu cap=%u\n", kv_pages_total,
                      kv_pages_max,
@@ -774,7 +884,7 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
     }
     Acc acc;
     std::vector<float> xs;
-    if (stack_forward(g, hm, d, tokens, last_layer, xs, &acc, use_arena, true) != 0) return 1;
+    if (stack_forward(g, hm, d, tokens, last_layer, xs, &acc, use_arena, true, nullptr) != 0) return 1;
     std::printf("tokens %zu hidden %u layers 0..%d eps %.1e\n", tokens.size(), d.hidden,
                 std::min<int>(last_layer < 0 ? d.n_layer - 1 : last_layer, d.n_layer - 1), d.eps);
     print_acc(acc);
@@ -819,7 +929,7 @@ int logits_forward(const char* path, const std::vector<int>& tokens, int last_la
         return 1;
     }
     std::vector<float> xs;
-    if (stack_forward(g, hm, d, tokens, last_layer, xs, nullptr, use_arena, true) != 0) return 1;
+    if (stack_forward(g, hm, d, tokens, last_layer, xs, nullptr, use_arena, true, nullptr) != 0) return 1;
 
     const GgufKv* tk = g.find_kv("tokenizer.ggml.tokens");
     std::vector<float> logits;
@@ -933,23 +1043,35 @@ int generate_forward(const char* path, const GenerateParams& p, std::FILE* out) 
         e && e->kind == GgufKv::Kind::Int) {
         eos = static_cast<int>(e->u);
     }
+    Session session;
+    session.max_ctx = p.prompt.size() + static_cast<size_t>(p.max_new) + 1;
     std::vector<int> tokens = p.prompt;
     uint64_t rng = p.seed ? p.seed : 1u;
     std::vector<float> xs, logits;
+    if (stack_forward(g, hm, d, tokens, p.last_layer, xs, nullptr, false, false, &session) != 0)
+        return 1;
+    if (!head_logits(g, hm, d, xs, tokens.size() - 1, logits, nullptr, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
     for (int step = 0; step < p.max_new; ++step) {
-        if (stack_forward(g, hm, d, tokens, p.last_layer, xs, nullptr, false, false) != 0) return 1;
-        if (!head_logits(g, hm, d, xs, tokens.size() - 1, logits, nullptr, err)) {
-            std::fprintf(stderr, "velart: %s\n", err.c_str());
-            return 1;
-        }
         const uint32_t id = sample_token(logits, p.temp, p.top_k, p.top_p, rng);
         std::string text;
         if (tk && id < tk->strs.size()) text = tk->strs[id];
         std::fprintf(out, "token %u \"%s\"\n", id, text.c_str());
         std::fflush(out);
-        tokens.push_back(static_cast<int>(id));
         if (eos >= 0 && static_cast<int>(id) == eos) break;
+        tokens.assign(1, static_cast<int>(id));
+        if (stack_forward(g, hm, d, tokens, p.last_layer, xs, nullptr, false, false, &session) != 0)
+            return 1;
+        if (!head_logits(g, hm, d, xs, 0, logits, nullptr, err)) {
+            std::fprintf(stderr, "velart: %s\n", err.c_str());
+            return 1;
+        }
     }
+    std::fprintf(stderr, "session pages=%u budget=%u kv_cap=%u pages_per_layer=%u ctx=%zu\n",
+                 session.pages, session.budget_pages, session.kv_cap,
+                 session.kv_pages_per_layer, session.max_ctx);
     g.close();
     return 0;
 }
