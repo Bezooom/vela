@@ -15,6 +15,7 @@
 | [stand.md](stand.md) | железо и замеры стенда |
 | [rework.md](rework.md) | переработка R0–R8: что и почему менялось |
 | [bench-plan.md](bench-plan.md) | как мерить, чтобы числа были сравнимы |
+| [perf-analysis.md](perf-analysis.md) | где уходит время GPU-сессии и что править по приоритету |
 | [glossary.md](glossary.md) | один термин – одно значение |
 | [../PITFALLS.md](../PITFALLS.md) | пойманные ошибки: симптом, корень, проверка заранее |
 | [../plan.md](../plan.md) | история срезов 0–16 |

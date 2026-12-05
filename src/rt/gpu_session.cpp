@@ -420,7 +420,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
 bool mv(Session& s, const uint8_t* d_w, uint32_t cols, uint32_t rows, const float* d_a,
         float* d_out) {
     if (!quantize_q8_cuda(d_a, s.d_aq, s.d_ad, cols)) return false;
-    return matvec_ptq1_cuda(d_w, cols, rows, s.d_aq, s.d_ad, d_out);
+    return matvec_ptq1_split4_cuda(d_w, cols, rows, s.d_aq, s.d_ad, d_out);
 }
 
 bool copy_dev(float* dst, const float* src, size_t n) {
@@ -448,8 +448,8 @@ bool run_ssm(Session& s, Layer& L, const float* in, float* out) {
     if (!conv_silu_cuda(s.d_qkv, L.cw, L.hist, s.d_sil, L.conv_out)) return false;
     if (!conv_push_cuda(L.hist, s.d_qkv, L.tmp, L.conv_out)) return false;
     if (!l2_norm_cuda(s.d_sil, 2 * L.hk, L.s)) return false;
-    if (!matvec_f32_cuda(L.wa, s.hidden, L.hv, s.d_attn, s.d_alpha)) return false;
-    if (!matvec_f32_cuda(L.wb, s.hidden, L.hv, s.d_attn, s.d_betain)) return false;
+    if (!matvec_f32_warp_cuda(L.wa, s.hidden, L.hv, s.d_attn, s.d_alpha)) return false;
+    if (!matvec_f32_warp_cuda(L.wb, s.hidden, L.hv, s.d_attn, s.d_betain)) return false;
     if (!decay_beta_cuda(s.d_alpha, s.d_betain, L.dt, L.da, s.d_decay, s.d_beta, L.hv))
         return false;
     if (!gdn_step_cuda(L.state, L.s, L.hk, L.hv, s.d_sil, s.d_sil + L.hk * L.s,

@@ -10,6 +10,9 @@ bool conv_silu_cuda(const float* d_qkv, const float* d_cw, const float* d_hist, 
 bool l2_norm_cuda(float* d_x, uint32_t groups, uint32_t s);
 bool matvec_f32_cuda(const float* d_w, uint32_t cols, uint32_t rows, const float* d_a,
                      float* d_out);
+// Варп на строку; порядок суммирования другой, для сессии.
+bool matvec_f32_warp_cuda(const float* d_w, uint32_t cols, uint32_t rows, const float* d_a,
+                          float* d_out);
 bool decay_beta_cuda(const float* d_alpha, const float* d_beta_in, const float* d_dt,
                      const float* d_a, float* d_decay, float* d_beta, uint32_t n);
 bool gdn_step_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const float* d_q,

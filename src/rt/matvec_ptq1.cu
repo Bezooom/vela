@@ -79,6 +79,33 @@ __global__ void matvec_ptq1_kernel(const uint8_t* blocks, uint32_t cols, uint32_
     out[r] = acc;
 }
 
+// Строка делится на 4 части между нитями; 32 строки на блок 128 нитей. Больше блоков,
+// чем в «нить на строку», поэтому занятость SM выше на формах с малым числом строк.
+__global__ void matvec_ptq1_split4_kernel(const uint8_t* blocks, uint32_t cols, uint32_t rows,
+                                          const int8_t* aq, const float* ad, float* out) {
+    const uint32_t lane = threadIdx.x & 3u;
+    const uint32_t r = blockIdx.x * 32u + (threadIdx.x >> 2);
+    if (r >= rows) return;
+    const uint32_t nblk = cols / kPtq1Group;
+    const uint8_t* row = blocks + static_cast<uint64_t>(r) * nblk * kPtq1BlockBytes;
+    float acc = 0.0f;
+    for (uint32_t pb = lane; pb < nblk; pb += 4) {
+        float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        ptq1_block_dot(row + static_cast<uint64_t>(pb) * kPtq1BlockBytes, aq + pb * kPtq1Group, p);
+        acc += p[0] * ad[pb * 4 + 0];
+        acc += p[1] * ad[pb * 4 + 1];
+        acc += p[2] * ad[pb * 4 + 2];
+        acc += p[3] * ad[pb * 4 + 3];
+    }
+    __shared__ float sm[32][4];
+    sm[threadIdx.x >> 2][lane] = acc;
+    __syncthreads();
+    if (lane == 0) {
+        out[r] = sm[threadIdx.x >> 2][0] + sm[threadIdx.x >> 2][1] +
+                 sm[threadIdx.x >> 2][2] + sm[threadIdx.x >> 2][3];
+    }
+}
+
 // Q8_0-квантование активации на GPU: блок 32, тот же порядок, что host quantize_q8.
 __global__ void quantize_q8_kernel(const float* x, int8_t* q, float* d, uint32_t cols) {
     const uint32_t b = blockIdx.x;
@@ -106,6 +133,15 @@ bool matvec_ptq1_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
         return false;
     }
     matvec_ptq1_kernel<<<(rows + 31) / 32, 32>>>(d_blocks, cols, rows, d_aq, d_ad, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool matvec_ptq1_split4_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                            const int8_t* d_aq, const float* d_ad, float* d_out) {
+    if (!d_blocks || !d_aq || !d_ad || !d_out || rows == 0 || cols == 0 || cols % kPtq1Group != 0) {
+        return false;
+    }
+    matvec_ptq1_split4_kernel<<<(rows + 31) / 32, 128>>>(d_blocks, cols, rows, d_aq, d_ad, d_out);
     return cudaGetLastError() == cudaSuccess;
 }
 

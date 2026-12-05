@@ -25,6 +25,7 @@ __global__ void l2_kernel(float* x, uint32_t groups, uint32_t s) {
     for (uint32_t i = 0; i < s; ++i) p[i] *= k;
 }
 
+// Строгий порядок, как у host: одна нить на строку. Держим для паритет-теста.
 __global__ void matvec_f32_kernel(const float* w, uint32_t cols, uint32_t rows, const float* a,
                                   float* out) {
     const uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -33,6 +34,19 @@ __global__ void matvec_f32_kernel(const float* w, uint32_t cols, uint32_t rows, 
     float acc = 0.0f;
     for (uint32_t i = 0; i < cols; ++i) acc += row[i] * a[i];
     out[r] = acc;
+}
+
+// Варп на строку: 48 строк по 5120 колонок с одной нитью на строку давали 175 мкс.
+__global__ void matvec_f32_warp_kernel(const float* w, uint32_t cols, uint32_t rows,
+                                       const float* a, float* out) {
+    const uint32_t r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const uint32_t lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    const float* row = w + static_cast<size_t>(r) * cols;
+    float acc = 0.0f;
+    for (uint32_t i = lane; i < cols; i += 32) acc += row[i] * a[i];
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) out[r] = acc;
 }
 
 __device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
@@ -142,6 +156,13 @@ bool matvec_f32_cuda(const float* d_w, uint32_t cols, uint32_t rows, const float
                      float* d_out) {
     if (!d_w || !d_a || !d_out || rows == 0 || cols == 0) return false;
     matvec_f32_kernel<<<(rows + 127) / 128, 128>>>(d_w, cols, rows, d_a, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool matvec_f32_warp_cuda(const float* d_w, uint32_t cols, uint32_t rows, const float* d_a,
+                         float* d_out) {
+    if (!d_w || !d_a || !d_out || rows == 0 || cols == 0) return false;
+    matvec_f32_warp_kernel<<<(rows * 32 + 127) / 128, 128>>>(d_w, cols, rows, d_a, d_out);
     return cudaGetLastError() == cudaSuccess;
 }
 

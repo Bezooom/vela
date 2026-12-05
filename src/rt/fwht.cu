@@ -26,21 +26,12 @@ __global__ void fwht_kernel(float* x, uint32_t block) {
 
 }  // namespace
 
-bool fwht_blocks_cuda(float* x, uint32_t width, uint32_t block_size) {
-    if (!x || width == 0 || block_size == 0 || width % block_size != 0) return false;
+bool fwht_blocks_cuda(float* d_x, uint32_t width, uint32_t block_size) {
+    if (!d_x || width == 0 || block_size == 0 || width % block_size != 0) return false;
     if (block_size > 1024) return false;  // больше потоков на блок не бывает без итераций
-    const size_t bytes = static_cast<size_t>(width) * sizeof(float);
-    void* d = nullptr;
-    if (cudaMalloc(&d, bytes) != cudaSuccess) return false;
-    bool ok = cudaMemcpy(d, x, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    if (ok) {
-        fwht_kernel<<<width / block_size, block_size, static_cast<size_t>(block_size) * sizeof(float)>>>(
-            static_cast<float*>(d), block_size);
-        ok = cudaGetLastError() == cudaSuccess &&
-             cudaMemcpy(x, d, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
-    }
-    cudaFree(d);
-    return ok;
+    fwht_kernel<<<width / block_size, block_size, static_cast<size_t>(block_size) * sizeof(float)>>>(
+        d_x, block_size);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 }  // namespace vela::rt

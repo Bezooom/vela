@@ -55,15 +55,26 @@ __device__ __forceinline__ uint16_t d_f32_to_f16(float f) {
 
 __device__ __forceinline__ float d_round_f16(float f) { return d_f16_to_f32(d_f32_to_f16(f)); }
 
+// Блок на голову: потоки делят s, сумма по блоку в shared. Одна нить на голову
+// с двойной точностью была узким местом (427 мкс на 5120 при heads=1).
 __global__ void rms_heads_kernel(float* x, uint32_t heads, uint32_t s, const float* w,
                                  float eps) {
-    const uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t h = blockIdx.x;
     if (h >= heads) return;
     float* p = x + static_cast<size_t>(h) * s;
-    double ss = 0.0;
-    for (uint32_t i = 0; i < s; ++i) ss += static_cast<double>(p[i]) * p[i];
-    const float r = 1.0f / sqrtf(static_cast<float>(ss / s) + eps);
-    for (uint32_t i = 0; i < s; ++i) p[i] *= r * w[i];
+    const uint32_t t = threadIdx.x;
+    const uint32_t T = blockDim.x;
+    float ss = 0.0f;
+    for (uint32_t i = t; i < s; i += T) ss += p[i] * p[i];
+    __shared__ float red[256];
+    red[t] = ss;
+    __syncthreads();
+    for (uint32_t off = T / 2; off > 0; off >>= 1) {
+        if (t < off) red[t] += red[t + off];
+        __syncthreads();
+    }
+    const float r = 1.0f / sqrtf(red[0] / static_cast<float>(s) + eps);
+    for (uint32_t i = t; i < s; i += T) p[i] *= r * w[i];
 }
 
 __global__ void rope_kernel(float* x, uint32_t heads, uint32_t head_dim, uint32_t n_rot,
@@ -151,7 +162,7 @@ __global__ void attention_kernel(const float* q, const float* kc, const float* v
 bool rms_norm_heads_cuda(float* d_x, uint32_t heads, uint32_t s, const float* d_weight,
                          float eps) {
     if (!d_x || !d_weight || heads == 0 || s == 0) return false;
-    rms_heads_kernel<<<(heads + 63) / 64, 64>>>(d_x, heads, s, d_weight, eps);
+    rms_heads_kernel<<<heads, 256>>>(d_x, heads, s, d_weight, eps);
     return cudaGetLastError() == cudaSuccess;
 }
 

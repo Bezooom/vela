@@ -2,6 +2,8 @@
 #include <rt/fwht_cuda.hpp>
 #include <rt/hadamard.hpp>
 
+#include <cuda_runtime.h>
+
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -26,7 +28,12 @@ int main() {
     }
     b = a;
     fwht_blocks_inplace(a.data(), width, block);
-    CHECK(fwht_blocks_cuda(b.data(), width, block));
+    float* d = nullptr;
+    CHECK(cudaMalloc(reinterpret_cast<void**>(&d), width * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMemcpy(d, b.data(), width * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(fwht_blocks_cuda(d, width, block));
+    CHECK(cudaMemcpy(b.data(), d, width * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    cudaFree(d);
     double worst = 0.0;
     for (uint32_t k = 0; k < width; ++k) {
         worst = std::max(worst, static_cast<double>(std::fabs(a[k] - b[k])));
