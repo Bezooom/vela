@@ -28,7 +28,7 @@
 
 | Подсказка `Hint` | PASS, замер | 2026-11-27, `hint_latency` с LD_PRELOAD (каждое `pread` демона спит 100 мс): ответ `Hint` 0.2 мс, следующий `Alloc` 0.2 мс, `Fill` по подсказке 2.9 мс, промах 101.2 мс. Чтение подсказки идёт своим io_uring, поток демона диск не ждёт |
 | Сумма страницы на GPU | PASS, замер | `page_sum` на GPU0: ядро по 1 048 576 u32, скаляр выделен один раз, повторный вызов даёт то же значение; `Sum` по сокету на странице из `0xA1` дал `0xA1A1A1A1 × 1M` |
-| Резидентная GPU-сессия | PASS, замер | 2026-12-05: `velart_gpu generate` на Bonsai (64 слоя): веса в VRAM 1,2 с, TTFT 171 мс на префикс 4 токена, decode 22,6 tok/s (44 мс/токен); top-1 prefill и decode-шага совпал с host `logits`; `ctest rt_session_gpu`, CUDA 43/43. Host-forward для сравнения около 40 с на токен |
+| Резидентная GPU-сессия | PASS, замер | 2026-12-05: `velart_gpu generate` на Bonsai (64 слоя): веса в VRAM 1,3 с, TTFT 80,8 мс на префикс 4 токена, decode 48,9 tok/s (19,2 мс/токен), шаг в CUDA graph; top-1 prefill и decode-шага совпал с host `logits`; `ctest rt_session_gpu`, CUDA 43/43. Первая итерация была 22,6 tok/s / 171 мс; host-forward около 40 с на токен |
 
 Оба NVMe на корневых портах CPU, не за PCH. Потолок стриминга не DMI.
 

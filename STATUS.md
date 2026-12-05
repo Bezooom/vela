@@ -10,7 +10,7 @@
 | Страница 4 МиБ, freelist без фрагментации | PASS | `ctest` pager: LIFO, Full, BadId, Busy, возврат по обрыву сокета, 100 тыс. alloc/free без аллокаций |
 | Два контекста CUDA, бюджет по `cudaMemGetInfo` | PASS | 2026-12-05: `nvcc` 12.4.131, `ctest` в `build-cuda` 43/43, включая `cuda_start`, `h2d`, `prefetch`, `page_sum`, `fill_addr` и `rt_*_gpu`; замер 27.11: GPU0 5555 страниц, GPU1 2048, `back=0` |
 | CUDA-деквант в 4-МиБ страницу | PASS | 2026-12-05: `rt_page_dequant` – 8192 блока, хост и GPU бит-в-бит, запись по смещению, H2D из pinned байт-в-байт; CUDA 43/43 |
-| GPU PTQ1-matvec | PASS | 2026-12-05: 5120→10240, host 79,1 мс, GPU 0,139 мс, 82,5 ГБ/с, maxdiff 2e-6; тест `rt_matvec_gpu`; CUDA 43/43 |
+| GPU PTQ1-matvec | PASS | 2026-12-05, 5120→10240, host 79,1 мс: strict-ядро (нить на строку, сверка с host) 0,139 мс / 82,5 ГБ/с, maxdiff 2e-6; рабочее split4+`dp4a` 0,027 мс / 425–596 ГБ/с, maxdiff 3,5e-6; тест `rt_matvec_gpu`; CUDA 43/43 |
 | GPU SSM-ядра | PASS | 2026-12-05: conv+SiLU, L2, F32-matvec, decay/beta, шаг GDN; паритет с host 2,4e-7 / 0 / 1,9e-6 / 1,2e-7 / 2,4e-7; тест `rt_ssm_gpu`; CUDA 43/43 |
 | GPU attention/FFN | PASS | 2026-12-05: RMS 0, RoPE 1,2e-7, KV точно, внимание 6e-8, fold 0, SwiGLU 2,3e-7, add точно; тесты `rt_attn_gpu`, `rt_ffn_gpu`; CUDA 43/43 |
 | GPU-слой 0 (SSM) | PASS | 2026-12-05: оркестрация на реальных весах; l_out sum 10,003158 vs host 10,003161, abs 258,208424 vs 258,208405, сэмплы 1e-4; тест `rt_layer0_gpu`; CUDA 43/43 |
