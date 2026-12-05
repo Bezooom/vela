@@ -1,0 +1,220 @@
+// M4c: attention-ядра GPU против host: RMS по головам, RoPE, KV f16, внимание с гейтом.
+#include <rt/attn_cuda.hpp>
+#include <rt/gguf.hpp>
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using namespace vela::rt;
+
+static int failures = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+            ++failures;                                                      \
+        }                                                                    \
+    } while (0)
+
+static float rnd(uint32_t& x, float lo, float hi) {
+    x = x * 1664525u + 1013904223u;
+    const float u = static_cast<float>(static_cast<double>(x) / 4294967295.0);
+    return lo + (hi - lo) * u;
+}
+
+static float round_f16(float x) { return f16_to_f32(f32_to_f16(x)); }
+
+static void apply_rope_host(float* x, uint32_t n_rot, uint32_t pos, float base) {
+    const float scale = std::pow(base, -2.0f / static_cast<float>(n_rot));
+    const uint32_t half = n_rot / 2;
+    float theta = static_cast<float>(pos);
+    for (uint32_t i = 0; i < half; ++i) {
+        const float c = std::cos(theta);
+        const float s = std::sin(theta);
+        const float x0 = x[i];
+        const float x1 = x[i + half];
+        x[i] = x0 * c - x1 * s;
+        x[i + half] = x0 * s + x1 * c;
+        theta *= scale;
+    }
+}
+
+static double max_rel(const std::vector<float>& a, const std::vector<float>& b) {
+    double m = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])) /
+                         std::max(1.0, std::fabs(static_cast<double>(a[i])));
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+static bool to_dev(const void* src, size_t bytes, void** dst) {
+    if (cudaMalloc(dst, bytes) != cudaSuccess) return false;
+    return cudaMemcpy(*dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+int main() {
+    uint32_t x = 20261205u;
+
+    // RMS по головам
+    {
+        const uint32_t heads = 24, s = 256;
+        std::vector<float> v(heads * s), w(s), host;
+        for (auto& e : v) e = rnd(x, -1.0f, 1.0f);
+        for (auto& e : w) e = rnd(x, 0.5f, 1.5f);
+        host = v;
+        for (uint32_t h = 0; h < heads; ++h) {
+            float* p = host.data() + static_cast<size_t>(h) * s;
+            double ss = 0.0;
+            for (uint32_t i = 0; i < s; ++i) ss += static_cast<double>(p[i]) * p[i];
+            const float r = 1.0f / std::sqrt(static_cast<float>(ss / s) + 1e-6f);
+            for (uint32_t i = 0; i < s; ++i) p[i] *= r * w[i];
+        }
+        float *d_x = nullptr, *d_w = nullptr;
+        CHECK(to_dev(v.data(), v.size() * 4, reinterpret_cast<void**>(&d_x)));
+        CHECK(to_dev(w.data(), w.size() * 4, reinterpret_cast<void**>(&d_w)));
+        CHECK(rms_norm_heads_cuda(d_x, heads, s, d_w, 1e-6f));
+        std::vector<float> dev(v.size());
+        CHECK(cudaMemcpy(dev.data(), d_x, v.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        const double md = max_rel(host, dev);
+        CHECK(md < 1e-6);
+        std::printf("rms maxdiff %.2e\n", md);
+        cudaFree(d_x);
+        cudaFree(d_w);
+    }
+
+    // RoPE
+    {
+        const uint32_t heads = 24, head_dim = 256, n_rot = 64, pos = 7;
+        std::vector<float> v(heads * head_dim), host;
+        for (auto& e : v) e = rnd(x, -1.0f, 1.0f);
+        host = v;
+        for (uint32_t h = 0; h < heads; ++h) {
+            apply_rope_host(host.data() + static_cast<size_t>(h) * head_dim, n_rot, pos, 1e7f);
+        }
+        float* d_x = nullptr;
+        CHECK(to_dev(v.data(), v.size() * 4, reinterpret_cast<void**>(&d_x)));
+        CHECK(rope_cuda(d_x, heads, head_dim, n_rot, pos, 1e7f));
+        std::vector<float> dev(v.size());
+        CHECK(cudaMemcpy(dev.data(), d_x, v.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        const double md = max_rel(host, dev);
+        CHECK(md < 1e-5);
+        std::printf("rope maxdiff %.2e\n", md);
+        cudaFree(d_x);
+    }
+
+    const uint32_t n_head = 24, n_kv = 4, head = 256, cap = 64, ctx = 64, pos = 63;
+    std::vector<float> q(n_head * head), gate(n_head * head);
+    for (auto& e : q) e = rnd(x, -1.0f, 1.0f);
+    for (auto& e : gate) e = rnd(x, -1.0f, 1.0f);
+
+    // KV-запись с f16-округлением
+    std::vector<float> k(n_kv * head), vv(n_kv * head);
+    for (auto& e : k) e = rnd(x, -1.0f, 1.0f);
+    for (auto& e : vv) e = rnd(x, -1.0f, 1.0f);
+    std::vector<float> kc(static_cast<size_t>(n_kv) * cap * head, 0.0f);
+    std::vector<float> vc(kc.size(), 0.0f);
+    for (uint32_t h = 0; h < n_kv; ++h) {
+        for (uint32_t i = 0; i < head; ++i) {
+            kc[(static_cast<size_t>(h) * cap + pos) * head + i] = round_f16(k[h * head + i]);
+            vc[(static_cast<size_t>(h) * cap + pos) * head + i] = round_f16(vv[h * head + i]);
+        }
+    }
+    {
+        float *d_k = nullptr, *d_v = nullptr, *d_kc = nullptr, *d_vc = nullptr;
+        CHECK(to_dev(k.data(), k.size() * 4, reinterpret_cast<void**>(&d_k)));
+        CHECK(to_dev(vv.data(), vv.size() * 4, reinterpret_cast<void**>(&d_v)));
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_kc), kc.size() * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_vc), vc.size() * 4) == cudaSuccess);
+        CHECK(cudaMemset(d_kc, 0, kc.size() * 4) == cudaSuccess);
+        CHECK(cudaMemset(d_vc, 0, vc.size() * 4) == cudaSuccess);
+        CHECK(kv_store_cuda(d_k, d_v, n_kv, head, d_kc, d_vc, pos, cap));
+        std::vector<float> kdev(kc.size()), vdev(vc.size());
+        CHECK(cudaMemcpy(kdev.data(), d_kc, kc.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(cudaMemcpy(vdev.data(), d_vc, vc.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(std::memcmp(kdev.data(), kc.data(), kc.size() * 4) == 0);
+        CHECK(std::memcmp(vdev.data(), vc.data(), vc.size() * 4) == 0);
+        std::printf("kv store exact\n");
+        cudaFree(d_k);
+        cudaFree(d_v);
+        cudaFree(d_kc);
+        cudaFree(d_vc);
+    }
+
+    // Внимание: KV заполнен для всех позиций, gейт отдельным массивом.
+    for (uint32_t h = 0; h < n_kv; ++h) {
+        for (uint32_t j = 0; j <= pos; ++j) {
+            for (uint32_t i = 0; i < head; ++i) {
+                kc[(static_cast<size_t>(h) * cap + j) * head + i] =
+                    round_f16(rnd(x, -1.0f, 1.0f));
+                vc[(static_cast<size_t>(h) * cap + j) * head + i] =
+                    round_f16(rnd(x, -1.0f, 1.0f));
+            }
+        }
+    }
+    std::vector<float> host(n_head * head);
+    const uint32_t group = n_head / n_kv;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head));
+    for (uint32_t h = 0; h < n_head; ++h) {
+        const uint32_t kh = h / group;
+        std::vector<float> sc(pos + 1);
+        float mx = -INFINITY;
+        for (uint32_t j = 0; j <= pos; ++j) {
+            float acc = 0.0f;
+            for (uint32_t i = 0; i < head; ++i) {
+                acc += round_f16(q[static_cast<size_t>(h) * head + i]) *
+                       kc[(static_cast<size_t>(kh) * cap + j) * head + i];
+            }
+            sc[j] = acc * scale;
+            mx = std::max(mx, sc[j]);
+        }
+        float sum = 0.0f;
+        for (uint32_t j = 0; j <= pos; ++j) {
+            sc[j] = std::exp(sc[j] - mx);
+            sum += sc[j];
+        }
+        for (uint32_t i = 0; i < head; ++i) {
+            float acc = 0.0f;
+            for (uint32_t j = 0; j <= pos; ++j) {
+                acc += sc[j] / sum * vc[(static_cast<size_t>(kh) * cap + j) * head + i];
+            }
+            const float g = 1.0f / (1.0f + std::exp(-gate[static_cast<size_t>(h) * head + i]));
+            host[static_cast<size_t>(h) * head + i] = acc * g;
+        }
+    }
+    {
+        float *d_q = nullptr, *d_gate = nullptr, *d_kc = nullptr, *d_vc = nullptr;
+        float *d_out = nullptr, *d_scores = nullptr;
+        CHECK(to_dev(q.data(), q.size() * 4, reinterpret_cast<void**>(&d_q)));
+        CHECK(to_dev(gate.data(), gate.size() * 4, reinterpret_cast<void**>(&d_gate)));
+        CHECK(to_dev(kc.data(), kc.size() * 4, reinterpret_cast<void**>(&d_kc)));
+        CHECK(to_dev(vc.data(), vc.size() * 4, reinterpret_cast<void**>(&d_vc)));
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_out), host.size() * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_scores),
+                         static_cast<size_t>(n_head) * ctx * 4) == cudaSuccess);
+        CHECK(attention_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, pos, cap, ctx, d_gate, d_out,
+                             d_scores));
+        std::vector<float> dev(host.size());
+        CHECK(cudaMemcpy(dev.data(), d_out, host.size() * 4, cudaMemcpyDeviceToHost) ==
+              cudaSuccess);
+        const double md = max_rel(host, dev);
+        CHECK(md < 1e-5);
+        std::printf("attention maxdiff %.2e\n", md);
+        cudaFree(d_q);
+        cudaFree(d_gate);
+        cudaFree(d_kc);
+        cudaFree(d_vc);
+        cudaFree(d_out);
+        cudaFree(d_scores);
+    }
+
+    if (failures == 0) std::printf("OK: rt attn gpu\n");
+    return failures == 0 ? 0 : 1;
+}

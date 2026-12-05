@@ -114,6 +114,16 @@ if(VELA_CUDA)
   target_compile_options(test_ssm_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
   add_test(NAME rt_ssm_gpu COMMAND test_ssm_gpu)
 
+  add_executable(test_attn_gpu tests/test_attn_gpu.cpp src/rt/attn_cuda.cu)
+  target_include_directories(test_attn_gpu PRIVATE src)
+  target_compile_options(test_attn_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
+  add_test(NAME rt_attn_gpu COMMAND test_attn_gpu)
+
+  add_executable(test_ffn_gpu tests/test_ffn_gpu.cpp src/rt/ffn_cuda.cu src/rt/fwht.cu)
+  target_include_directories(test_ffn_gpu PRIVATE src)
+  target_compile_options(test_ffn_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
+  add_test(NAME rt_ffn_gpu COMMAND test_ffn_gpu)
+
   add_executable(test_hadamard_gpu tests/test_hadamard_gpu.cpp src/rt/fwht.cu)
   target_include_directories(test_hadamard_gpu PRIVATE src)
   target_compile_options(test_hadamard_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)

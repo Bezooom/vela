@@ -1,0 +1,189 @@
+// M4c: attention-ядра GPU. Семантика повторяет host layer.cpp: RMS по головам,
+// RoPE (NEOX-пары), KV с округлением к f16, softmax и гейт sigmoid.
+#include <rt/attn_cuda.hpp>
+
+#include <cuda_runtime.h>
+
+namespace vela::rt {
+namespace {
+
+__device__ __forceinline__ float d_f16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000) << 16;
+    const uint32_t exp = (h >> 10) & 0x1F;
+    const uint32_t man = h & 0x3FF;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            uint32_t e = 127 - 15 + 1;
+            uint32_t m = man;
+            while ((m & 0x400) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x3FF;
+            bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 0x1F) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else {
+        bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
+    }
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ uint16_t d_f32_to_f16(float f) {
+    const uint32_t bits = __float_as_uint(f);
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const int32_t e = static_cast<int32_t>((bits >> 23) & 0xFFu);
+    const uint32_t man = bits & 0x7FFFFFu;
+    if (e == 0xFF) return static_cast<uint16_t>(sign | (man ? 0x7E00u : 0x7C00u));
+    int32_t he = e - 127 + 15;
+    if (he >= 0x1F) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (he <= 0) {
+        const uint32_t m2 = man | 0x800000u;
+        const int shift = 14 - he;
+        if (shift >= 32) return static_cast<uint16_t>(sign);
+        const uint32_t sub = (m2 + (1u << (shift - 1))) >> shift;
+        return static_cast<uint16_t>(sign | (sub & 0x3FFu));
+    }
+    const uint32_t m = man + 0x1000u;
+    if (m & 0x800000u) return static_cast<uint16_t>(sign | ((he + 1) << 10));
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(he) << 10) | (m >> 13));
+}
+
+__device__ __forceinline__ float d_round_f16(float f) { return d_f16_to_f32(d_f32_to_f16(f)); }
+
+__global__ void rms_heads_kernel(float* x, uint32_t heads, uint32_t s, const float* w,
+                                 float eps) {
+    const uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= heads) return;
+    float* p = x + static_cast<size_t>(h) * s;
+    double ss = 0.0;
+    for (uint32_t i = 0; i < s; ++i) ss += static_cast<double>(p[i]) * p[i];
+    const float r = 1.0f / sqrtf(static_cast<float>(ss / s) + eps);
+    for (uint32_t i = 0; i < s; ++i) p[i] *= r * w[i];
+}
+
+__global__ void rope_kernel(float* x, uint32_t heads, uint32_t head_dim, uint32_t n_rot,
+                            uint32_t pos, float base) {
+    const uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= heads) return;
+    float* p = x + static_cast<size_t>(h) * head_dim;
+    const float scale = powf(base, -2.0f / static_cast<float>(n_rot));
+    const uint32_t half = n_rot / 2;
+    float theta = static_cast<float>(pos);
+    for (uint32_t i = 0; i < half; ++i) {
+        const float c = cosf(theta);
+        const float s = sinf(theta);
+        const float x0 = p[i];
+        const float x1 = p[i + half];
+        p[i] = x0 * c - x1 * s;
+        p[i + half] = x0 * s + x1 * c;
+        theta *= scale;
+    }
+}
+
+__global__ void kv_store_kernel(const float* k, const float* v, uint32_t n_kv, uint32_t head,
+                                float* kc, float* vc, uint32_t pos, uint32_t cap) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_kv * head) return;
+    const uint32_t h = idx / head;
+    const uint32_t i = idx % head;
+    const size_t off = (static_cast<size_t>(h) * cap + pos) * head + i;
+    kc[off] = d_round_f16(k[idx]);
+    vc[off] = d_round_f16(v[idx]);
+}
+
+// Один блок на голову: потоки покрывают позиции score и измерения выхода.
+__global__ void attention_kernel(const float* q, const float* kc, const float* vc,
+                                 uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos,
+                                 uint32_t cap, uint32_t ctx, const float* gate, float* out,
+                                 float* scores) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    const uint32_t group = n_head / n_kv;
+    const uint32_t kh = h / group;
+    const float* qh = q + static_cast<size_t>(h) * head;
+    float* sc = scores + static_cast<size_t>(h) * ctx;
+    __shared__ float red[256];
+
+    float lmax = -INFINITY;
+    for (uint32_t j = t; j <= pos; j += blockDim.x) {
+        const float* kp = kc + (static_cast<size_t>(kh) * cap + j) * head;
+        float acc = 0.0f;
+        for (uint32_t i = 0; i < head; ++i) acc += d_round_f16(qh[i]) * kp[i];
+        sc[j] = acc * (1.0f / sqrtf(static_cast<float>(head)));
+        lmax = fmaxf(lmax, sc[j]);
+    }
+    red[t] = lmax;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (t < stride) red[t] = fmaxf(red[t], red[t + stride]);
+        __syncthreads();
+    }
+    const float mx = red[0];
+    float lsum = 0.0f;
+    for (uint32_t j = t; j <= pos; j += blockDim.x) {
+        sc[j] = expf(sc[j] - mx);
+        lsum += sc[j];
+    }
+    red[t] = lsum;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (t < stride) red[t] += red[t + stride];
+        __syncthreads();
+    }
+    const float sum = red[0];
+    for (uint32_t i = t; i < head; i += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t j = 0; j <= pos; ++j) {
+            acc += sc[j] * vc[(static_cast<size_t>(kh) * cap + j) * head + i];
+        }
+        const float g = 1.0f / (1.0f + expf(-gate[static_cast<size_t>(h) * head + i]));
+        out[static_cast<size_t>(h) * head + i] = acc * (1.0f / sum) * g;
+    }
+}
+
+}  // namespace
+
+bool rms_norm_heads_cuda(float* d_x, uint32_t heads, uint32_t s, const float* d_weight,
+                         float eps) {
+    if (!d_x || !d_weight || heads == 0 || s == 0) return false;
+    rms_heads_kernel<<<(heads + 63) / 64, 64>>>(d_x, heads, s, d_weight, eps);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool rope_cuda(float* d_x, uint32_t heads, uint32_t head_dim, uint32_t n_rot, uint32_t pos,
+               float base) {
+    if (!d_x || heads == 0 || head_dim == 0 || n_rot == 0 || n_rot > head_dim) return false;
+    rope_kernel<<<(heads + 63) / 64, 64>>>(d_x, heads, head_dim, n_rot, pos, base);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool kv_store_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
+                   float* d_kcache, float* d_vcache, uint32_t pos, uint32_t cap) {
+    if (!d_k || !d_v || !d_kcache || !d_vcache || n_kv == 0 || head == 0 || pos >= cap) {
+        return false;
+    }
+    const uint32_t total = n_kv * head;
+    kv_store_kernel<<<(total + 255) / 256, 256>>>(d_k, d_v, n_kv, head, d_kcache, d_vcache, pos,
+                                                  cap);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool attention_cuda(const float* d_q, const float* d_kcache, const float* d_vcache,
+                    uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos, uint32_t cap,
+                    uint32_t ctx, const float* d_gate, float* d_out, float* d_scores) {
+    if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_scores || n_head == 0 ||
+        n_kv == 0 || head == 0 || n_head % n_kv != 0 || pos >= cap || pos >= ctx ||
+        head > 256) {
+        return false;
+    }
+    attention_kernel<<<n_head, 256>>>(d_q, d_kcache, d_vcache, n_head, n_kv, head, pos, cap, ctx,
+                                      d_gate, d_out, d_scores);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+}  // namespace vela::rt
