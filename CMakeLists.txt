@@ -160,3 +160,13 @@ target_link_libraries(test_hadamard PRIVATE vela_rt)
 target_compile_options(test_hadamard PRIVATE -Wall -Wextra -Werror)
 add_test(NAME rt_hadamard COMMAND test_hadamard)
 add_test(NAME rt_bonsai_cli COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bonsai_cli.sh $<TARGET_FILE:velart>)
+
+# M1: состояние SSM-слоёв в страницах арены. Тест идёт на реальной модели, если она есть.
+set(VELA_BONSAI_GGUF "$ENV{BONSAI_GGUF}" CACHE FILEPATH "Bonsai GGUF for layer arena parity")
+if(NOT VELA_BONSAI_GGUF AND EXISTS "/home/bezoom/storage/vela/models/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf")
+  set(VELA_BONSAI_GGUF "/home/bezoom/storage/vela/models/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf")
+endif()
+if(VELA_BONSAI_GGUF)
+  add_test(NAME layer_arena COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_layer_arena.sh
+           $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF})
+endif()

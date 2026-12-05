@@ -9,6 +9,7 @@
 // блоками 32. Остальное — FP32.
 #include <rt/layer.hpp>
 
+#include <rt/budget.hpp>
 #include <rt/gdn.hpp>
 #include <rt/gguf.hpp>
 #include <rt/hadamard.hpp>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -256,7 +258,7 @@ bool open_model(const char* path, GgufFile& g, HadamardMeta& hm, ModelDims& d, s
 // Общий проход: embedding и слои 0..last_layer. Узлы копятся в acc, если он не nullptr.
 static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d,
                          const std::vector<int>& tokens, int last_layer, std::vector<float>& xs,
-                         Acc* acc) {
+                         Acc* acc, bool use_arena) {
     std::string err;
     const GgufTensor* emb = g.find("token_embd.weight");
     const uint32_t hidden = d.hidden;
@@ -285,6 +287,13 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
     std::vector<float> row;
     std::vector<int8_t> aq;
     std::vector<float> ad;
+
+    // M1: состояние GDN и история свёртки живут в странице арены, а не в куче.
+    // Арена создаётся на первом SSM-слое, когда известны размеры; дальше страницы
+    // остаются за агентом до конца прохода, как в продуктовом цикле.
+    std::unique_ptr<BudgetedArena> arena;
+    uint32_t arena_state_bytes = 0;
+    uint32_t arena_conv_channels = 0;
 
     for (int il = 0; il <= last_layer; ++il) {
         const bool is_attn = g.find(tensor_name(il, "attn_q.weight")) != nullptr;
@@ -343,8 +352,42 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
             std::vector<float> y(inner), ypre(inner), gatebuf(inner), final_out(inner), norm_o(inner);
             std::vector<float> z(inner), linear(hidden), res(hidden), lout(hidden);
             std::vector<float> gate(ffn), up(ffn), sw(ffn), down(hidden);
-            std::vector<float> state(static_cast<size_t>(hv) * s * s, 0.0f);
-            std::vector<float> hist(3 * static_cast<size_t>(conv_out), 0.0f);
+            std::vector<float> state_heap, hist_heap;
+            float* state = nullptr;
+            float* hist = nullptr;
+            int arena_slot = -1;
+            if (use_arena) {
+                const uint32_t need_state = static_cast<uint32_t>(
+                    static_cast<size_t>(hv) * s * s * sizeof(float));
+                if (!arena) {
+                    arena = std::make_unique<BudgetedArena>(d.n_layer, need_state, conv_out,
+                                                            kArenaConvWindow, kArenaReplayTokens,
+                                                            kArenaJournalTokenBytes);
+                    if (!arena->valid()) {
+                        std::fprintf(stderr, "velart: arena page does not fit layer %d dims\n", il);
+                        return 1;
+                    }
+                    arena_state_bytes = need_state;
+                    arena_conv_channels = conv_out;
+                } else if (need_state != arena_state_bytes || conv_out != arena_conv_channels) {
+                    std::fprintf(stderr, "velart: layer %d: arena dims differ from layer 0\n", il);
+                    return 1;
+                }
+                arena_slot = arena->alloc(1, static_cast<uint32_t>(il), 1);
+                if (arena_slot < 0) {
+                    std::fprintf(stderr, "velart: layer %d: arena alloc failed\n", il);
+                    return 1;
+                }
+                state = reinterpret_cast<float*>(arena->arena().state(arena_slot));
+                hist = reinterpret_cast<float*>(arena->arena().conv_row(arena_slot, 0));
+                std::memset(state, 0, need_state);
+                std::memset(hist, 0, 3 * static_cast<size_t>(conv_out) * sizeof(float));
+            } else {
+                state_heap.assign(static_cast<size_t>(hv) * s * s, 0.0f);
+                hist_heap.assign(3 * static_cast<size_t>(conv_out), 0.0f);
+                state = state_heap.data();
+                hist = hist_heap.data();
+            }
             std::vector<float> kv_scratch(s), delta_scratch(s);
             FfnBuf fb;
             fb.norm_r.resize(hidden);
@@ -379,9 +422,9 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
                 }
                 add(node_name("conv_raw", il), raw.data(), conv_out, t);
                 add(node_name("conv_silu", il), sil.data(), conv_out, t);
-                std::memcpy(hist.data(), hist.data() + conv_out,
+                std::memcpy(hist, hist + conv_out,
                             2 * static_cast<size_t>(conv_out) * sizeof(float));
-                std::memcpy(hist.data() + 2 * static_cast<size_t>(conv_out), qkv.data(),
+                std::memcpy(hist + 2 * static_cast<size_t>(conv_out), qkv.data(),
                             static_cast<size_t>(conv_out) * sizeof(float));
 
                 // L2 по каждой голове q и k (2*hk групп по s).
@@ -403,8 +446,9 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
                 const float* qp = sil.data();
                 const float* kp = sil.data() + static_cast<size_t>(hk) * s;
                 const float* vp = sil.data() + 2 * static_cast<size_t>(hk) * s;
-                gdn_step(state.data(), gd, qp, kp, vp, decay.data(), beta.data(), y.data(),
+                gdn_step(state, gd, qp, kp, vp, decay.data(), beta.data(), y.data(),
                          kv_scratch.data(), delta_scratch.data());
+                if (arena_slot >= 0) arena->touch(arena_slot, static_cast<uint32_t>(t));
 
                 matvec_q8(g, *wg, hidden, inner, a.data(), z.data(), row, aq, ad);
 
@@ -618,10 +662,15 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
         }
     }
 
+    if (arena) {
+        std::fprintf(stderr, "arena pages=%u bytes=%llu evicts=%u\n", arena->used(),
+                     static_cast<unsigned long long>(arena->arena_bytes()), arena->evicts());
+    }
     return 0;
 }
 
-int layers_forward(const char* path, const std::vector<int>& tokens, int last_layer) {
+int layers_forward(const char* path, const std::vector<int>& tokens, int last_layer,
+                   bool use_arena) {
     GgufFile g;
     HadamardMeta hm;
     ModelDims d;
@@ -632,7 +681,7 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
     }
     Acc acc;
     std::vector<float> xs;
-    if (stack_forward(g, hm, d, tokens, last_layer, xs, &acc) != 0) return 1;
+    if (stack_forward(g, hm, d, tokens, last_layer, xs, &acc, use_arena) != 0) return 1;
     std::printf("tokens %zu hidden %u layers 0..%d eps %.1e\n", tokens.size(), d.hidden,
                 std::min<int>(last_layer < 0 ? d.n_layer - 1 : last_layer, d.n_layer - 1), d.eps);
     print_acc(acc);
@@ -640,7 +689,8 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
     return 0;
 }
 
-int logits_forward(const char* path, const std::vector<int>& tokens, int last_layer) {
+int logits_forward(const char* path, const std::vector<int>& tokens, int last_layer,
+                   bool use_arena) {
     GgufFile g;
     HadamardMeta hm;
     ModelDims d;
@@ -650,7 +700,7 @@ int logits_forward(const char* path, const std::vector<int>& tokens, int last_la
         return 1;
     }
     std::vector<float> xs;
-    if (stack_forward(g, hm, d, tokens, last_layer, xs, nullptr) != 0) return 1;
+    if (stack_forward(g, hm, d, tokens, last_layer, xs, nullptr, use_arena) != 0) return 1;
 
     const GgufTensor* on = need(g, "output_norm.weight", 0, 1, err);
     const GgufTensor* ow = need(g, "output.weight", 143, 2, err);

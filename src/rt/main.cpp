@@ -31,8 +31,8 @@ void usage() {
                  "  velart hadamard     FILE\n"
                  "  velart gguf-dump    FILE --tensor NAME --blocks N --out PATH\n"
                  "  velart embd         FILE --token N [--out PATH]\n"
-                 "  velart layers       FILE --tokens N,M [--last L]\n"
-                 "  velart logits       FILE --tokens N,M [--last L]\n");
+                 "  velart layers       FILE --tokens N,M [--last L] [--arena]\n"
+                 "  velart logits       FILE --tokens N,M [--last L] [--arena]\n");
 }
 
 std::string human(uint64_t bytes) {
@@ -602,6 +602,7 @@ int main(int argc, char** argv) {
         const bool want_logits = cmd == "logits";
         const char* file = nullptr;
         int last = want_logits ? -1 : 0;  // logits по умолчанию — весь стек
+        bool use_arena = false;
         std::vector<int> tokens;
         for (int k = 2; k < argc; ++k) {
             const std::string f = argv[k];
@@ -619,6 +620,8 @@ int main(int argc, char** argv) {
                     tokens.push_back(static_cast<int>(v));
                     list = *endp == ',' ? endp + 1 : endp;
                 }
+            } else if (f == "--arena") {
+                use_arena = true;
             } else if (!file) {
                 file = argv[k];
             } else {
@@ -630,7 +633,8 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
-        return want_logits ? logits_forward(file, tokens, last) : layers_forward(file, tokens, last);
+        return want_logits ? logits_forward(file, tokens, last, use_arena)
+                           : layers_forward(file, tokens, last, use_arena);
     }
     if (cmd == "embd") {
         const char* file = nullptr;
