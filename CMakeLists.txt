@@ -99,6 +99,11 @@ if(VELA_CUDA)
   target_compile_options(test_ptq1_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
   add_test(NAME rt_ptq1_gpu COMMAND test_ptq1_gpu)
 
+  add_executable(test_page_dequant tests/test_page_dequant.cpp src/rt/ptq1.cu)
+  target_include_directories(test_page_dequant PRIVATE src)
+  target_compile_options(test_page_dequant PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
+  add_test(NAME rt_page_dequant COMMAND test_page_dequant)
+
   add_executable(test_hadamard_gpu tests/test_hadamard_gpu.cpp src/rt/fwht.cu)
   target_include_directories(test_hadamard_gpu PRIVATE src)
   target_compile_options(test_hadamard_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)

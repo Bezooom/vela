@@ -8,12 +8,13 @@
 | Требование | Вердикт | Факт (evidence) |
 | --- | --- | --- |
 | Страница 4 МиБ, freelist без фрагментации | PASS | `ctest` pager: LIFO, Full, BadId, Busy, возврат по обрыву сокета, 100 тыс. alloc/free без аллокаций |
-| Два контекста CUDA, бюджет по `cudaMemGetInfo` | PASS | 2026-12-05: `nvcc` 12.4.131, `ctest` в `build-cuda` 33/33, включая `cuda_start`, `h2d`, `prefetch`, `page_sum`, `fill_addr` и `rt_*_gpu`; замер 27.11: GPU0 5555 страниц, GPU1 2048, `back=0` |
+| Два контекста CUDA, бюджет по `cudaMemGetInfo` | PASS | 2026-12-05: `nvcc` 12.4.131, `ctest` в `build-cuda` 34/34, включая `cuda_start`, `h2d`, `prefetch`, `page_sum`, `fill_addr` и `rt_*_gpu`; замер 27.11: GPU0 5555 страниц, GPU1 2048, `back=0` |
+| CUDA-деквант в 4-МиБ страницу | PASS | 2026-12-05: `rt_page_dequant` – 8192 блока, хост и GPU бит-в-бит, запись по смещению, H2D из pinned байт-в-байт; CUDA 34/34 |
 | Сокет v1, два клиента, битый кадр не роняет демон | PASS | `ctest` socket, fill_proto, cli |
 | `Fill` пишет в выданную страницу, `Sum` считает её ядром | PASS | `test_page_sum`: `0xA1A1A1A1 × 1M`; контракт `Fill=6`, `Sum=7`, `Hint=8` |
 | `Hint` не ждёт диск | PASS | `hint_latency`: ответ 0,2 мс, следующий `Alloc` 0,2 мс, промах 101,2 мс |
 | Свой io_uring и `O_DIRECT` | PASS | `ctest` uring, uring_shard; чтение 4 МиБ с `O_DIRECT` |
-| GGUF Bonsai и деквант PTQ1_0 | PASS | `velart gguf-inspect`: 851 тензор, payload совпал; `gguf-verify` на 8192 блоках; хост и GPU бит-в-бит (2026-12-05: `rt_ptq1_gpu` в составе 33/33) |
+| GGUF Bonsai и деквант PTQ1_0 | PASS | `velart gguf-inspect`: 851 тензор, payload совпал; `gguf-verify` на 8192 блоках; хост и GPU бит-в-бит (2026-12-05: `rt_ptq1_gpu` в составе 34/34) |
 | Hadamard 1024 и знаки | PASS | `embd_parity`: узлы `GET_ROWS`, `MUL_MAT(H)`, `MUL(signs)` совпали с Prism |
 | Forward слоя 0 (Gated DeltaNet) | PASS | `layer0_parity.sh`: все узлы в бюджете, `l_out-0` 0,04 при L1 1068 |
 | Forward attention-слоёв | PASS | слои 3 и 7, 1/2/6 токенов; суммы в бюджете, значения – по полосе `1% + max(0.02, 2·|cpu−gpu|)` |
@@ -23,8 +24,8 @@
 | Свёртка при откате | PASS по механике | окно + pending, коммит сдвигает окно; проверено байтами, не паритетом слоя |
 | Санитайзеры | PASS | TSan 22/22, ASan/UBSan чисто на арене и пейджере |
 | Бюджет демона: 48 страниц на агента, вытеснение по политике | PASS | 2026-12-03: `ctest budget`, `arena_budget`; вытеснение страниц своего владельца и по всей арене, `Free` вытесненной страницы чужим – `Denied`, журнал снимается вместе со страницей; хостовый `ctest` 24/24 |
-| Арена в forward: SSM-состояние | PASS | 2026-12-05: `velart layers --arena`, слои 0..7 и стек 0..63 – stdout совпал с кучей; 48 страниц, 192 МиБ, `evicts=0`; `ctest layer_arena`, хост 25/25, CUDA 33/33 |
-| KV полного внимания в арене | PASS | 2026-12-05: `--arena`, слои 0..7 и стек 0..63 – stdout совпал с кучей; 16 KV-страниц = 64 МиБ на однотокенный проход, блок 503 токена, `max_per_layer=1`; тест `layer_arena` (хост 25/25, CUDA 33/33) |
+| Арена в forward: SSM-состояние | PASS | 2026-12-05: `velart layers --arena`, слои 0..7 и стек 0..63 – stdout совпал с кучей; 48 страниц, 192 МиБ, `evicts=0`; `ctest layer_arena`, хост 25/25, CUDA 34/34 |
+| KV полного внимания в арене | PASS | 2026-12-05: `--arena`, слои 0..7 и стек 0..63 – stdout совпал с кучей; 16 KV-страниц = 64 МиБ на однотокенный проход, блок 503 токена, `max_per_layer=1`; тест `layer_arena` (хост 25/25, CUDA 34/34) |
 | Скорость | не проверено как продукт | хостовый путь около 40 с на токен; CUDA-ядер нет |
 
 ## Что измерено, а что взято из спецификации

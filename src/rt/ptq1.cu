@@ -61,6 +61,12 @@ __global__ void ptq1_kernel(const uint8_t* blocks, uint32_t nblocks, float* out)
 
 }  // namespace
 
+bool ptq1_dequant_cuda_into(const uint8_t* d_blocks, uint32_t nblocks, float* d_out) {
+    if (!d_blocks || !d_out || nblocks == 0) return false;
+    ptq1_kernel<<<(nblocks + 127) / 128, 128>>>(d_blocks, nblocks, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool ptq1_dequant_cuda(const uint8_t* blocks, uint32_t nblocks, float* out) {
     if (!blocks || !out || nblocks == 0) return false;
     const size_t in_bytes = static_cast<size_t>(nblocks) * 28;
