@@ -88,6 +88,7 @@ if(VELA_CUDA)
   target_include_directories(test_fill_addr PRIVATE src)
   add_test(NAME fill_addr COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fill_addr.sh
            $<TARGET_FILE:velad_cuda> $<TARGET_FILE:test_fill_addr>)
+  set_tests_properties(cuda_start h2d prefetch fill_addr PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(test_dequant_gpu tests/test_dequant_gpu.cpp src/rt/dequant.cu)
   target_include_directories(test_dequant_gpu PRIVATE src)

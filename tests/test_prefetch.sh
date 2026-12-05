@@ -2,6 +2,18 @@
 # --prefetch выключен, пока нет Hint. Демон не должен поднимать сокет.
 set -euo pipefail
 
+nvis=${CUDA_VISIBLE_DEVICES:-}
+if [ -n "$nvis" ]; then
+    nvis=$(awk -F, '{print NF}' <<<"$nvis")
+else
+    nvis=$(nvidia-smi -L 2>/dev/null | wc -l)
+fi
+if [ "${nvis:-0}" -lt 2 ]; then
+    echo "SKIP: нужно две видимые CUDA-карты (видно ${nvis:-0})"
+    exit 77
+fi
+
+
 VELAD="$1"
 TESTBIN="$2"
 XRD="${XDG_RUNTIME_DIR:-/tmp}"

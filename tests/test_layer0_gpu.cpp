@@ -89,11 +89,37 @@ static bool matvec_dev(const uint8_t* d_w, uint32_t cols, uint32_t rows, const f
     return matvec_ptq1_cuda(d_w, cols, rows, d_aq, d_ad, d_out);
 }
 
+
+static bool pick_device() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
+    if (n == 1) {
+        if (cudaSetDevice(0) != cudaSuccess) return false;
+        size_t f = 0, t = 0;
+        if (cudaMemGetInfo(&f, &t) == cudaSuccess) std::printf("cuda device 0 free %zu MiB\n", f >> 20);
+        return true;
+    }
+    int best = 0;
+    size_t bestfree = 0;
+    for (int i = 0; i < n; ++i) {
+        size_t f = 0, t = 0;
+        if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&f, &t) != cudaSuccess) continue;
+        if (f > bestfree) {
+            bestfree = f;
+            best = i;
+        }
+    }
+    if (cudaSetDevice(best) != cudaSuccess) return false;
+    std::printf("cuda device %d free %zu MiB\n", best, bestfree >> 20);
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::printf("usage: test_layer0_gpu VELART MODEL\n");
         return 2;
     }
+    if (!pick_device()) { std::printf("FAIL: no CUDA device\n"); return 1; }
     const char* velart = argv[1];
     const char* model = argv[2];
 

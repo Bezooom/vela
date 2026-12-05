@@ -408,6 +408,31 @@ static bool embed_token(const GgufFile& g, const GgufTensor& emb, const Hadamard
     return true;
 }
 
+
+static bool pick_device() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
+    if (n == 1) {
+        if (cudaSetDevice(0) != cudaSuccess) return false;
+        size_t f = 0, t = 0;
+        if (cudaMemGetInfo(&f, &t) == cudaSuccess) std::printf("cuda device 0 free %zu MiB\n", f >> 20);
+        return true;
+    }
+    int best = 0;
+    size_t bestfree = 0;
+    for (int i = 0; i < n; ++i) {
+        size_t f = 0, t = 0;
+        if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&f, &t) != cudaSuccess) continue;
+        if (f > bestfree) {
+            bestfree = f;
+            best = i;
+        }
+    }
+    if (cudaSetDevice(best) != cudaSuccess) return false;
+    std::printf("cuda device %d free %zu MiB\n", best, bestfree >> 20);
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc < 4) {
         std::printf("usage: test_stack_gpu VELART MODEL LAST [TOKEN...]\n");
@@ -416,6 +441,7 @@ int main(int argc, char** argv) {
     const char* velart = argv[1];
     const char* model = argv[2];
     const int last = std::atoi(argv[3]);
+    if (!pick_device()) { std::printf("FAIL: no CUDA device\n"); return 1; }
     std::vector<int> tokens;
     for (int i = 4; i < argc; ++i) tokens.push_back(std::atoi(argv[i]));
     const bool multi = !tokens.empty();
@@ -576,8 +602,9 @@ int main(int argc, char** argv) {
     if (std::fabs(g_abs - h_abs) > abs_tol && !multi) ++fails;
     const double gs[6] = {lout[0], lout[1], lout[2], lout[hidden - 3], lout[hidden - 2],
                           lout[hidden - 1]};
-    // Мультитокен на полном стеке: 4 токена дают 3-5% накопления (host Q8 vs GPU PTQ1),
-    // поэтому строгая полоса 1% держится на мелком стеке, а на полном допускается 5%.
+    // Мультитокен на полном стеке: 4 токена дают 3-5% накопления различий порядка округления
+    // в ядрах (rms, attention, silu); поэтому строгая полоса 1% держится на мелком стеке,
+    // а на полном допускается 5%. Причина не локализована до одного ядра.
     const double rel = (multi && last > 31) ? 0.05 : 0.01;
     for (int i = 0; i < 6; ++i) {
         const double tol = rel * std::max(1.0, std::fabs(h_s[i])) + 0.02;
