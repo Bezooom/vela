@@ -508,10 +508,11 @@ bool run_attn(Session& s, Layer& L, const float* in, float* out, uint32_t pos) {
 bool embed(Session& s, int token, float* dst) {
     if (token < 0) return false;
     const uint64_t row = static_cast<uint64_t>(s.hidden) / kPtq1Group * kPtq1BlockBytes;
-    if (static_cast<uint64_t>(token) * s.hidden >= s.emb->nbytes()) return false;
+    const uint64_t vocab = s.emb->dims[1];
+    const uint64_t off = static_cast<uint64_t>(token) * row;
+    if (static_cast<uint64_t>(token) >= vocab || off + row > s.emb->nbytes()) return false;
     s.host_emb.assign(s.hidden, 0.0f);
-    ptq1_dequant(s.g.data(*s.emb) + static_cast<uint64_t>(token) * row, s.hidden / kPtq1Group,
-                 s.host_emb.data());
+    ptq1_dequant(s.g.data(*s.emb) + off, s.hidden / kPtq1Group, s.host_emb.data());
     hadamard_unfold(s.host_emb.data(), s.hidden, s.hm);
     return cudaMemcpy(dst, s.host_emb.data(), s.hidden * sizeof(float),
                       cudaMemcpyHostToDevice) == cudaSuccess;
