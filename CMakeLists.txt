@@ -175,3 +175,7 @@ if(VELA_BONSAI_GGUF)
   add_test(NAME layer_arena COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_layer_arena.sh
            $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF})
 endif()
+if(VELA_BONSAI_GGUF)
+  add_test(NAME generate COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generate.sh
+           $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF})
+endif()

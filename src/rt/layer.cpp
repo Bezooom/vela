@@ -258,7 +258,7 @@ bool open_model(const char* path, GgufFile& g, HadamardMeta& hm, ModelDims& d, s
 // Общий проход: embedding и слои 0..last_layer. Узлы копятся в acc, если он не nullptr.
 static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d,
                          const std::vector<int>& tokens, int last_layer, std::vector<float>& xs,
-                         Acc* acc, bool use_arena) {
+                         Acc* acc, bool use_arena, bool verbose) {
     std::string err;
     const GgufTensor* emb = g.find("token_embd.weight");
     const uint32_t hidden = d.hidden;
@@ -341,8 +341,9 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
                 std::fprintf(stderr, "velart: layer %d: inconsistent tensor shapes\n", il);
                 return 1;
             }
-            std::printf("layer %d ssm conv %u inner %u ssm_s %u hk %u hv %u\n", il, conv_out, inner,
-                        s, hk, hv);
+            if (verbose)
+                std::printf("layer %d ssm conv %u inner %u ssm_s %u hk %u hv %u\n", il, conv_out,
+                            inner, s, hk, hv);
 
             GdnDims gd;
             gd.s = s;
@@ -540,8 +541,9 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
         float rope_base = 1e7f;
         if (const GgufKv* e = g.find_kv("qwen35.rope.freq_base")) rope_base = static_cast<float>(e->f);
         if (n_rot > head) n_rot = head;
-        std::printf("layer %d attn heads %u kv %u head %u n_rot %u base %.0e\n", il, n_head, n_kv,
-                    head, n_rot, rope_base);
+        if (verbose)
+            std::printf("layer %d attn heads %u kv %u head %u n_rot %u base %.0e\n", il, n_head,
+                        n_kv, head, n_rot, rope_base);
 
         const float* anw = reinterpret_cast<const float*>(g.data(*an));
         const float* qnw = reinterpret_cast<const float*>(g.data(*qn));
@@ -772,12 +774,38 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
     }
     Acc acc;
     std::vector<float> xs;
-    if (stack_forward(g, hm, d, tokens, last_layer, xs, &acc, use_arena) != 0) return 1;
+    if (stack_forward(g, hm, d, tokens, last_layer, xs, &acc, use_arena, true) != 0) return 1;
     std::printf("tokens %zu hidden %u layers 0..%d eps %.1e\n", tokens.size(), d.hidden,
                 std::min<int>(last_layer < 0 ? d.n_layer - 1 : last_layer, d.n_layer - 1), d.eps);
     print_acc(acc);
     g.close();
     return 0;
+}
+
+static bool head_logits(GgufFile& g, const HadamardMeta& hm, const ModelDims& d,
+                        const std::vector<float>& xs, size_t t, std::vector<float>& logits,
+                        std::vector<float>* norm_out, std::string& err) {
+    const GgufTensor* on = need(g, "output_norm.weight", 0, 1, err);
+    const GgufTensor* ow = need(g, "output.weight", 143, 2, err);
+    if (!on || !ow) return false;
+    const uint32_t vocab = static_cast<uint32_t>(ow->dims[1]);
+    if (vocab != d.vocab || static_cast<uint32_t>(ow->dims[0]) != d.hidden) {
+        err = "output shape does not match embedding";
+        return false;
+    }
+    const float* onw = reinterpret_cast<const float*>(g.data(*on));
+    const float* x = xs.data() + t * d.hidden;
+    std::vector<float> a(d.hidden), norm(d.hidden);
+    const float r = rms_scale(x, d.hidden, d.eps);
+    for (uint32_t i = 0; i < d.hidden; ++i) norm[i] = x[i] * r * onw[i];
+    a = norm;
+    hadamard_fold(a.data(), d.hidden, hm);
+    if (norm_out) *norm_out = norm;
+    logits.assign(vocab, 0.0f);
+    std::vector<float> row, ad;
+    std::vector<int8_t> aq;
+    matvec_q8(g, *ow, d.hidden, vocab, a.data(), logits.data(), row, aq, ad);
+    return true;
 }
 
 int logits_forward(const char* path, const std::vector<int>& tokens, int last_layer,
@@ -791,31 +819,18 @@ int logits_forward(const char* path, const std::vector<int>& tokens, int last_la
         return 1;
     }
     std::vector<float> xs;
-    if (stack_forward(g, hm, d, tokens, last_layer, xs, nullptr, use_arena) != 0) return 1;
+    if (stack_forward(g, hm, d, tokens, last_layer, xs, nullptr, use_arena, true) != 0) return 1;
 
-    const GgufTensor* on = need(g, "output_norm.weight", 0, 1, err);
-    const GgufTensor* ow = need(g, "output.weight", 143, 2, err);
-    if (!on || !ow) {
-        std::fprintf(stderr, "velart: %s\n", err.c_str());
-        return 1;
-    }
-    const uint32_t vocab = static_cast<uint32_t>(ow->dims[1]);
-    if (vocab != d.vocab || static_cast<uint32_t>(ow->dims[0]) != d.hidden) {
-        std::fprintf(stderr, "velart: output shape %u x %u vs emb %u\n", d.hidden, vocab, d.vocab);
-        return 1;
-    }
-    const float* onw = reinterpret_cast<const float*>(g.data(*on));
     const GgufKv* tk = g.find_kv("tokenizer.ggml.tokens");
-    std::vector<float> a(d.hidden), norm(d.hidden), logits(vocab);
-    std::vector<float> row, ad;
-    std::vector<int8_t> aq;
+    std::vector<float> logits;
 
     for (size_t t = 0; t < tokens.size(); ++t) {
-        const float* x = xs.data() + t * d.hidden;
-        const float r = rms_scale(x, d.hidden, d.eps);
-        for (uint32_t i = 0; i < d.hidden; ++i) norm[i] = x[i] * r * onw[i];
-        a = norm;
-        hadamard_fold(a.data(), d.hidden, hm);
+        std::vector<float> norm;
+        if (!head_logits(g, hm, d, xs, t, logits, &norm, err)) {
+            std::fprintf(stderr, "velart: %s\n", err.c_str());
+            return 1;
+        }
+        const uint32_t vocab = static_cast<uint32_t>(logits.size());
         double ns = 0.0, na = 0.0;
         for (uint32_t i = 0; i < d.hidden; ++i) {
             ns += norm[i];
@@ -824,7 +839,6 @@ int logits_forward(const char* path, const std::vector<int>& tokens, int last_la
         std::printf("final_norm t%zu sum %.4f abs %.4f s0 %.4f %.4f %.4f %.4f %.4f %.4f\n", t, ns, na,
                     norm[0], norm[1], norm[2], norm[d.hidden - 3], norm[d.hidden - 2],
                     norm[d.hidden - 1]);
-        matvec_q8(g, *ow, d.hidden, vocab, a.data(), logits.data(), row, aq, ad);
         double sum = 0.0, sa = 0.0;
         for (uint32_t i = 0; i < vocab; ++i) {
             sum += logits[i];
@@ -845,6 +859,96 @@ int logits_forward(const char* path, const std::vector<int>& tokens, int last_la
             std::printf(" %u %.4f \"%s\"", id, logits[id], text.c_str());
         }
         std::printf("\n");
+    }
+    g.close();
+    return 0;
+}
+
+
+static uint64_t rng_next(uint64_t& s) {
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    return s * 2685821657736338717ull;
+}
+
+static uint32_t sample_token(const std::vector<float>& logits, float temp, int top_k, float top_p,
+                             uint64_t& rng) {
+    const uint32_t n = static_cast<uint32_t>(logits.size());
+    if (n == 0) return 0;
+    if (temp <= 0.0f) {
+        return static_cast<uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+    const float mx = *std::max_element(logits.begin(), logits.end());
+    std::vector<float> p(n);
+    double sum = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        p[i] = std::exp((logits[i] - mx) / temp);
+        sum += p[i];
+    }
+    const uint32_t k =
+        (top_k > 0 && static_cast<uint32_t>(top_k) < n) ? static_cast<uint32_t>(top_k) : n;
+    std::vector<uint32_t> idx(n);
+    for (uint32_t i = 0; i < n; ++i) idx[i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                      [&](uint32_t a, uint32_t b) { return p[a] > p[b]; });
+    const double target = (top_p <= 0.0f || top_p > 1.0f) ? 1.0 : static_cast<double>(top_p);
+    double cum = 0.0;
+    uint32_t keep = 0;
+    for (; keep < k; ++keep) {
+        cum += p[idx[keep]] / sum;
+        if (cum >= target) {
+            ++keep;
+            break;
+        }
+    }
+    if (keep == 0) keep = 1;
+    double renorm = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) renorm += p[idx[i]];
+    const double u = static_cast<double>(rng_next(rng) >> 11) / 9007199254740992.0;
+    double acc = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) {
+        acc += p[idx[i]] / renorm;
+        if (u < acc) return idx[i];
+    }
+    return idx[keep - 1];
+}
+
+int generate_forward(const char* path, const GenerateParams& p, std::FILE* out) {
+    GgufFile g;
+    HadamardMeta hm;
+    ModelDims d;
+    std::string err;
+    if (!open_model(path, g, hm, d, err)) {
+        std::fprintf(stderr, "velart: %s\n", err.c_str());
+        return 1;
+    }
+    if (p.prompt.empty() || p.max_new < 0) {
+        std::fprintf(stderr, "velart: generate needs a prompt and max_new >= 0\n");
+        return 1;
+    }
+    const GgufKv* tk = g.find_kv("tokenizer.ggml.tokens");
+    int eos = -1;
+    if (const GgufKv* e = g.find_kv("tokenizer.ggml.eos_token_id");
+        e && e->kind == GgufKv::Kind::Int) {
+        eos = static_cast<int>(e->u);
+    }
+    std::vector<int> tokens = p.prompt;
+    uint64_t rng = p.seed ? p.seed : 1u;
+    std::vector<float> xs, logits;
+    for (int step = 0; step < p.max_new; ++step) {
+        if (stack_forward(g, hm, d, tokens, p.last_layer, xs, nullptr, false, false) != 0) return 1;
+        if (!head_logits(g, hm, d, xs, tokens.size() - 1, logits, nullptr, err)) {
+            std::fprintf(stderr, "velart: %s\n", err.c_str());
+            return 1;
+        }
+        const uint32_t id = sample_token(logits, p.temp, p.top_k, p.top_p, rng);
+        std::string text;
+        if (tk && id < tk->strs.size()) text = tk->strs[id];
+        std::fprintf(out, "token %u \"%s\"\n", id, text.c_str());
+        std::fflush(out);
+        tokens.push_back(static_cast<int>(id));
+        if (eos >= 0 && static_cast<int>(id) == eos) break;
     }
     g.close();
     return 0;

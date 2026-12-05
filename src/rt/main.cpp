@@ -32,7 +32,9 @@ void usage() {
                  "  velart gguf-dump    FILE --tensor NAME --blocks N --out PATH\n"
                  "  velart embd         FILE --token N [--out PATH]\n"
                  "  velart layers       FILE --tokens N,M [--last L] [--arena]\n"
-                 "  velart logits       FILE --tokens N,M [--last L] [--arena]\n");
+                 "  velart logits       FILE --tokens N,M [--last L] [--arena]\n"
+                 "  velart generate     FILE --tokens N,M [--last L] [--max-new K] [--temp T]"
+                 " [--top-k K] [--top-p P] [--seed S]\n");
 }
 
 std::string human(uint64_t bytes) {
@@ -635,6 +637,50 @@ int main(int argc, char** argv) {
         }
         return want_logits ? logits_forward(file, tokens, last, use_arena)
                            : layers_forward(file, tokens, last, use_arena);
+    }
+    if (cmd == "generate") {
+        const char* file = nullptr;
+        GenerateParams gp;
+        std::vector<int> prompt;
+        for (int k = 2; k < argc; ++k) {
+            const std::string f = argv[k];
+            if (f == "--last" && k + 1 < argc) {
+                gp.last_layer = std::atoi(argv[++k]);
+            } else if ((f == "--token" || f == "--tokens") && k + 1 < argc) {
+                const char* list = argv[++k];
+                while (*list) {
+                    char* endp = nullptr;
+                    const long v = std::strtol(list, &endp, 10);
+                    if (endp == list || v < 0) {
+                        usage();
+                        return 2;
+                    }
+                    prompt.push_back(static_cast<int>(v));
+                    list = *endp == ',' ? endp + 1 : endp;
+                }
+            } else if (f == "--max-new" && k + 1 < argc) {
+                gp.max_new = std::atoi(argv[++k]);
+            } else if (f == "--temp" && k + 1 < argc) {
+                gp.temp = static_cast<float>(std::atof(argv[++k]));
+            } else if (f == "--top-k" && k + 1 < argc) {
+                gp.top_k = std::atoi(argv[++k]);
+            } else if (f == "--top-p" && k + 1 < argc) {
+                gp.top_p = static_cast<float>(std::atof(argv[++k]));
+            } else if (f == "--seed" && k + 1 < argc) {
+                gp.seed = std::strtoull(argv[++k], nullptr, 10);
+            } else if (!file) {
+                file = argv[k];
+            } else {
+                usage();
+                return 2;
+            }
+        }
+        if (!file || prompt.empty()) {
+            usage();
+            return 2;
+        }
+        gp.prompt = prompt;
+        return generate_forward(file, gp, stdout);
     }
     if (cmd == "embd") {
         const char* file = nullptr;
