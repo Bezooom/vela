@@ -221,5 +221,7 @@ if(VELA_CUDA)
                          $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
   if(VELA_BONSAI_GGUF)
     add_test(NAME rt_stack_gpu COMMAND test_stack_gpu $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF} 63)
+    add_test(NAME rt_decode_gpu
+             COMMAND test_stack_gpu $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF} 15 1 2 3 4)
   endif()
 endif()

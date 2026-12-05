@@ -15,6 +15,7 @@ bool decay_beta_cuda(const float* d_alpha, const float* d_beta_in, const float* 
 bool gdn_step_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const float* d_q,
                    const float* d_k, const float* d_v, const float* d_decay, const float* d_beta,
                    float* d_out);
+bool conv_push_cuda(float* d_hist, const float* d_qkv, float* d_tmp, uint32_t channels);
 bool gdn_gate_cuda(const float* d_y, const float* d_z, const float* d_weight, float* d_out,
                    uint32_t hv, uint32_t hk, uint32_t s, float eps);
 

@@ -104,6 +104,20 @@ __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, c
 
 }  // namespace
 
+bool conv_push_cuda(float* d_hist, const float* d_qkv, float* d_tmp, uint32_t channels) {
+    if (!d_hist || !d_qkv || !d_tmp || channels == 0) return false;
+    const size_t two = 2ull * channels * sizeof(float);
+    if (cudaMemcpy(d_tmp, d_hist + channels, two, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        return false;
+    }
+    if (cudaMemcpy(d_hist, d_tmp, two, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+    if (cudaMemcpy(d_hist + 2ull * channels, d_qkv, channels * sizeof(float),
+                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        return false;
+    }
+    return true;
+}
+
 bool gdn_gate_cuda(const float* d_y, const float* d_z, const float* d_weight, float* d_out,
                    uint32_t hv, uint32_t hk, uint32_t s, float eps) {
     if (!d_y || !d_z || !d_weight || !d_out || hv == 0 || hk == 0 || s == 0) return false;

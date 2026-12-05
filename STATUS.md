@@ -8,18 +8,20 @@
 | Требование | Вердикт | Факт (evidence) |
 | --- | --- | --- |
 | Страница 4 МиБ, freelist без фрагментации | PASS | `ctest` pager: LIFO, Full, BadId, Busy, возврат по обрыву сокета, 100 тыс. alloc/free без аллокаций |
-| Два контекста CUDA, бюджет по `cudaMemGetInfo` | PASS | 2026-12-05: `nvcc` 12.4.131, `ctest` в `build-cuda` 41/41, включая `cuda_start`, `h2d`, `prefetch`, `page_sum`, `fill_addr` и `rt_*_gpu`; замер 27.11: GPU0 5555 страниц, GPU1 2048, `back=0` |
-| CUDA-деквант в 4-МиБ страницу | PASS | 2026-12-05: `rt_page_dequant` – 8192 блока, хост и GPU бит-в-бит, запись по смещению, H2D из pinned байт-в-байт; CUDA 41/41 |
-| GPU PTQ1-matvec | PASS | 2026-12-05: 5120→10240, host 79,1 мс, GPU 0,139 мс, 82,5 ГБ/с, maxdiff 2e-6; тест `rt_matvec_gpu`; CUDA 41/41 |
-| GPU SSM-ядра | PASS | 2026-12-05: conv+SiLU, L2, F32-matvec, decay/beta, шаг GDN; паритет с host 2,4e-7 / 0 / 1,9e-6 / 1,2e-7 / 2,4e-7; тест `rt_ssm_gpu`; CUDA 41/41 |
-| GPU attention/FFN | PASS | 2026-12-05: RMS 0, RoPE 1,2e-7, KV точно, внимание 6e-8, fold 0, SwiGLU 2,3e-7, add точно; тесты `rt_attn_gpu`, `rt_ffn_gpu`; CUDA 41/41 |
-| GPU-слой 0 (SSM) | PASS | 2026-12-05: оркестрация на реальных весах; l_out sum 10,003158 vs host 10,003161, abs 258,208424 vs 258,208405, сэмплы 1e-4; тест `rt_layer0_gpu`; CUDA 41/41 |
-| GPU-стек 0..63 | PASS | 2026-12-05: слои 0..63 на GPU; l_out sum -189,09 vs host -192,33 (0,014% от L1), abs 23481 vs 23474, значения в полосе 1%+0,02; тест `rt_stack_gpu`; CUDA 41/41 |
+| Два контекста CUDA, бюджет по `cudaMemGetInfo` | PASS | 2026-12-05: `nvcc` 12.4.131, `ctest` в `build-cuda` 42/42, включая `cuda_start`, `h2d`, `prefetch`, `page_sum`, `fill_addr` и `rt_*_gpu`; замер 27.11: GPU0 5555 страниц, GPU1 2048, `back=0` |
+| CUDA-деквант в 4-МиБ страницу | PASS | 2026-12-05: `rt_page_dequant` – 8192 блока, хост и GPU бит-в-бит, запись по смещению, H2D из pinned байт-в-байт; CUDA 42/42 |
+| GPU PTQ1-matvec | PASS | 2026-12-05: 5120→10240, host 79,1 мс, GPU 0,139 мс, 82,5 ГБ/с, maxdiff 2e-6; тест `rt_matvec_gpu`; CUDA 42/42 |
+| GPU SSM-ядра | PASS | 2026-12-05: conv+SiLU, L2, F32-matvec, decay/beta, шаг GDN; паритет с host 2,4e-7 / 0 / 1,9e-6 / 1,2e-7 / 2,4e-7; тест `rt_ssm_gpu`; CUDA 42/42 |
+| GPU attention/FFN | PASS | 2026-12-05: RMS 0, RoPE 1,2e-7, KV точно, внимание 6e-8, fold 0, SwiGLU 2,3e-7, add точно; тесты `rt_attn_gpu`, `rt_ffn_gpu`; CUDA 42/42 |
+| GPU-слой 0 (SSM) | PASS | 2026-12-05: оркестрация на реальных весах; l_out sum 10,003158 vs host 10,003161, abs 258,208424 vs 258,208405, сэмплы 1e-4; тест `rt_layer0_gpu`; CUDA 42/42 |
+| GPU-стек 0..63 | PASS | 2026-12-05: слои 0..63 на GPU; l_out sum -189,09 vs host -192,33 (0,014% от L1), abs 23481 vs 23474, значения в полосе 1%+0,02; тест `rt_stack_gpu`; CUDA 42/42 |
+| Адаптивные профили 12/24/48 ГБ | TODO | один бинарь, бюджет выбирает резидентно/стриминг и число страниц; вытеснение вместо отказа; приёмка на 10/20/44 ГБ |
+| Мультитокен 4 позиции | PASS | 2026-12-05: 4 токена с сохранением conv-истории, SSM-состояния и KV; 0..15 в полосе 1%+0,02, 0..63 в 5% (накопление q8); сумма 325,25 vs 323,25; тест `rt_decode_gpu` |
 | Сокет v1, два клиента, битый кадр не роняет демон | PASS | `ctest` socket, fill_proto, cli |
 | `Fill` пишет в выданную страницу, `Sum` считает её ядром | PASS | `test_page_sum`: `0xA1A1A1A1 × 1M`; контракт `Fill=6`, `Sum=7`, `Hint=8` |
 | `Hint` не ждёт диск | PASS | `hint_latency`: ответ 0,2 мс, следующий `Alloc` 0,2 мс, промах 101,2 мс |
 | Свой io_uring и `O_DIRECT` | PASS | `ctest` uring, uring_shard; чтение 4 МиБ с `O_DIRECT` |
-| GGUF Bonsai и деквант PTQ1_0 | PASS | `velart gguf-inspect`: 851 тензор, payload совпал; `gguf-verify` на 8192 блоках; хост и GPU бит-в-бит (2026-12-05: `rt_ptq1_gpu` в составе 41/41) |
+| GGUF Bonsai и деквант PTQ1_0 | PASS | `velart gguf-inspect`: 851 тензор, payload совпал; `gguf-verify` на 8192 блоках; хост и GPU бит-в-бит (2026-12-05: `rt_ptq1_gpu` в составе 42/42) |
 | Hadamard 1024 и знаки | PASS | `embd_parity`: узлы `GET_ROWS`, `MUL_MAT(H)`, `MUL(signs)` совпали с Prism |
 | Forward слоя 0 (Gated DeltaNet) | PASS | `layer0_parity.sh`: все узлы в бюджете, `l_out-0` 0,04 при L1 1068 |
 | Forward attention-слоёв | PASS | слои 3 и 7, 1/2/6 токенов; суммы в бюджете, значения – по полосе `1% + max(0.02, 2·|cpu−gpu|)` |
@@ -29,9 +31,9 @@
 | Свёртка при откате | PASS по механике | окно + pending, коммит сдвигает окно; проверено байтами, не паритетом слоя |
 | Санитайзеры | PASS | TSan 22/22, ASan/UBSan чисто на арене и пейджере |
 | Бюджет демона: 48 страниц на агента, вытеснение по политике | PASS | 2026-12-03: `ctest budget`, `arena_budget`; вытеснение страниц своего владельца и по всей арене, `Free` вытесненной страницы чужим – `Denied`, журнал снимается вместе со страницей; хостовый `ctest` 24/24 |
-| Арена в forward: SSM-состояние | PASS | 2026-12-05: `velart layers --arena`, слои 0..7 и стек 0..63 – stdout совпал с кучей; 48 страниц, 192 МиБ, `evicts=0`; `ctest layer_arena`, хост 26/26, CUDA 41/41 |
-| KV полного внимания в арене | PASS | 2026-12-05: `--arena`, слои 0..7 и стек 0..63 – stdout совпал с кучей; 16 KV-страниц = 64 МиБ на однотокенный проход, блок 503 токена, `max_per_layer=1`; тест `layer_arena` (хост 26/26, CUDA 41/41) |
-| Генерация токенов (host, сессия) | PASS | 2026-12-05: `velart generate` на сессии – SSM/KV в страницах между шагами, decode по одному токену без пересчёта префикса; два шага совпали с argmax `logits`; бюджет 48 + 16×pages, потолок 4096 страниц; тест `generate`; хост 26/26, CUDA 41/41 |
+| Арена в forward: SSM-состояние | PASS | 2026-12-05: `velart layers --arena`, слои 0..7 и стек 0..63 – stdout совпал с кучей; 48 страниц, 192 МиБ, `evicts=0`; `ctest layer_arena`, хост 26/26, CUDA 42/42 |
+| KV полного внимания в арене | PASS | 2026-12-05: `--arena`, слои 0..7 и стек 0..63 – stdout совпал с кучей; 16 KV-страниц = 64 МиБ на однотокенный проход, блок 503 токена, `max_per_layer=1`; тест `layer_arena` (хост 26/26, CUDA 42/42) |
+| Генерация токенов (host, сессия) | PASS | 2026-12-05: `velart generate` на сессии – SSM/KV в страницах между шагами, decode по одному токену без пересчёта префикса; два шага совпали с argmax `logits`; бюджет 48 + 16×pages, потолок 4096 страниц; тест `generate`; хост 26/26, CUDA 42/42 |
 | Скорость | не проверено как продукт | хостовый путь около 40 с на токен; CUDA-ядер нет |
 
 ## Что измерено, а что взято из спецификации
