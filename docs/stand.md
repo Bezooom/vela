@@ -5,7 +5,7 @@
 | Проверка | Вердикт | Факт |
 | --- | --- | --- |
 | Плата | PASS | ASUS X99-E WS/USB 3.1, BIOS 4001 |
-| GPU | PASS | 2× RTX 3090, 24576 МиБ, sm_86, драйвер 595.99.02 |
+| GPU | PASS | 2× RTX 3090, 24576 МиБ, sm_86, драйвер 595.112.07 (2026-12-05; установка CUDA его не меняла) |
 | CPU | PASS как стенд, не как в переписке | Xeon E5-2696 v4, 22 ядра / 44 потока, 1 NUMA. В переписке был E5-2699 v3 |
 | RAM | PARTIAL | MemTotal 125.7 ГиБ. ECC без root не прочитан |
 | OS | PASS как стенд | Ubuntu 26.04.1, ядро 7.0.0-44. В переписке была 24.04 |
@@ -13,7 +13,7 @@
 | GPU1 линк | ограничение | Корень `00:02.0` gen3 x16, мост `08:11.0` max x8. Под H2D/D2H gen3 x8 |
 | NVMe | PASS | Gigabyte 954 ГБ на `02:00.0`, gen3 x4, порт `00:01.1`. Toshiba 477 ГБ на `09:00.0`, gen3 x4, тот же PLX, что GPU1 |
 | P2P | нет | `nvidia-smi topo`: PHB. NVLink нет |
-| CUDA | PARTIAL | `/usr/local/cuda` → 13.0.88, не собрал пробник. `/usr/bin/nvcc` 12.4.131 собрал и отработал |
+| CUDA | PASS | 2026-12-05: пакет `nvidia-cuda-toolkit` 12.4.131, `/usr/bin/nvcc` 12.4; `ctest` в `build-cuda` 32/32. `/usr/local/cuda` нет; 13.0 пробник не собирал |
 | Санитайзеры | PASS | 2026-11-27: ASan+UBSan – pager, gguf, arena, socket, touch, все rc=0; TSan socket – 0 предупреждений после замены `g_conns` на `std::atomic<int>`. До правки TSan находил гонку между socket_loop и daemon_loop |
 | io_uring | PASS, свой бэкенд | `CONFIG_IO_URING=y`, `io_uring_disabled=0`, `liburing.h` нет; свой `uring.cpp` на `io_uring_setup`/`mmap`/`io_uring_enter` читает 4 МиБ с O_DIRECT и работает в `velad --shard --uring`. Чужая библиотека не нужна |
 | cudaMallocHost | PASS | При `ulimit -l` = 8192 КБ: 64 МиБ, 8 ГиБ и 32 ГиБ, `err=0`. Memlock пейджер не блокирует |
