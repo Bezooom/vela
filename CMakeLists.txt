@@ -129,6 +129,14 @@ if(VELA_CUDA)
   target_include_directories(test_hadamard_gpu PRIVATE src)
   target_compile_options(test_hadamard_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
   add_test(NAME rt_hadamard_gpu COMMAND test_hadamard_gpu)
+
+  # M4c: резидентная GPU-сессия – веса в VRAM один раз, состояние между токенами.
+  add_executable(velart_gpu src/rt/gpu_main.cpp src/rt/gpu_session.cpp
+                 src/rt/matvec_ptq1.cu src/rt/ssm_cuda.cu src/rt/attn_cuda.cu
+                 src/rt/ffn_cuda.cu src/rt/fwht.cu)
+  target_link_libraries(velart_gpu PRIVATE vela_rt)
+  target_include_directories(velart_gpu PRIVATE src)
+  target_compile_options(velart_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
 endif()
 
 # Рантайм весов (docs/runtime.md). Хостовая часть собирается всегда, CUDA-ядра следующим срезом.
@@ -224,5 +232,7 @@ if(VELA_CUDA)
     add_test(NAME rt_stack_gpu COMMAND test_stack_gpu $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF} 63)
     add_test(NAME rt_decode_gpu
              COMMAND test_stack_gpu $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF} 15 1 2 3 4)
+    add_test(NAME rt_session_gpu COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_session.sh
+             $<TARGET_FILE:velart_gpu> $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF})
   endif()
 endif()

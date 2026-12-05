@@ -1,0 +1,22 @@
+// M4c: резидентная GPU-сессия. Веса грузятся в VRAM один раз; состояние SSM/KV живёт
+// между шагами. Продуктовая скорость меряется здесь, а не на host-forward.
+#pragma once
+
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+namespace vela::rt {
+
+struct GpuGenerateParams {
+    std::vector<int> prompt;
+    int max_new = 8;
+    int last_layer = -1;  // -1 – весь стек
+    uint32_t ctx = 0;     // 0 – prompt + max_new + 8
+};
+
+// Печатает сгенерированные токены в out и сводку (TTFT, decode tok/s) в stderr.
+// Возвращает 0 при успехе.
+int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out);
+
+}  // namespace vela::rt

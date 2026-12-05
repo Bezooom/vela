@@ -1,0 +1,638 @@
+// M4c: резидентная GPU-сессия Bonsai. Оркестрация слоёв повторяет проверенный
+// tests/test_stack_gpu.cpp, но веса и состояние выделяются один раз на сессию.
+#include <rt/gpu_session.hpp>
+
+#include <rt/attn_cuda.hpp>
+#include <rt/ffn_cuda.hpp>
+#include <rt/gguf.hpp>
+#include <rt/hadamard.hpp>
+#include <rt/matvec_ptq1_cuda.hpp>
+#include <rt/ptq1.hpp>
+#include <rt/ssm_cuda.hpp>
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace vela::rt {
+namespace {
+
+std::string tn(int il, const char* s) {
+    char b[96];
+    std::snprintf(b, sizeof b, "blk.%d.%s", il, s);
+    return b;
+}
+
+class DevPool {
+public:
+    ~DevPool() {
+        for (void* p : ptrs_) {
+            if (p) cudaFree(p);
+        }
+    }
+    template <class T>
+    T* alloc(size_t n) {
+        if (n == 0) return nullptr;
+        T* p = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&p), n * sizeof(T)) != cudaSuccess) return nullptr;
+        ptrs_.push_back(p);
+        return p;
+    }
+
+private:
+    std::vector<void*> ptrs_;
+};
+
+struct Layer {
+    bool attn = false;
+    uint32_t hidden = 0;
+    uint32_t ffn = 0;
+
+    uint8_t* fgt = nullptr;
+    uint8_t* fup = nullptr;
+    uint8_t* fdn = nullptr;
+    float* an = nullptr;
+    float* pn = nullptr;
+    float* sh = nullptr;
+    float* sf = nullptr;
+
+    // SSM-слой.
+    uint8_t* wqkv = nullptr;
+    uint8_t* wg = nullptr;
+    uint8_t* wo_ssm = nullptr;
+    float* cw = nullptr;
+    float* wa = nullptr;
+    float* wb = nullptr;
+    float* da = nullptr;
+    float* dt = nullptr;
+    float* gn = nullptr;
+    float* si = nullptr;
+    uint32_t conv_out = 0;
+    uint32_t inner = 0;
+    uint32_t s = 0;
+    uint32_t hv = 0;
+    uint32_t hk = 0;
+
+    // Attention-слой.
+    uint8_t* wq = nullptr;
+    uint8_t* wk = nullptr;
+    uint8_t* wv = nullptr;
+    uint8_t* wo_attn = nullptr;
+    float* qn = nullptr;
+    float* kn = nullptr;
+    float* so = nullptr;
+    uint32_t q_out = 0;
+    uint32_t kv_out = 0;
+    uint32_t head = 0;
+    uint32_t n_head = 0;
+    uint32_t n_kv = 0;
+    uint32_t n_rot = 64;
+
+    // Состояние.
+    float* state = nullptr;
+    float* hist = nullptr;
+    float* tmp = nullptr;
+    float* kc = nullptr;
+    float* vc = nullptr;
+};
+
+struct Session {
+    GgufFile g;
+    HadamardMeta hm;
+    std::string err;
+    DevPool dev;
+
+    uint32_t hidden = 0;
+    uint32_t vocab = 0;
+    uint32_t context = 0;
+    float eps = 1e-6f;
+    float rope_base = 1e7f;
+    const GgufTensor* emb = nullptr;
+    std::vector<Layer> layers;
+    std::vector<float> host_emb;
+
+    // Голова модели.
+    float* d_on = nullptr;
+    uint8_t* d_ow = nullptr;
+    float* d_sh = nullptr;
+    float* d_logits = nullptr;
+    std::vector<float> host_logits;
+
+    // Общие буферы шага.
+    float* d_x = nullptr;
+    float* d_out = nullptr;
+    float* d_attn = nullptr;
+    float* d_a = nullptr;
+    float* d_res = nullptr;
+    float* d_linear = nullptr;
+    float* d_post = nullptr;
+    float* d_qg = nullptr;
+    float* d_kbuf = nullptr;
+    float* d_vbuf = nullptr;
+    float* d_qh = nullptr;
+    float* d_gate = nullptr;
+    float* d_obuf = nullptr;
+    float* d_qkv = nullptr;
+    float* d_sil = nullptr;
+    float* d_alpha = nullptr;
+    float* d_betain = nullptr;
+    float* d_decay = nullptr;
+    float* d_beta = nullptr;
+    float* d_y = nullptr;
+    float* d_z = nullptr;
+    float* d_fout = nullptr;
+    float* d_g = nullptr;
+    float* d_u = nullptr;
+    float* d_sw = nullptr;
+    float* d_down = nullptr;
+    float* d_scores = nullptr;
+    int8_t* d_aq = nullptr;
+    float* d_ad = nullptr;
+
+    std::vector<float> qg, qh, gate;
+
+    uint32_t max_act = 0;
+    uint32_t max_q = 0;
+    uint32_t max_kv = 0;
+    uint32_t max_inner = 0;
+    uint32_t max_hv = 0;
+    uint32_t max_heads = 0;
+    uint32_t max_ffn = 0;
+    uint32_t n_head_max = 0;
+};
+
+bool up_ptq1(Session& s, const GgufTensor& t, uint8_t** out) {
+    const uint32_t cols = static_cast<uint32_t>(t.dims[0]);
+    const uint32_t rows = static_cast<uint32_t>(t.dims[1]);
+    const size_t bytes = static_cast<size_t>(rows) * (cols / kPtq1Group) * kPtq1BlockBytes;
+    uint8_t* d = s.dev.alloc<uint8_t>(bytes);
+    if (!d || cudaMemcpy(d, s.g.data(t), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    *out = d;
+    return true;
+}
+
+bool up_f32(Session& s, const GgufTensor& t, size_t n, float** out) {
+    float* d = s.dev.alloc<float>(n);
+    if (!d || cudaMemcpy(d, s.g.data(t), n * sizeof(float), cudaMemcpyHostToDevice) !=
+                  cudaSuccess) {
+        return false;
+    }
+    *out = d;
+    return true;
+}
+
+bool up_vec(Session& s, const std::vector<float>& v, float** out) {
+    float* d = s.dev.alloc<float>(v.size());
+    if (!d || cudaMemcpy(d, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice) !=
+                  cudaSuccess) {
+        return false;
+    }
+    *out = d;
+    return true;
+}
+
+bool signs(Session& s, uint32_t width, float** out, const char* what) {
+    const std::vector<float>* v = s.hm.signs_for(width);
+    if (!v) {
+        s.err = std::string("signs missing for ") + what;
+        return false;
+    }
+    if (!up_vec(s, *v, out)) {
+        s.err = "signs upload failed";
+        return false;
+    }
+    return true;
+}
+
+bool load_layer(Session& s, int il) {
+    Layer& L = s.layers[static_cast<size_t>(il)];
+    L.hidden = s.hidden;
+    const GgufTensor* an = s.g.find(tn(il, "attn_norm.weight"));
+    const GgufTensor* pn = s.g.find(tn(il, "post_attention_norm.weight"));
+    const GgufTensor* fgt = s.g.find(tn(il, "ffn_gate.weight"));
+    const GgufTensor* fup = s.g.find(tn(il, "ffn_up.weight"));
+    const GgufTensor* fdn = s.g.find(tn(il, "ffn_down.weight"));
+    const GgufTensor* wq = s.g.find(tn(il, "attn_q.weight"));
+    if (!an || !pn || !fgt || !fup || !fdn) {
+        s.err = "common tensors missing at layer " + std::to_string(il);
+        return false;
+    }
+    L.ffn = static_cast<uint32_t>(fgt->dims[1]);
+    if (!up_f32(s, *an, s.hidden, &L.an) || !up_f32(s, *pn, s.hidden, &L.pn) ||
+        !up_ptq1(s, *fgt, &L.fgt) || !up_ptq1(s, *fup, &L.fup) ||
+        !up_ptq1(s, *fdn, &L.fdn) || !signs(s, s.hidden, &L.sh, "hidden") ||
+        !signs(s, L.ffn, &L.sf, "ffn")) {
+        return false;
+    }
+    if (wq) {
+        L.attn = true;
+        const GgufTensor* wk = s.g.find(tn(il, "attn_k.weight"));
+        const GgufTensor* wv = s.g.find(tn(il, "attn_v.weight"));
+        const GgufTensor* wo = s.g.find(tn(il, "attn_output.weight"));
+        const GgufTensor* qn = s.g.find(tn(il, "attn_q_norm.weight"));
+        const GgufTensor* kn = s.g.find(tn(il, "attn_k_norm.weight"));
+        if (!wk || !wv || !wo || !qn || !kn) {
+            s.err = "attention tensors missing at layer " + std::to_string(il);
+            return false;
+        }
+        L.head = static_cast<uint32_t>(qn->dims[0]);
+        L.q_out = static_cast<uint32_t>(wq->dims[1]);
+        L.kv_out = static_cast<uint32_t>(wk->dims[1]);
+        if (L.head == 0 || L.q_out % (2 * L.head) != 0 || L.kv_out % L.head != 0) {
+            s.err = "bad head split at layer " + std::to_string(il);
+            return false;
+        }
+        L.n_head = L.q_out / (2 * L.head);
+        L.n_kv = L.kv_out / L.head;
+        if (const GgufKv* e = s.g.find_kv("qwen35.rope.dimension_count")) {
+            L.n_rot = static_cast<uint32_t>(e->u);
+        }
+        if (L.n_rot > L.head) L.n_rot = L.head;
+        if (!up_ptq1(s, *wq, &L.wq) || !up_ptq1(s, *wk, &L.wk) ||
+            !up_ptq1(s, *wv, &L.wv) || !up_ptq1(s, *wo, &L.wo_attn) ||
+            !up_f32(s, *qn, L.head, &L.qn) || !up_f32(s, *kn, L.head, &L.kn) ||
+            !signs(s, L.n_head * L.head, &L.so, "q heads")) {
+            return false;
+        }
+        s.max_q = std::max(s.max_q, L.q_out);
+        s.max_kv = std::max(s.max_kv, L.kv_out);
+        s.max_heads = std::max(s.max_heads, L.n_head * L.head);
+        s.n_head_max = std::max(s.n_head_max, L.n_head);
+    } else {
+        const GgufTensor* wqkv = s.g.find(tn(il, "attn_qkv.weight"));
+        const GgufTensor* cw = s.g.find(tn(il, "ssm_conv1d.weight"));
+        const GgufTensor* wa = s.g.find(tn(il, "ssm_alpha.weight"));
+        const GgufTensor* wb = s.g.find(tn(il, "ssm_beta.weight"));
+        const GgufTensor* da = s.g.find(tn(il, "ssm_a"));
+        const GgufTensor* dt = s.g.find(tn(il, "ssm_dt.bias"));
+        const GgufTensor* gn = s.g.find(tn(il, "ssm_norm.weight"));
+        const GgufTensor* wg = s.g.find(tn(il, "attn_gate.weight"));
+        const GgufTensor* wo = s.g.find(tn(il, "ssm_out.weight"));
+        if (!wqkv || !cw || !wa || !wb || !da || !dt || !gn || !wg || !wo) {
+            s.err = "ssm tensors missing at layer " + std::to_string(il);
+            return false;
+        }
+        L.conv_out = static_cast<uint32_t>(wqkv->dims[1]);
+        L.inner = static_cast<uint32_t>(wo->dims[0]);
+        L.s = static_cast<uint32_t>(gn->dims[0]);
+        L.hv = static_cast<uint32_t>(wa->dims[1]);
+        L.hk = (L.conv_out - L.inner) / (2 * L.s);
+        if (!up_ptq1(s, *wqkv, &L.wqkv) || !up_ptq1(s, *wg, &L.wg) ||
+            !up_ptq1(s, *wo, &L.wo_ssm) || !up_f32(s, *cw, 4ull * L.conv_out, &L.cw) ||
+            !up_f32(s, *wa, static_cast<size_t>(L.hv) * s.hidden, &L.wa) ||
+            !up_f32(s, *wb, static_cast<size_t>(L.hv) * s.hidden, &L.wb) ||
+            !up_f32(s, *da, L.hv, &L.da) || !up_f32(s, *dt, L.hv, &L.dt) ||
+            !up_f32(s, *gn, L.s, &L.gn) ||
+            !signs(s, L.inner, &L.si, "ssm inner")) {
+            return false;
+        }
+        s.max_q = std::max(s.max_q, L.conv_out);
+        s.max_inner = std::max(s.max_inner, L.inner);
+        s.max_hv = std::max(s.max_hv, L.hv);
+    }
+    s.max_ffn = std::max(s.max_ffn, L.ffn);
+    s.max_act = std::max({s.max_act, s.hidden, L.ffn, L.conv_out, L.inner, L.q_out, L.kv_out,
+                          L.n_head * L.head});
+    return true;
+}
+
+bool load_model(Session& s, const char* path, int last_layer) {
+    if (!s.g.open(path, s.err) || !parse_hadamard(s.g, s.hm, s.err)) return false;
+    const GgufTensor* emb = s.g.find("token_embd.weight");
+    const GgufTensor* on = s.g.find("output_norm.weight");
+    const GgufTensor* ow = s.g.find("output.weight");
+    if (!emb || !on || !ow) {
+        s.err = "model tensors missing";
+        return false;
+    }
+    s.hidden = static_cast<uint32_t>(emb->dims[0]);
+    s.vocab = static_cast<uint32_t>(ow->dims[1]);
+    s.emb = emb;
+    uint32_t n_layer = 64;
+    if (const GgufKv* e = s.g.find_kv("qwen35.block_count")) {
+        n_layer = static_cast<uint32_t>(e->u);
+    }
+    if (const GgufKv* e = s.g.find_kv("qwen35.attention.layer_norm_rms_epsilon")) {
+        if (e->kind == GgufKv::Kind::Float) s.eps = static_cast<float>(e->f);
+    }
+    if (const GgufKv* e = s.g.find_kv("qwen35.rope.freq_base")) {
+        s.rope_base = static_cast<float>(e->f);
+    }
+    const int last = last_layer < 0 ? static_cast<int>(n_layer) - 1
+                                    : std::min<int>(last_layer, static_cast<int>(n_layer) - 1);
+    if (last < 0) {
+        s.err = "empty layer stack";
+        return false;
+    }
+    s.layers.resize(static_cast<size_t>(last) + 1);
+    for (int il = 0; il <= last; ++il) {
+        if (!load_layer(s, il)) return false;
+    }
+    if (!up_f32(s, *on, s.hidden, &s.d_on) || !up_ptq1(s, *ow, &s.d_ow) ||
+        !signs(s, s.hidden, &s.d_sh, "head hidden") ||
+        !(s.d_logits = s.dev.alloc<float>(s.vocab))) {
+        if (s.err.empty()) s.err = "head upload failed";
+        return false;
+    }
+    s.host_emb.assign(s.hidden, 0.0f);
+    s.host_logits.assign(s.vocab, 0.0f);
+    s.qg.assign(s.max_q, 0.0f);
+    s.qh.assign(s.max_heads, 0.0f);
+    s.gate.assign(s.max_heads, 0.0f);
+    return true;
+}
+
+bool alloc_state(Session& s, uint32_t ctx) {
+    for (size_t i = 0; i < s.layers.size(); ++i) {
+        Layer& L = s.layers[i];
+        if (L.attn) {
+            const size_t n = static_cast<size_t>(L.n_kv) * ctx * L.head;
+            L.kc = s.dev.alloc<float>(n);
+            L.vc = s.dev.alloc<float>(n);
+            if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 4) != cudaSuccess ||
+                cudaMemset(L.vc, 0, n * 4) != cudaSuccess) {
+                s.err = "kv state allocation failed";
+                return false;
+            }
+        } else {
+            const size_t ns = static_cast<size_t>(L.hv) * L.s * L.s;
+            const size_t nh = 3ull * L.conv_out;
+            const size_t nt = 2ull * L.conv_out;
+            L.state = s.dev.alloc<float>(ns);
+            L.hist = s.dev.alloc<float>(nh);
+            L.tmp = s.dev.alloc<float>(nt);
+            if (!L.state || !L.hist || !L.tmp || cudaMemset(L.state, 0, ns * 4) != cudaSuccess ||
+                cudaMemset(L.hist, 0, nh * 4) != cudaSuccess) {
+                s.err = "ssm state allocation failed";
+                return false;
+            }
+        }
+    }
+    s.context = ctx;
+    const uint32_t act = s.max_act;
+    s.d_x = s.dev.alloc<float>(s.hidden);
+    s.d_out = s.dev.alloc<float>(s.hidden);
+    s.d_attn = s.dev.alloc<float>(s.hidden);
+    s.d_a = s.dev.alloc<float>(s.hidden);
+    s.d_res = s.dev.alloc<float>(s.hidden);
+    s.d_linear = s.dev.alloc<float>(s.hidden);
+    s.d_post = s.dev.alloc<float>(s.hidden);
+    s.d_qg = s.dev.alloc<float>(s.max_q);
+    s.d_kbuf = s.dev.alloc<float>(s.max_kv);
+    s.d_vbuf = s.dev.alloc<float>(s.max_kv);
+    s.d_qh = s.dev.alloc<float>(s.max_heads);
+    s.d_gate = s.dev.alloc<float>(s.max_heads);
+    s.d_obuf = s.dev.alloc<float>(s.max_heads);
+    s.d_qkv = s.dev.alloc<float>(s.max_q);
+    s.d_sil = s.dev.alloc<float>(s.max_q);
+    s.d_alpha = s.dev.alloc<float>(s.max_hv);
+    s.d_betain = s.dev.alloc<float>(s.max_hv);
+    s.d_decay = s.dev.alloc<float>(s.max_hv);
+    s.d_beta = s.dev.alloc<float>(s.max_hv);
+    s.d_y = s.dev.alloc<float>(s.max_inner);
+    s.d_z = s.dev.alloc<float>(s.max_inner);
+    s.d_fout = s.dev.alloc<float>(s.max_inner);
+    s.d_g = s.dev.alloc<float>(s.max_ffn);
+    s.d_u = s.dev.alloc<float>(s.max_ffn);
+    s.d_sw = s.dev.alloc<float>(s.max_ffn);
+    s.d_down = s.dev.alloc<float>(s.hidden);
+    s.d_scores = s.dev.alloc<float>(static_cast<size_t>(s.n_head_max) * ctx);
+    s.d_aq = s.dev.alloc<int8_t>(act);
+    s.d_ad = s.dev.alloc<float>(act / 32);
+    if (!s.d_x || !s.d_out || !s.d_attn || !s.d_a || !s.d_res || !s.d_linear || !s.d_post ||
+        !s.d_qg || !s.d_kbuf || !s.d_vbuf || !s.d_qh || !s.d_gate || !s.d_obuf || !s.d_qkv ||
+        !s.d_sil || !s.d_alpha || !s.d_betain || !s.d_decay || !s.d_beta || !s.d_y || !s.d_z ||
+        !s.d_fout || !s.d_g || !s.d_u || !s.d_sw || !s.d_down || !s.d_scores || !s.d_aq ||
+        !s.d_ad) {
+        s.err = "scratch allocation failed";
+        return false;
+    }
+    return true;
+}
+
+bool mv(Session& s, const uint8_t* d_w, uint32_t cols, uint32_t rows, const float* d_a,
+        float* d_out) {
+    if (!quantize_q8_cuda(d_a, s.d_aq, s.d_ad, cols)) return false;
+    return matvec_ptq1_cuda(d_w, cols, rows, s.d_aq, s.d_ad, d_out);
+}
+
+bool copy_dev(float* dst, const float* src, size_t n) {
+    return cudaMemcpy(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess;
+}
+
+bool run_ffn(Session& s, Layer& L, const float* in, float* out) {
+    if (!copy_dev(s.d_post, in, s.hidden)) return false;
+    if (!rms_norm_heads_cuda(s.d_post, 1, s.hidden, L.pn, s.eps)) return false;
+    if (!hadamard_fold_cuda(s.d_post, s.hidden, L.sh, s.hm.block_size)) return false;
+    if (!mv(s, L.fgt, s.hidden, L.ffn, s.d_post, s.d_g)) return false;
+    if (!mv(s, L.fup, s.hidden, L.ffn, s.d_post, s.d_u)) return false;
+    if (!swiglu_cuda(s.d_g, s.d_u, s.d_sw, L.ffn)) return false;
+    if (!hadamard_fold_cuda(s.d_sw, L.ffn, L.sf, s.hm.block_size)) return false;
+    if (!mv(s, L.fdn, L.ffn, s.hidden, s.d_sw, s.d_down)) return false;
+    return add_cuda(in, s.d_down, out, s.hidden);
+}
+
+bool run_ssm(Session& s, Layer& L, const float* in, float* out) {
+    if (!copy_dev(s.d_attn, in, s.hidden)) return false;
+    if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
+    if (!copy_dev(s.d_a, s.d_attn, s.hidden)) return false;
+    if (!hadamard_fold_cuda(s.d_a, s.hidden, L.sh, s.hm.block_size)) return false;
+    if (!mv(s, L.wqkv, s.hidden, L.conv_out, s.d_a, s.d_qkv)) return false;
+    if (!conv_silu_cuda(s.d_qkv, L.cw, L.hist, s.d_sil, L.conv_out)) return false;
+    if (!conv_push_cuda(L.hist, s.d_qkv, L.tmp, L.conv_out)) return false;
+    if (!l2_norm_cuda(s.d_sil, 2 * L.hk, L.s)) return false;
+    if (!matvec_f32_cuda(L.wa, s.hidden, L.hv, s.d_attn, s.d_alpha)) return false;
+    if (!matvec_f32_cuda(L.wb, s.hidden, L.hv, s.d_attn, s.d_betain)) return false;
+    if (!decay_beta_cuda(s.d_alpha, s.d_betain, L.dt, L.da, s.d_decay, s.d_beta, L.hv))
+        return false;
+    if (!gdn_step_cuda(L.state, L.s, L.hk, L.hv, s.d_sil, s.d_sil + L.hk * L.s,
+                       s.d_sil + 2ull * L.hk * L.s, s.d_decay, s.d_beta, s.d_y))
+        return false;
+    if (!mv(s, L.wg, s.hidden, L.inner, s.d_a, s.d_z)) return false;
+    if (!gdn_gate_cuda(s.d_y, s.d_z, L.gn, s.d_fout, L.hv, L.hk, L.s, s.eps)) return false;
+    if (!hadamard_fold_cuda(s.d_fout, L.inner, L.si, s.hm.block_size)) return false;
+    if (!mv(s, L.wo_ssm, L.inner, s.hidden, s.d_fout, s.d_linear)) return false;
+    if (!add_cuda(in, s.d_linear, s.d_res, s.hidden)) return false;
+    return run_ffn(s, L, s.d_res, out);
+}
+
+bool run_attn(Session& s, Layer& L, const float* in, float* out, uint32_t pos) {
+    if (!copy_dev(s.d_attn, in, s.hidden)) return false;
+    if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
+    if (!copy_dev(s.d_a, s.d_attn, s.hidden)) return false;
+    if (!hadamard_fold_cuda(s.d_a, s.hidden, L.sh, s.hm.block_size)) return false;
+    if (!mv(s, L.wq, s.hidden, L.q_out, s.d_a, s.d_qg)) return false;
+    if (!mv(s, L.wk, s.hidden, L.kv_out, s.d_a, s.d_kbuf)) return false;
+    if (!mv(s, L.wv, s.hidden, L.kv_out, s.d_a, s.d_vbuf)) return false;
+    s.qg.resize(L.q_out);
+    if (cudaMemcpy(s.qg.data(), s.d_qg, L.q_out * sizeof(float), cudaMemcpyDeviceToHost) !=
+        cudaSuccess)
+        return false;
+    s.qh.resize(static_cast<size_t>(L.n_head) * L.head);
+    s.gate.resize(static_cast<size_t>(L.n_head) * L.head);
+    for (uint32_t h = 0; h < L.n_head; ++h) {
+        std::memcpy(s.qh.data() + static_cast<size_t>(h) * L.head,
+                    s.qg.data() + static_cast<size_t>(h) * 2 * L.head, L.head * sizeof(float));
+        std::memcpy(s.gate.data() + static_cast<size_t>(h) * L.head,
+                    s.qg.data() + (static_cast<size_t>(h) * 2 + 1) * L.head,
+                    L.head * sizeof(float));
+    }
+    if (cudaMemcpy(s.d_qh, s.qh.data(), s.qh.size() * sizeof(float), cudaMemcpyHostToDevice) !=
+        cudaSuccess)
+        return false;
+    if (cudaMemcpy(s.d_gate, s.gate.data(), s.gate.size() * sizeof(float),
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (!rms_norm_heads_cuda(s.d_qh, L.n_head, L.head, L.qn, s.eps)) return false;
+    if (!rope_cuda(s.d_qh, L.n_head, L.head, L.n_rot, pos, s.rope_base)) return false;
+    if (!rms_norm_heads_cuda(s.d_kbuf, L.n_kv, L.head, L.kn, s.eps)) return false;
+    if (!rope_cuda(s.d_kbuf, L.n_kv, L.head, L.n_rot, pos, s.rope_base)) return false;
+    if (!kv_store_cuda(s.d_kbuf, s.d_vbuf, L.n_kv, L.head, L.kc, L.vc, pos, s.context))
+        return false;
+    if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, pos, s.context, s.context,
+                        s.d_gate, s.d_obuf, s.d_scores))
+        return false;
+    if (!hadamard_fold_cuda(s.d_obuf, L.n_head * L.head, L.so, s.hm.block_size)) return false;
+    if (!mv(s, L.wo_attn, L.n_head * L.head, s.hidden, s.d_obuf, s.d_linear)) return false;
+    if (!add_cuda(in, s.d_linear, s.d_res, s.hidden)) return false;
+    return run_ffn(s, L, s.d_res, out);
+}
+
+bool embed(Session& s, int token, float* dst) {
+    if (token < 0) return false;
+    const uint64_t row = static_cast<uint64_t>(s.hidden) / kPtq1Group * kPtq1BlockBytes;
+    if (static_cast<uint64_t>(token) * s.hidden >= s.emb->nbytes()) return false;
+    s.host_emb.assign(s.hidden, 0.0f);
+    ptq1_dequant(s.g.data(*s.emb) + static_cast<uint64_t>(token) * row, s.hidden / kPtq1Group,
+                 s.host_emb.data());
+    hadamard_unfold(s.host_emb.data(), s.hidden, s.hm);
+    return cudaMemcpy(dst, s.host_emb.data(), s.hidden * sizeof(float),
+                      cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+bool head_logits(Session& s, const float* d_hidden) {
+    if (!copy_dev(s.d_attn, d_hidden, s.hidden)) return false;
+    if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, s.d_on, s.eps)) return false;
+    if (!hadamard_fold_cuda(s.d_attn, s.hidden, s.d_sh, s.hm.block_size)) return false;
+    if (!mv(s, s.d_ow, s.hidden, s.vocab, s.d_attn, s.d_logits)) return false;
+    return cudaMemcpy(s.host_logits.data(), s.d_logits, s.vocab * sizeof(float),
+                      cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+uint32_t argmax(const std::vector<float>& v) {
+    return static_cast<uint32_t>(
+        std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+bool step(Session& s, int token, uint32_t pos, const float** hidden_out) {
+    float* in = s.d_x;
+    float* out = s.d_out;
+    if (!embed(s, token, in)) { s.err = "embedding failed"; return false; }
+    for (size_t i = 0; i < s.layers.size(); ++i) {
+        Layer& L = s.layers[i];
+        const bool ok = L.attn ? run_attn(s, L, in, out, pos) : run_ssm(s, L, in, out);
+        if (!ok) { s.err = "layer " + std::to_string(i) + " failed"; return false; }
+        std::swap(in, out);
+    }
+    *hidden_out = in;
+    return true;
+}
+
+double now_ms() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
+    if (p.prompt.empty() || p.max_new < 1) {
+        std::fprintf(stderr, "velart_gpu: prompt and max_new >= 1 required\n");
+        return 2;
+    }
+    Session s;
+    const double t_load0 = now_ms();
+    if (!load_model(s, path, p.last_layer)) {
+        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+        return 1;
+    }
+    const uint32_t ctx = p.ctx ? p.ctx
+                               : static_cast<uint32_t>(p.prompt.size() +
+                                                       static_cast<size_t>(p.max_new) + 8);
+    if (ctx < p.prompt.size() + static_cast<size_t>(p.max_new)) {
+        std::fprintf(stderr, "velart_gpu: ctx too small\n");
+        return 2;
+    }
+    if (!alloc_state(s, ctx)) {
+        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+        return 1;
+    }
+    const double load_ms = now_ms() - t_load0;
+
+    int eos = -1;
+    if (const GgufKv* e = s.g.find_kv("tokenizer.ggml.eos_token_id");
+        e && e->kind == GgufKv::Kind::Int) {
+        eos = static_cast<int>(e->u);
+    }
+    const GgufKv* tk = s.g.find_kv("tokenizer.ggml.tokens");
+
+    uint32_t pos = 0;
+    const float* hidden = nullptr;
+    const double t0 = now_ms();
+    for (int token : p.prompt) {
+        if (!step(s, token, pos++, &hidden)) {
+            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+            return 1;
+        }
+    }
+    if (!head_logits(s, hidden)) {
+        std::fprintf(stderr, "velart_gpu: head failed\n");
+        return 1;
+    }
+    uint32_t id = argmax(s.host_logits);
+    const double t1 = now_ms();
+    int gen = 0;
+    std::string text;
+    if (tk && id < tk->strs.size()) text = tk->strs[id];
+    std::fprintf(out, "token %u \"%s\"\n", id, text.c_str());
+    std::fflush(out);
+    ++gen;
+    if (eos < 0 || static_cast<int>(id) != eos) {
+        while (gen < p.max_new) {
+            if (!step(s, static_cast<int>(id), pos++, &hidden)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+            if (!head_logits(s, hidden)) {
+                std::fprintf(stderr, "velart_gpu: head failed\n");
+                return 1;
+            }
+            id = argmax(s.host_logits);
+            text.clear();
+            if (tk && id < tk->strs.size()) text = tk->strs[id];
+            std::fprintf(out, "token %u \"%s\"\n", id, text.c_str());
+            std::fflush(out);
+            ++gen;
+            if (eos >= 0 && static_cast<int>(id) == eos) break;
+        }
+    }
+    const double t2 = now_ms();
+    const double ttft = t1 - t0;
+    const double decode = t2 - t1;
+    const double tps = gen > 1 && decode > 0.0 ? (gen - 1) * 1000.0 / decode : 0.0;
+    std::fprintf(stderr,
+                 "gpu_session layers=0..%zu ctx=%u load_ms=%.1f ttft_ms=%.1f tokens=%d "
+                 "decode_ms=%.1f decode_tok_s=%.2f\n",
+                 s.layers.size() - 1, ctx, load_ms, ttft, gen, decode, tps);
+    s.g.close();
+    return 0;
+}
+
+}  // namespace vela::rt

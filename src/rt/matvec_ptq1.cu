@@ -79,6 +79,25 @@ __global__ void matvec_ptq1_kernel(const uint8_t* blocks, uint32_t cols, uint32_
     out[r] = acc;
 }
 
+// Q8_0-квантование активации на GPU: блок 32, тот же порядок, что host quantize_q8.
+__global__ void quantize_q8_kernel(const float* x, int8_t* q, float* d, uint32_t cols) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    const uint32_t i = b * 32 + t;
+    if (i >= cols) return;
+    const float v = x[i];
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float scale = amax / 127.0f;
+    const float r = v / (scale != 0.0f ? scale : 1.0f);
+    int val = static_cast<int>(r >= 0.0f ? floorf(r + 0.5f) : ceilf(r - 0.5f));
+    val = max(-127, min(127, val));
+    q[i] = static_cast<int8_t>(val);
+    if (t == 0) d[b] = scale;
+}
+
 }  // namespace
 
 bool matvec_ptq1_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
@@ -86,7 +105,13 @@ bool matvec_ptq1_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
     if (!d_blocks || !d_aq || !d_ad || !d_out || rows == 0 || cols == 0 || cols % 32 != 0) {
         return false;
     }
-    matvec_ptq1_kernel<<<(rows + 127) / 128, 128>>>(d_blocks, cols, rows, d_aq, d_ad, d_out);
+    matvec_ptq1_kernel<<<(rows + 31) / 32, 32>>>(d_blocks, cols, rows, d_aq, d_ad, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols) {
+    if (!d_x || !d_q || !d_scale || cols == 0 || cols % 32 != 0) return false;
+    quantize_q8_kernel<<<cols / 32, 32>>>(d_x, d_q, d_scale, cols);
     return cudaGetLastError() == cudaSuccess;
 }
 
