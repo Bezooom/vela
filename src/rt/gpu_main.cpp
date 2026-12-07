@@ -56,6 +56,8 @@ int main(int argc, char** argv) {
             gp.last_layer = std::atoi(argv[++k]);
         } else if (f == "--ctx" && k + 1 < argc) {
             gp.ctx = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
+        } else if (f == "--chunk" && k + 1 < argc) {
+            gp.chunk = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
         } else if (!file && !f.empty() && f[0] != '-') {
             file = argv[k];
         } else {

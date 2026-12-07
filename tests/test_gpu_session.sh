@@ -67,4 +67,16 @@ if ! awk -v v="$TOK_S" 'BEGIN { exit !(v > 0) }'; then
   echo "FAIL: decode_tok_s is not positive ($TOK_S)"
   exit 1
 fi
+
+# Срез 2b: чанк prefill (8 токенов) даёт те же top-1, что токен-за-токеном,
+# на промпте из 33 токенов (5 чанков по 8 и хвост).
+P33="1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33"
+C1=$("$GPU" generate "$MODEL" --tokens "$P33" --last 15 --max-new 4 --chunk 1 2>/dev/null | awk '/^token /{print $2}')
+C8=$("$GPU" generate "$MODEL" --tokens "$P33" --last 15 --max-new 4 --chunk 8 2>/dev/null | awk '/^token /{print $2}')
+if [ -z "$C1" ] || [ "$C1" != "$C8" ]; then
+  echo "FAIL: chunk8 top-1 != chunk1 on 33 tokens"
+  exit 1
+fi
+echo "OK: chunk8 prefill matches token path on 33 tokens"
+
 echo "OK: rt session gpu"

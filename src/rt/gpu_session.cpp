@@ -16,13 +16,18 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vela::rt {
 namespace {
+
+// Срез 2b: чанк prefill. Размер выбран по регистрам аккумуляторов GEMM-ядра (8 токенов).
+constexpr uint32_t kChunk = 8;
 
 std::string tn(int il, const char* s) {
     char b[96];
@@ -160,6 +165,21 @@ struct Session {
     float* d_scores = nullptr;
     int8_t* d_aq = nullptr;
     float* d_ad = nullptr;
+
+    // Чанк prefill: активации и выходы token-major, до kChunk токенов.
+    uint32_t act_pad = 0;  // max_act, округлённый до 32
+    float* d_x8 = nullptr;
+    float* d_o8 = nullptr;
+    float* d_p8 = nullptr;
+    float* d_r8 = nullptr;
+    float* d_s8 = nullptr;
+    float* d_g8 = nullptr;
+    float* d_u8 = nullptr;
+    float* d_dn8 = nullptr;
+    float* d_dec8 = nullptr;
+    float* d_bet8 = nullptr;
+    int8_t* d_aq8 = nullptr;
+    float* d_ad8 = nullptr;
 
     std::vector<float> qg, qh, gate;
 
@@ -407,12 +427,30 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_scores = s.dev.alloc<float>(static_cast<size_t>(s.n_head_max) * ctx);
     s.d_aq = s.dev.alloc<int8_t>(act);
     s.d_ad = s.dev.alloc<float>(act / 32);
+    s.act_pad = (act + 31u) & ~31u;
+    s.d_x8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.hidden);
+    s.d_o8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.hidden);
+    s.d_p8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.act_pad);
+    s.d_r8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.act_pad);
+    s.d_s8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.act_pad);
+    s.d_g8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_ffn);
+    s.d_u8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_ffn);
+    s.d_dn8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.hidden);
+    s.d_dec8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_hv);
+    s.d_bet8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_hv);
+    s.d_aq8 = s.dev.alloc<int8_t>(static_cast<size_t>(kChunk) * s.act_pad);
+    s.d_ad8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * (s.act_pad / 32));
     if (!s.d_x || !s.d_out || !s.d_attn || !s.d_res || !s.d_linear || !s.d_post ||
         !s.d_qg || !s.d_kbuf || !s.d_vbuf || !s.d_qh || !s.d_gate || !s.d_obuf || !s.d_qkv ||
         !s.d_sil || !s.d_decay || !s.d_beta || !s.d_y || !s.d_z ||
         !s.d_fout || !s.d_g || !s.d_u || !s.d_sw || !s.d_down || !s.d_scores || !s.d_aq ||
         !s.d_ad) {
         s.err = "scratch allocation failed";
+        return false;
+    }
+    if (!s.d_x8 || !s.d_o8 || !s.d_p8 || !s.d_r8 || !s.d_s8 || !s.d_g8 || !s.d_u8 ||
+        !s.d_dn8 || !s.d_dec8 || !s.d_bet8 || !s.d_aq8 || !s.d_ad8) {
+        s.err = "chunk scratch allocation failed";
         return false;
     }
     if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -540,6 +578,171 @@ uint32_t argmax(const std::vector<float>& v) {
         std::max_element(v.begin(), v.end()) - v.begin());
 }
 
+// --- Срез 2b: prefill чанком. Слой считает matvec сразу для n ≤ 8 токенов, ---
+// --- рекуррентные ядра (conv/GDN/attention/KV) идут по токенам чанка.     ---
+
+bool set_pos(Session& s, uint32_t pos) {
+    if (cudaMemcpyAsync(s.d_pos, &pos, sizeof pos, cudaMemcpyHostToDevice, s.stream) !=
+        cudaSuccess) {
+        s.err = "pos upload failed";
+        return false;
+    }
+    return true;
+}
+
+// Свёртка+квантование одного токена в слот t; раскладка компактная по width,
+// поэтому GEMM8 читает её с шагом cols.
+bool fold_chunk(Session& s, float* x, uint32_t t, uint32_t width, const float* signs) {
+    return hadamard_fold_q8_cuda(x, width, signs, s.hm.block_size,
+                                 s.d_aq8 + static_cast<uint64_t>(t) * width,
+                                 s.d_ad8 + static_cast<uint64_t>(t) * (width / 32));
+}
+
+bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!copy_dev(s.d_post, x + static_cast<uint64_t>(t) * s.hidden, s.hidden)) return false;
+        if (!rms_norm_heads_cuda(s.d_post, 1, s.hidden, L.pn, s.eps)) return false;
+        if (!fold_chunk(s, s.d_post, t, s.hidden, L.sh)) return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.fgt, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_g8)) return false;
+    if (!matvec_ptq1_gemm8_cuda(L.fup, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_u8)) return false;
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!swiglu_cuda(s.d_g8 + static_cast<uint64_t>(t) * L.ffn,
+                         s.d_u8 + static_cast<uint64_t>(t) * L.ffn, s.d_sw, L.ffn)) {
+            return false;
+        }
+        if (!fold_chunk(s, s.d_sw, t, L.ffn, L.sf)) return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.fdn, L.ffn, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8)) return false;
+    for (uint32_t t = 0; t < n; ++t) {
+        const uint64_t off = static_cast<uint64_t>(t) * s.hidden;
+        if (!add_cuda(x + off, s.d_dn8 + off, x + off, s.hidden)) return false;
+    }
+    return true;
+}
+
+bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0) {
+    const uint32_t hv = s.max_hv;
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!copy_dev(s.d_attn, in + static_cast<uint64_t>(t) * s.hidden, s.hidden)) return false;
+        if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
+        if (!matvec_alpha_beta_decay_cuda(L.wa, L.wb, s.hidden, L.hv, s.d_attn, L.dt, L.da,
+                                          s.d_dec8 + static_cast<uint64_t>(t) * hv,
+                                          s.d_bet8 + static_cast<uint64_t>(t) * hv)) {
+            return false;
+        }
+        if (!fold_chunk(s, s.d_attn, t, s.hidden, L.sh)) return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.wqkv, s.hidden, L.conv_out, s.d_aq8, s.d_ad8, s.d_p8))
+        return false;
+    if (!matvec_ptq1_gemm8_cuda(L.wg, s.hidden, L.inner, s.d_aq8, s.d_ad8, s.d_r8)) return false;
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!set_pos(s, pos0 + t)) return false;
+        if (!conv_silu_cuda(s.d_p8 + static_cast<uint64_t>(t) * L.conv_out, L.cw, L.hist,
+                            s.d_pos, s.d_sil, L.conv_out)) {
+            return false;
+        }
+        if (!l2_norm_cuda(s.d_sil, 2 * L.hk, L.s)) return false;
+        if (!gdn_step_cuda(L.state, L.s, L.hk, L.hv, s.d_sil,
+                           s.d_sil + static_cast<uint64_t>(L.hk) * L.s,
+                           s.d_sil + 2ull * L.hk * L.s,
+                           s.d_dec8 + static_cast<uint64_t>(t) * hv,
+                           s.d_bet8 + static_cast<uint64_t>(t) * hv, s.d_y)) {
+            return false;
+        }
+        if (!gdn_gate_cuda(s.d_y, s.d_r8 + static_cast<uint64_t>(t) * L.inner, L.gn, s.d_fout,
+                           L.hv, L.hk, L.s, s.eps)) {
+            return false;
+        }
+        if (!fold_chunk(s, s.d_fout, t, L.inner, L.si)) return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.wo_ssm, L.inner, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
+        return false;
+    for (uint32_t t = 0; t < n; ++t) {
+        const uint64_t off = static_cast<uint64_t>(t) * s.hidden;
+        if (!add_cuda(in + off, s.d_dn8 + off, out + off, s.hidden)) return false;
+    }
+    return chunk_ffn(s, L, out, n);
+}
+
+bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0) {
+    const uint32_t heads = L.n_head * L.head;
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!copy_dev(s.d_attn, in + static_cast<uint64_t>(t) * s.hidden, s.hidden)) return false;
+        if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
+        if (!fold_chunk(s, s.d_attn, t, s.hidden, L.sh)) return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.wq, s.hidden, L.q_out, s.d_aq8, s.d_ad8, s.d_p8)) return false;
+    if (!matvec_ptq1_gemm8_cuda(L.wk, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_r8)) return false;
+    if (!matvec_ptq1_gemm8_cuda(L.wv, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_s8)) return false;
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!set_pos(s, pos0 + t)) return false;
+        float* qg = s.d_p8 + static_cast<uint64_t>(t) * L.q_out;
+        float* kb = s.d_r8 + static_cast<uint64_t>(t) * L.kv_out;
+        if (!split_qgate_cuda(qg, L.n_head, L.head, s.d_qh, s.d_gate)) return false;
+        if (!rms_norm_heads_cuda(s.d_qh, L.n_head, L.head, L.qn, s.eps)) return false;
+        if (!rope_cuda(s.d_qh, L.n_head, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
+        if (!rms_norm_heads_cuda(kb, L.n_kv, L.head, L.kn, s.eps)) return false;
+        if (!rope_cuda(kb, L.n_kv, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
+        if (!kv_store_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv, L.head,
+                           L.kc, L.vc, s.d_pos, s.context)) {
+            return false;
+        }
+        if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos, s.context,
+                            s.context, s.d_gate, s.d_obuf, s.d_scores)) {
+            return false;
+        }
+        if (!fold_chunk(s, s.d_obuf, t, heads, L.so)) return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.wo_attn, heads, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
+        return false;
+    for (uint32_t t = 0; t < n; ++t) {
+        const uint64_t off = static_cast<uint64_t>(t) * s.hidden;
+        if (!add_cuda(in + off, s.d_dn8 + off, out + off, s.hidden)) return false;
+    }
+    return chunk_ffn(s, L, out, n);
+}
+
+// Прогоняет до 8 токенов; логиты считаются только по последнему токену чанка.
+bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint32_t* pos_after,
+                   bool want_logits) {
+    const uint32_t n = static_cast<uint32_t>(toks.size());
+    if (n == 0 || n > kChunk) {
+        s.err = "bad chunk size";
+        return false;
+    }
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!embed(s, toks[t], s.d_x8 + static_cast<uint64_t>(t) * s.hidden)) {
+            s.err = "embedding failed";
+            return false;
+        }
+    }
+    float* in = s.d_x8;
+    float* out = s.d_o8;
+    for (size_t i = 0; i < s.layers.size(); ++i) {
+        Layer& L = s.layers[i];
+        const bool ok = L.attn ? chunk_attn(s, L, in, out, n, pos0)
+                               : chunk_ssm(s, L, in, out, n, pos0);
+        if (!ok) {
+            s.err = "chunk layer " + std::to_string(i) + " failed";
+            return false;
+        }
+        std::swap(in, out);
+    }
+    if (want_logits) {
+        if (!head_gpu(s, in + static_cast<uint64_t>(n - 1) * s.hidden)) {
+            s.err = "head failed";
+            return false;
+        }
+        if (!head_read(s)) {
+            s.err = "logits read failed";
+            return false;
+        }
+    }
+    if (pos_after) *pos_after = pos0 + n;
+    return true;
+}
+
 // Слой-стек на устройстве; embed и чтение логитов остаются снаружи, в граф не входят.
 bool forward_layers(Session& s, const float** hidden_out) {
     float* in = s.d_x;
@@ -651,11 +854,23 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     }
     uint32_t pos = 0;
     const double t0 = now_ms();
-    for (int token : p.prompt) {
-        if (!run_token(s, token, pos++)) {
+    const uint32_t chunk = p.chunk > 1 ? std::min<uint32_t>(p.chunk, kChunk) : 1;
+    size_t done = 0;
+    while (done < p.prompt.size()) {
+        const size_t take = std::min<size_t>(chunk, p.prompt.size() - done);
+        const bool last = done + take == p.prompt.size();
+        if (chunk > 1) {
+            std::vector<int> part(p.prompt.begin() + static_cast<std::ptrdiff_t>(done),
+                                  p.prompt.begin() + static_cast<std::ptrdiff_t>(done + take));
+            if (!prefill_chunk(s, part, pos, &pos, last)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+        } else if (!run_token(s, p.prompt[done], pos++)) {
             std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
             return 1;
         }
+        done += take;
     }
     uint32_t id = argmax(s.host_logits);
     const double t1 = now_ms();
