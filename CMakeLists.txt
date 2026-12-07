@@ -110,6 +110,11 @@ if(VELA_CUDA)
   target_compile_options(test_matvec_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
   add_test(NAME rt_matvec_gpu COMMAND test_matvec_gpu)
 
+  add_executable(test_matvec_chunk_gpu tests/test_matvec_chunk_gpu.cpp src/rt/matvec_ptq1.cu)
+  target_include_directories(test_matvec_chunk_gpu PRIVATE src)
+  target_compile_options(test_matvec_chunk_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
+  add_test(NAME rt_matvec_chunk_gpu COMMAND test_matvec_chunk_gpu)
+
   add_executable(test_ssm_gpu tests/test_ssm_gpu.cpp src/rt/ssm_cuda.cu)
   target_include_directories(test_ssm_gpu PRIVATE src)
   target_compile_options(test_ssm_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)

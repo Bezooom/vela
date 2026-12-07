@@ -197,6 +197,106 @@ __global__ void matvec_ptq1_dp4a_kernel(const uint8_t* blocks, uint32_t cols, ui
     }
 }
 
+// Чанк из 8 токенов: блок PTQ1 декодируется один раз и переиспользуется во всех восьми
+// dp4a; порядок сложения тот же, что у split4, поэтому результат с ним совпадает.
+// Раскладка: aq/ad token-major (aq + t*cols, ad + t*cols/32), out + t*rows.
+__global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, uint32_t rows,
+                                         const int8_t* aq, const float* ad, float* out) {
+    const uint32_t lane = threadIdx.x & 3u;
+    const uint32_t r = blockIdx.x * 32u + (threadIdx.x >> 2);
+    if (r >= rows) return;
+    const uint32_t nblk = cols / kPtq1Group;
+    const uint32_t ng = cols / 32u;
+    const uint8_t* row = blocks + static_cast<uint64_t>(r) * nblk * kPtq1BlockBytes;
+    const int8_t* at[8];
+    const float* dt[8];
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t t = 0; t < 8; ++t) {
+        at[t] = aq + static_cast<uint64_t>(t) * cols;
+        dt[t] = ad + static_cast<uint64_t>(t) * ng;
+    }
+    for (uint32_t pb = lane; pb < nblk; pb += 4) {
+        const uint32_t* w =
+            reinterpret_cast<const uint32_t*>(row + static_cast<uint64_t>(pb) * kPtq1BlockBytes);
+        const uint32_t a_off = pb * kPtq1Group;
+        int32_t p[8][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0},
+                           {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+        uint32_t bw[4][4];
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t x = w[i];
+            bw[i][0] = x & 0xFF;
+            bw[i][1] = (x >> 8) & 0xFF;
+            bw[i][2] = (x >> 16) & 0xFF;
+            bw[i][3] = x >> 24;
+        }
+        // Стадия 16 байт: элементы 16*n + 4*i .. +3.
+        for (uint32_t n = 0; n < 5; ++n) {
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t x = pack4(trit(bw[i][0], n), trit(bw[i][1], n), trit(bw[i][2], n),
+                                         trit(bw[i][3], n));
+                const uint32_t o = 16 * n + 4 * i;
+                const uint32_t g = o >> 5;  // номер 32-группы внутри блока, p[..][0..3]
+                for (uint32_t t = 0; t < 8; ++t) {
+                    p[t][g] = __dp4a(
+                        static_cast<int32_t>(x),
+                        *reinterpret_cast<const int32_t*>(at[t] + a_off + o), p[t][g]);
+                }
+            }
+        }
+        // Стадия 8 байт: элементы 80 + 8*n + 4*i.
+        for (uint32_t n = 0; n < 5; ++n) {
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t xw = w[4 + i];
+                const uint32_t x = pack4(trit(xw & 0xFF, n), trit((xw >> 8) & 0xFF, n),
+                                         trit((xw >> 16) & 0xFF, n), trit(xw >> 24, n));
+                const uint32_t o = 80 + 8 * n + 4 * i;
+                const uint32_t g = o >> 5;
+                for (uint32_t t = 0; t < 8; ++t) {
+                    p[t][g] = __dp4a(
+                        static_cast<int32_t>(x),
+                        *reinterpret_cast<const int32_t*>(at[t] + a_off + o), p[t][g]);
+                }
+            }
+        }
+        // qh: элементы 120 + 2*n + h.
+        {
+            const uint32_t w6 = w[6];
+            const uint32_t qh0 = w6 & 0xFF, qh1 = (w6 >> 8) & 0xFF;
+            const uint32_t x0 =
+                pack4(trit(qh0, 0), trit(qh1, 0), trit(qh0, 1), trit(qh1, 1));
+            const uint32_t x1 =
+                pack4(trit(qh0, 2), trit(qh1, 2), trit(qh0, 3), trit(qh1, 3));
+            const uint32_t g = 120u >> 5;
+            for (uint32_t t = 0; t < 8; ++t) {
+                p[t][g] = __dp4a(static_cast<int32_t>(x0),
+                                 *reinterpret_cast<const int32_t*>(at[t] + a_off + 120u), p[t][g]);
+                p[t][g] = __dp4a(static_cast<int32_t>(x1),
+                                 *reinterpret_cast<const int32_t*>(at[t] + a_off + 124u), p[t][g]);
+            }
+        }
+        const uint16_t hbits = static_cast<uint16_t>(w[6] >> 16);
+        const float d = __half2float(*reinterpret_cast<const __half*>(&hbits));
+        for (uint32_t t = 0; t < 8; ++t) {
+            const float* db = dt[t] + static_cast<uint64_t>(pb) * 4;
+            float v = static_cast<float>(p[t][0]) * db[0];
+            v += static_cast<float>(p[t][1]) * db[1];
+            v += static_cast<float>(p[t][2]) * db[2];
+            v += static_cast<float>(p[t][3]) * db[3];
+            acc[t] += v * d;
+        }
+    }
+    __shared__ float sm[32][4][8];
+    for (uint32_t t = 0; t < 8; ++t) sm[threadIdx.x >> 2][lane][t] = acc[t];
+    __syncthreads();
+    if (lane == 0) {
+        for (uint32_t t = 0; t < 8; ++t) {
+            out[static_cast<uint64_t>(t) * rows + r] =
+                sm[threadIdx.x >> 2][0][t] + sm[threadIdx.x >> 2][1][t] +
+                sm[threadIdx.x >> 2][2][t] + sm[threadIdx.x >> 2][3][t];
+        }
+    }
+}
+
 // Q8_0-квантование активации на GPU: блок 32, тот же порядок, что host quantize_q8.
 __global__ void quantize_q8_kernel(const float* x, int8_t* q, float* d, uint32_t cols) {
     const uint32_t b = blockIdx.x;
@@ -242,6 +342,17 @@ bool matvec_ptq1_split4_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t ro
         return false;
     }
     matvec_ptq1_dp4a_kernel<<<(rows + 31) / 32, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq, d_ad, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool matvec_ptq1_gemm8_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                           const int8_t* d_aq, const float* d_ad, float* d_out) {
+    if (!d_blocks || !d_aq || !d_ad || !d_out || rows == 0 || cols == 0 ||
+        cols % kPtq1Group != 0) {
+        return false;
+    }
+    matvec_ptq1_gemm8_kernel<<<(rows + 31) / 32, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
+                                                                       d_ad, d_out);
     return cudaGetLastError() == cudaSuccess;
 }
 

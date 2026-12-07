@@ -17,6 +17,11 @@ bool matvec_ptq1_split4_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t ro
 bool matvec_ptq1_split4_ref_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
                                  const int8_t* d_aq, const float* d_ad, float* d_out);
 
+// Чанк 8 токенов: вес читается и декодируется один раз на восемь активаций.
+// Раскладка token-major: aq + t*cols, ad + t*cols/32, out + t*rows.
+bool matvec_ptq1_gemm8_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                           const int8_t* d_aq, const float* d_ad, float* d_out);
+
 // Q8_0-квантование активации на GPU: d_q – cols байт, d_scale – cols/32 float.
 bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols);
 
