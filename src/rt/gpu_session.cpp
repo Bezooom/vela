@@ -98,7 +98,6 @@ struct Layer {
     // Состояние.
     float* state = nullptr;
     float* hist = nullptr;
-    float* tmp = nullptr;
     float* kc = nullptr;
     float* vc = nullptr;
 };
@@ -138,7 +137,6 @@ struct Session {
     float* d_x = nullptr;
     float* d_out = nullptr;
     float* d_attn = nullptr;
-    float* d_a = nullptr;
     float* d_res = nullptr;
     float* d_linear = nullptr;
     float* d_post = nullptr;
@@ -150,8 +148,6 @@ struct Session {
     float* d_obuf = nullptr;
     float* d_qkv = nullptr;
     float* d_sil = nullptr;
-    float* d_alpha = nullptr;
-    float* d_betain = nullptr;
     float* d_decay = nullptr;
     float* d_beta = nullptr;
     float* d_y = nullptr;
@@ -374,11 +370,9 @@ bool alloc_state(Session& s, uint32_t ctx) {
         } else {
             const size_t ns = static_cast<size_t>(L.hv) * L.s * L.s;
             const size_t nh = 3ull * L.conv_out;
-            const size_t nt = 2ull * L.conv_out;
             L.state = s.dev.alloc<float>(ns);
             L.hist = s.dev.alloc<float>(nh);
-            L.tmp = s.dev.alloc<float>(nt);
-            if (!L.state || !L.hist || !L.tmp || cudaMemset(L.state, 0, ns * 4) != cudaSuccess ||
+            if (!L.state || !L.hist || cudaMemset(L.state, 0, ns * 4) != cudaSuccess ||
                 cudaMemset(L.hist, 0, nh * 4) != cudaSuccess) {
                 s.err = "ssm state allocation failed";
                 return false;
@@ -390,7 +384,6 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_x = s.dev.alloc<float>(s.hidden);
     s.d_out = s.dev.alloc<float>(s.hidden);
     s.d_attn = s.dev.alloc<float>(s.hidden);
-    s.d_a = s.dev.alloc<float>(s.hidden);
     s.d_res = s.dev.alloc<float>(s.hidden);
     s.d_linear = s.dev.alloc<float>(s.hidden);
     s.d_post = s.dev.alloc<float>(s.hidden);
@@ -402,8 +395,6 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_obuf = s.dev.alloc<float>(s.max_heads);
     s.d_qkv = s.dev.alloc<float>(s.max_q);
     s.d_sil = s.dev.alloc<float>(s.max_q);
-    s.d_alpha = s.dev.alloc<float>(s.max_hv);
-    s.d_betain = s.dev.alloc<float>(s.max_hv);
     s.d_decay = s.dev.alloc<float>(s.max_hv);
     s.d_beta = s.dev.alloc<float>(s.max_hv);
     s.d_y = s.dev.alloc<float>(s.max_inner);
@@ -416,9 +407,9 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_scores = s.dev.alloc<float>(static_cast<size_t>(s.n_head_max) * ctx);
     s.d_aq = s.dev.alloc<int8_t>(act);
     s.d_ad = s.dev.alloc<float>(act / 32);
-    if (!s.d_x || !s.d_out || !s.d_attn || !s.d_a || !s.d_res || !s.d_linear || !s.d_post ||
+    if (!s.d_x || !s.d_out || !s.d_attn || !s.d_res || !s.d_linear || !s.d_post ||
         !s.d_qg || !s.d_kbuf || !s.d_vbuf || !s.d_qh || !s.d_gate || !s.d_obuf || !s.d_qkv ||
-        !s.d_sil || !s.d_alpha || !s.d_betain || !s.d_decay || !s.d_beta || !s.d_y || !s.d_z ||
+        !s.d_sil || !s.d_decay || !s.d_beta || !s.d_y || !s.d_z ||
         !s.d_fout || !s.d_g || !s.d_u || !s.d_sw || !s.d_down || !s.d_scores || !s.d_aq ||
         !s.d_ad) {
         s.err = "scratch allocation failed";
@@ -441,18 +432,9 @@ bool alloc_state(Session& s, uint32_t ctx) {
     return true;
 }
 
-bool q8(Session& s, const float* d_a, uint32_t cols) {
-    return quantize_q8_cuda(d_a, s.d_aq, s.d_ad, cols);
-}
-
 // matvec по уже квантованной активации: одна активация идёт в q/k/v и gate/up.
 bool mvq(Session& s, const uint8_t* d_w, uint32_t cols, uint32_t rows, float* d_out) {
     return matvec_ptq1_split4_cuda(d_w, cols, rows, s.d_aq, s.d_ad, d_out);
-}
-
-bool mv(Session& s, const uint8_t* d_w, uint32_t cols, uint32_t rows, const float* d_a,
-        float* d_out) {
-    return q8(s, d_a, cols) && mvq(s, d_w, cols, rows, d_out);
 }
 
 bool copy_dev(float* dst, const float* src, size_t n) {
@@ -462,37 +444,37 @@ bool copy_dev(float* dst, const float* src, size_t n) {
 bool run_ffn(Session& s, Layer& L, const float* in, float* out) {
     if (!copy_dev(s.d_post, in, s.hidden)) return false;
     if (!rms_norm_heads_cuda(s.d_post, 1, s.hidden, L.pn, s.eps)) return false;
-    if (!hadamard_fold_cuda(s.d_post, s.hidden, L.sh, s.hm.block_size)) return false;
-    if (!q8(s, s.d_post, s.hidden)) return false;
+    if (!hadamard_fold_q8_cuda(s.d_post, s.hidden, L.sh, s.hm.block_size, s.d_aq, s.d_ad))
+        return false;
     if (!mvq(s, L.fgt, s.hidden, L.ffn, s.d_g)) return false;
     if (!mvq(s, L.fup, s.hidden, L.ffn, s.d_u)) return false;
     if (!swiglu_cuda(s.d_g, s.d_u, s.d_sw, L.ffn)) return false;
-    if (!hadamard_fold_cuda(s.d_sw, L.ffn, L.sf, s.hm.block_size)) return false;
-    if (!mv(s, L.fdn, L.ffn, s.hidden, s.d_sw, s.d_down)) return false;
+    if (!hadamard_fold_q8_cuda(s.d_sw, L.ffn, L.sf, s.hm.block_size, s.d_aq, s.d_ad))
+        return false;
+    if (!mvq(s, L.fdn, L.ffn, s.hidden, s.d_down)) return false;
     return add_cuda(in, s.d_down, out, s.hidden);
 }
 
 bool run_ssm(Session& s, Layer& L, const float* in, float* out) {
     if (!copy_dev(s.d_attn, in, s.hidden)) return false;
     if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
-    if (!copy_dev(s.d_a, s.d_attn, s.hidden)) return false;
-    if (!hadamard_fold_cuda(s.d_a, s.hidden, L.sh, s.hm.block_size)) return false;
-    if (!q8(s, s.d_a, s.hidden)) return false;
-    if (!mvq(s, L.wqkv, s.hidden, L.conv_out, s.d_qkv)) return false;
-    if (!conv_silu_cuda(s.d_qkv, L.cw, L.hist, s.d_sil, L.conv_out)) return false;
-    if (!conv_push_cuda(L.hist, s.d_qkv, L.tmp, L.conv_out)) return false;
-    if (!l2_norm_cuda(s.d_sil, 2 * L.hk, L.s)) return false;
-    if (!matvec_f32_warp_cuda(L.wa, s.hidden, L.hv, s.d_attn, s.d_alpha)) return false;
-    if (!matvec_f32_warp_cuda(L.wb, s.hidden, L.hv, s.d_attn, s.d_betain)) return false;
-    if (!decay_beta_cuda(s.d_alpha, s.d_betain, L.dt, L.da, s.d_decay, s.d_beta, L.hv))
+    // alpha/beta читают нормализованную активацию, затем она же сворачивается и квантуется.
+    if (!matvec_alpha_beta_decay_cuda(L.wa, L.wb, s.hidden, L.hv, s.d_attn, L.dt, L.da,
+                                      s.d_decay, s.d_beta))
         return false;
+    if (!hadamard_fold_q8_cuda(s.d_attn, s.hidden, L.sh, s.hm.block_size, s.d_aq, s.d_ad))
+        return false;
+    if (!mvq(s, L.wqkv, s.hidden, L.conv_out, s.d_qkv)) return false;
+    if (!conv_silu_cuda(s.d_qkv, L.cw, L.hist, s.d_pos, s.d_sil, L.conv_out)) return false;
+    if (!l2_norm_cuda(s.d_sil, 2 * L.hk, L.s)) return false;
     if (!gdn_step_cuda(L.state, L.s, L.hk, L.hv, s.d_sil, s.d_sil + L.hk * L.s,
                        s.d_sil + 2ull * L.hk * L.s, s.d_decay, s.d_beta, s.d_y))
         return false;
     if (!mvq(s, L.wg, s.hidden, L.inner, s.d_z)) return false;
     if (!gdn_gate_cuda(s.d_y, s.d_z, L.gn, s.d_fout, L.hv, L.hk, L.s, s.eps)) return false;
-    if (!hadamard_fold_cuda(s.d_fout, L.inner, L.si, s.hm.block_size)) return false;
-    if (!mv(s, L.wo_ssm, L.inner, s.hidden, s.d_fout, s.d_linear)) return false;
+    if (!hadamard_fold_q8_cuda(s.d_fout, L.inner, L.si, s.hm.block_size, s.d_aq, s.d_ad))
+        return false;
+    if (!mvq(s, L.wo_ssm, L.inner, s.hidden, s.d_linear)) return false;
     if (!add_cuda(in, s.d_linear, s.d_res, s.hidden)) return false;
     return run_ffn(s, L, s.d_res, out);
 }
@@ -500,9 +482,8 @@ bool run_ssm(Session& s, Layer& L, const float* in, float* out) {
 bool run_attn(Session& s, Layer& L, const float* in, float* out) {
     if (!copy_dev(s.d_attn, in, s.hidden)) return false;
     if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
-    if (!copy_dev(s.d_a, s.d_attn, s.hidden)) return false;
-    if (!hadamard_fold_cuda(s.d_a, s.hidden, L.sh, s.hm.block_size)) return false;
-    if (!q8(s, s.d_a, s.hidden)) return false;
+    if (!hadamard_fold_q8_cuda(s.d_attn, s.hidden, L.sh, s.hm.block_size, s.d_aq, s.d_ad))
+        return false;
     if (!mvq(s, L.wq, s.hidden, L.q_out, s.d_qg)) return false;
     if (!mvq(s, L.wk, s.hidden, L.kv_out, s.d_kbuf)) return false;
     if (!mvq(s, L.wv, s.hidden, L.kv_out, s.d_vbuf)) return false;
@@ -516,8 +497,10 @@ bool run_attn(Session& s, Layer& L, const float* in, float* out) {
     if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos, s.context, s.context,
                         s.d_gate, s.d_obuf, s.d_scores))
         return false;
-    if (!hadamard_fold_cuda(s.d_obuf, L.n_head * L.head, L.so, s.hm.block_size)) return false;
-    if (!mv(s, L.wo_attn, L.n_head * L.head, s.hidden, s.d_obuf, s.d_linear)) return false;
+    if (!hadamard_fold_q8_cuda(s.d_obuf, L.n_head * L.head, L.so, s.hm.block_size, s.d_aq,
+                               s.d_ad))
+        return false;
+    if (!mvq(s, L.wo_attn, L.n_head * L.head, s.hidden, s.d_linear)) return false;
     if (!add_cuda(in, s.d_linear, s.d_res, s.hidden)) return false;
     return run_ffn(s, L, s.d_res, out);
 }
@@ -539,8 +522,9 @@ bool embed(Session& s, int token, float* dst) {
 bool head_gpu(Session& s, const float* d_hidden) {
     if (!copy_dev(s.d_attn, d_hidden, s.hidden)) return false;
     if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, s.d_on, s.eps)) return false;
-    if (!hadamard_fold_cuda(s.d_attn, s.hidden, s.d_sh, s.hm.block_size)) return false;
-    return mv(s, s.d_ow, s.hidden, s.vocab, s.d_attn, s.d_logits);
+    if (!hadamard_fold_q8_cuda(s.d_attn, s.hidden, s.d_sh, s.hm.block_size, s.d_aq, s.d_ad))
+        return false;
+    return mvq(s, s.d_ow, s.hidden, s.vocab, s.d_logits);
 }
 
 bool head_read(Session& s) {

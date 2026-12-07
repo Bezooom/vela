@@ -1,50 +1,51 @@
 #!/usr/bin/env bash
-# M4c: резидентная GPU-сессия. Top-1 первого токена (prefill) и второго (decode-шаг)
-# совпадают с host `velart logits` на том же стеке; сводка содержит TTFT и tok/s;
+# M4c: резидентная GPU-сессия. Top-1 prefill и каждого из >=8 decode-шагов совпадает
+# с host `velart logits` на том же стеке; сводка содержит TTFT и tok/s;
 # высокий vocab-индекс проходит границу embedding.
+#
+# Гейт держит 9 токенов (1 после prefill + 8 decode), потому что расхождение
+# порядка истории свёртки проявляется не раньше 5-го токена.
 set -euo pipefail
 
 GPU=${1:?velart_gpu}
 VELART=${2:?velart}
 MODEL=${3:?model}
 
+STEPS=9
+
 ERR=$(mktemp)
 trap 'rm -f "$ERR"' EXIT
 
-REF=$("$VELART" logits "$MODEL" --tokens 1,2,3,4 --last 15 2>/dev/null \
-      | grep '^top5 t3 ' || true)
-if [ -z "$REF" ]; then
-  echo "FAIL: host top5 t3 not found"
-  exit 1
-fi
-HOST_ID=$(printf '%s\n' "$REF" | awk '{print $3}')
-
-OUT=$("$GPU" generate "$MODEL" --tokens 1,2,3,4 --last 15 --max-new 3 2>"$ERR")
-GPU_ID=$(printf '%s\n' "$OUT" | head -n1 | awk '{print $2}')
-GPU_ID2=$(printf '%s\n' "$OUT" | sed -n '2p' | awk '{print $2}')
-
+OUT=$("$GPU" generate "$MODEL" --tokens 1,2,3,4 --last 15 --max-new "$STEPS" 2>"$ERR")
 cat "$ERR"
 printf '%s\n' "$OUT"
-echo "host top-1 t3: $HOST_ID, gpu first: $GPU_ID"
 
-if [ "$HOST_ID" != "$GPU_ID" ]; then
-  echo "FAIL: top-1 mismatch on prefill"
+mapfile -t GPU_IDS < <(printf '%s\n' "$OUT" | awk '/^token /{print $2}')
+if [ "${#GPU_IDS[@]}" -lt "$STEPS" ]; then
+  echo "FAIL: expected $STEPS tokens, got ${#GPU_IDS[@]} (early EOS?)"
   exit 1
 fi
 
-# Второй токен: decode-шаг (pos++, слот KV, подача T1), а не повтор prefill.
-REF2=$("$VELART" logits "$MODEL" --tokens "1,2,3,4,$GPU_ID" --last 15 2>/dev/null \
-       | grep '^top5 t4 ' || true)
-if [ -z "$REF2" ]; then
-  echo "FAIL: host top5 t4 not found"
-  exit 1
-fi
-HOST_ID2=$(printf '%s\n' "$REF2" | awk '{print $3}')
-echo "host top-1 t4: $HOST_ID2, gpu second: $GPU_ID2"
-if [ "$HOST_ID2" != "$GPU_ID2" ]; then
-  echo "FAIL: top-1 mismatch on decode step"
-  exit 1
-fi
+# Один прогон host на всём принятом префиксе даёт top5 для позиций 3..(3+STEPS-1):
+# позиция 3 предсказывает первый сгенерированный токен, позиция 3+i – токен i+1.
+TOKENS="1,2,3,4"
+TOKENS+=",$(IFS=,; echo "${GPU_IDS[*]}")"
+HOST=$("$VELART" logits "$MODEL" --tokens "$TOKENS" --last 15 2>/dev/null || true)
+
+for ((i = 0; i < STEPS; ++i)); do
+  pos=$((3 + i))
+  line=$(printf '%s\n' "$HOST" | grep "^top5 t${pos} " || true)
+  if [ -z "$line" ]; then
+    echo "FAIL: host top5 t${pos} not found"
+    exit 1
+  fi
+  HOST_ID=$(printf '%s\n' "$line" | awk '{print $3}')
+  if [ "$HOST_ID" != "${GPU_IDS[$i]}" ]; then
+    echo "FAIL: step $((i + 1)) pos $pos: host top-1 $HOST_ID != gpu ${GPU_IDS[$i]}"
+    exit 1
+  fi
+  echo "step $((i + 1)) pos $pos top-1 $HOST_ID ok"
+done
 
 # Граница embedding: id выше третьей четверти словаря не должен падать.
 HIGH=$("$GPU" generate "$MODEL" --tokens 100000 --max-new 1 --last 15 2>/dev/null || true)

@@ -128,7 +128,7 @@ static bool ffn_and_out(uint32_t hidden, uint32_t ffn, float eps, uint32_t block
 
 static bool run_ssm_layer(const GgufFile& g, const HadamardMeta& hm, int il, uint32_t ctx,
                           const float* d_x, float* d_out, float* ext_state, float* ext_hist,
-                          float* ext_tmp, std::string& err) {
+                          uint32_t pos, std::string& err) {
     const GgufTensor* emb = g.find("token_embd.weight");
     const GgufTensor* an = g.find(tn(il, "attn_norm.weight"));
     const GgufTensor* wqkv = g.find(tn(il, "attn_qkv.weight"));
@@ -219,11 +219,9 @@ static bool run_ssm_layer(const GgufFile& g, const HadamardMeta& hm, int il, uin
         err = "fold"; return false;
     }
     if (!mv_ptq1(d_wqkv, hidden, conv_out, d_a, d_qkv, d_aq, d_ad)) { err = "qkv"; return false; }
-    if (!conv_silu_cuda(d_qkv, d_cw, d_hist, d_sil, conv_out)) { err = "conv"; return false; }
-    if (ext_hist && (!ext_tmp || !conv_push_cuda(ext_hist, d_qkv, ext_tmp, conv_out))) {
-        err = "conv push";
-        return false;
-    }
+    const uint32_t* d_pos = pos_dev(pos);
+    if (!d_pos) { err = "pos"; return false; }
+    if (!conv_silu_cuda(d_qkv, d_cw, d_hist, d_pos, d_sil, conv_out)) { err = "conv"; return false; }
     if (!l2_norm_cuda(d_sil, 2 * hk, s)) { err = "l2"; return false; }
     if (!matvec_f32_cuda(d_wa, hidden, hv, d_attn, d_alpha) ||
         !matvec_f32_cuda(d_wb, hidden, hv, d_attn, d_betain)) {
@@ -401,7 +399,6 @@ static bool run_attn_layer(const GgufFile& g, const HadamardMeta& hm, int il, ui
 struct LayerState {
     float* state = nullptr;
     float* hist = nullptr;
-    float* tmp = nullptr;
     float* kc = nullptr;
     float* vc = nullptr;
 };
@@ -551,10 +548,8 @@ int main(int argc, char** argv) {
                 const uint32_t hv = static_cast<uint32_t>(wa->dims[1]);
                 const size_t ns = static_cast<size_t>(hv) * s * s * 4;
                 const size_t nh = 3ull * conv_out * 4;
-                const size_t nt = 2ull * conv_out * 4;
                 if (cudaMalloc(reinterpret_cast<void**>(&st.state), ns) != cudaSuccess ||
                     cudaMalloc(reinterpret_cast<void**>(&st.hist), nh) != cudaSuccess ||
-                    cudaMalloc(reinterpret_cast<void**>(&st.tmp), nt) != cudaSuccess ||
                     cudaMemset(st.state, 0, ns) != cudaSuccess ||
                     cudaMemset(st.hist, 0, nh) != cudaSuccess) {
                     return 1;
@@ -580,7 +575,7 @@ int main(int argc, char** argv) {
                                       st ? st->vc : nullptr, err)
                      : run_ssm_layer(g, hm, il, multi ? ctx : 4, d_x, d_out,
                                      st ? st->state : nullptr, st ? st->hist : nullptr,
-                                     st ? st->tmp : nullptr, err);
+                                     static_cast<uint32_t>(t), err);
             if (!ok) {
                 std::printf("FAIL: layer %d token %zu: %s\n", il, t, err.c_str());
                 return 1;
@@ -623,7 +618,6 @@ int main(int argc, char** argv) {
     for (LayerState& st : states) {
         if (st.state) cudaFree(st.state);
         if (st.hist) cudaFree(st.hist);
-        if (st.tmp) cudaFree(st.tmp);
         if (st.kc) cudaFree(st.kc);
         if (st.vc) cudaFree(st.vc);
     }

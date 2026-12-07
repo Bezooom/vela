@@ -58,18 +58,33 @@ int main() {
             host[c] = v / (1.0f + std::exp(-v));
         }
         float *d_qkv = nullptr, *d_cw = nullptr, *d_hist = nullptr, *d_sil = nullptr;
+        uint32_t* d_pos = nullptr;
+        const uint32_t pos0 = 0;  // слот 0: порядок строк [0,1,2], как у линейной истории
         CHECK(to_dev(qkv.data(), qkv.size() * 4, reinterpret_cast<void**>(&d_qkv)));
         CHECK(to_dev(cw.data(), cw.size() * 4, reinterpret_cast<void**>(&d_cw)));
         CHECK(to_dev(hist.data(), hist.size() * 4, reinterpret_cast<void**>(&d_hist)));
+        CHECK(to_dev(&pos0, sizeof pos0, reinterpret_cast<void**>(&d_pos)));
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_sil), ch * 4) == cudaSuccess);
-        CHECK(conv_silu_cuda(d_qkv, d_cw, d_hist, d_sil, ch));
+        CHECK(conv_silu_cuda(d_qkv, d_cw, d_hist, d_pos, d_sil, ch));
         CHECK(cudaMemcpy(dev.data(), d_sil, ch * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
         const double md = max_rel(host, dev);
         CHECK(md < 1e-5);
         std::printf("conv maxdiff %.2e\n", md);
+        // Кольцо: токен pos записан в слот 0, остальные строки не тронуты.
+        std::vector<float> ring(3 * ch);
+        CHECK(cudaMemcpy(ring.data(), d_hist, ring.size() * 4, cudaMemcpyDeviceToHost) ==
+              cudaSuccess);
+        double hd = 0.0;
+        for (uint32_t c = 0; c < ch; ++c) {
+            hd = std::max(hd, std::fabs(static_cast<double>(ring[c]) - qkv[c]));
+            hd = std::max(hd, std::fabs(static_cast<double>(ring[ch + c]) - hist[ch + c]));
+            hd = std::max(hd, std::fabs(static_cast<double>(ring[2 * ch + c]) - hist[2 * ch + c]));
+        }
+        CHECK(hd == 0.0);
         cudaFree(d_qkv);
         cudaFree(d_cw);
         cudaFree(d_hist);
+        cudaFree(d_pos);
         cudaFree(d_sil);
     }
 

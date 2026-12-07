@@ -7,13 +7,22 @@
 namespace vela::rt {
 namespace {
 
-__global__ void conv_silu_kernel(const float* qkv, const float* cw, const float* hist, float* sil,
-                                 uint32_t ch) {
+// Кольцевая история свёртки: строка токена pos-3 лежит в слоте pos%3.
+// Старшая строка читается из того же слота, куда пишется qkv текущего токена,
+// поэтому чтение и запись делает одна нить и отдельный сдвиг не нужен.
+__global__ void conv_silu_ring_kernel(const float* qkv, const float* cw, float* hist,
+                                      const uint32_t* d_pos, float* sil, uint32_t ch) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t k = *d_pos % 3u;
     if (c >= ch) return;
-    const float v = cw[4u * c] * hist[c] + cw[4u * c + 1] * hist[ch + c] +
-                    cw[4u * c + 2] * hist[2u * ch + c] + cw[4u * c + 3] * qkv[c];
+    const uint32_t i1 = (k + 1u) % 3u;
+    const uint32_t i2 = (k + 2u) % 3u;
+    const float v = cw[4u * c] * hist[static_cast<size_t>(k) * ch + c] +
+                    cw[4u * c + 1] * hist[static_cast<size_t>(i1) * ch + c] +
+                    cw[4u * c + 2] * hist[static_cast<size_t>(i2) * ch + c] +
+                    cw[4u * c + 3] * qkv[c];
     sil[c] = v / (1.0f + expf(-v));
+    hist[static_cast<size_t>(k) * ch + c] = qkv[c];
 }
 
 __global__ void l2_kernel(float* x, uint32_t groups, uint32_t s) {
@@ -59,6 +68,31 @@ __global__ void matvec_f32_warp_kernel(const float* w, uint32_t cols, uint32_t r
 }
 
 __device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+
+// alpha и beta читают одну активацию: один запуск вместо трёх (два matvec + decay).
+// Суммирование варп-на-строку в том же порядке, что matvec_f32_warp_kernel.
+__global__ void matvec_dual_decay_kernel(const float* w1, const float* w2, uint32_t cols,
+                                         uint32_t rows, const float* a, const float* dt,
+                                         const float* av, float* decay, float* beta) {
+    const uint32_t r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const uint32_t lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    const float* r1 = w1 + static_cast<size_t>(r) * cols;
+    const float* r2 = w2 + static_cast<size_t>(r) * cols;
+    float a1 = 0.0f, a2 = 0.0f;
+    for (uint32_t i = lane; i < cols; i += 32) {
+        a1 += r1[i] * a[i];
+        a2 += r2[i] * a[i];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        a1 += __shfl_down_sync(0xffffffffu, a1, off);
+        a2 += __shfl_down_sync(0xffffffffu, a2, off);
+    }
+    if (lane == 0) {
+        decay[r] = expf(softplus(a1 + dt[r]) * av[r]);
+        beta[r] = 1.0f / (1.0f + expf(-a2));
+    }
+}
 
 __global__ void decay_beta_kernel(const float* alpha, const float* beta_in, const float* dt,
                                   const float* a, float* decay, float* beta, uint32_t n) {
@@ -171,16 +205,6 @@ __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, c
 
 }  // namespace
 
-bool conv_push_cuda(float* d_hist, const float* d_qkv, float* d_tmp, uint32_t channels) {
-    if (!d_hist || !d_qkv || !d_tmp || channels == 0) return false;
-    // Порядок важен: ядра шага идут в rt_stream(), поэтому копии тоже в него.
-    const size_t two = 2ull * channels * sizeof(float);
-    if (!rt_copy_async(d_tmp, d_hist + channels, two, cudaMemcpyDeviceToDevice)) return false;
-    if (!rt_copy_async(d_hist, d_tmp, two, cudaMemcpyDeviceToDevice)) return false;
-    return rt_copy_async(d_hist + 2ull * channels, d_qkv, channels * sizeof(float),
-                         cudaMemcpyDeviceToDevice);
-}
-
 bool gdn_gate_cuda(const float* d_y, const float* d_z, const float* d_weight, float* d_out,
                    uint32_t hv, uint32_t hk, uint32_t s, float eps) {
     if (!d_y || !d_z || !d_weight || !d_out || hv == 0 || hk == 0 || s == 0) return false;
@@ -188,10 +212,11 @@ bool gdn_gate_cuda(const float* d_y, const float* d_z, const float* d_weight, fl
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool conv_silu_cuda(const float* d_qkv, const float* d_cw, const float* d_hist, float* d_sil,
-                    uint32_t channels) {
-    if (!d_qkv || !d_cw || !d_hist || !d_sil || channels == 0) return false;
-    conv_silu_kernel<<<(channels + 255) / 256, 256, 0, rt_stream()>>>(d_qkv, d_cw, d_hist, d_sil, channels);
+bool conv_silu_cuda(const float* d_qkv, const float* d_cw, float* d_hist, const uint32_t* d_pos,
+                    float* d_sil, uint32_t channels) {
+    if (!d_qkv || !d_cw || !d_hist || !d_pos || !d_sil || channels == 0) return false;
+    conv_silu_ring_kernel<<<(channels + 255) / 256, 256, 0, rt_stream()>>>(
+        d_qkv, d_cw, d_hist, d_pos, d_sil, channels);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -212,6 +237,17 @@ bool matvec_f32_warp_cuda(const float* d_w, uint32_t cols, uint32_t rows, const 
                          float* d_out) {
     if (!d_w || !d_a || !d_out || rows == 0 || cols == 0) return false;
     matvec_f32_warp_kernel<<<(rows * 32 + 127) / 128, 128, 0, rt_stream()>>>(d_w, cols, rows, d_a, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool matvec_alpha_beta_decay_cuda(const float* d_wa, const float* d_wb, uint32_t cols,
+                                  uint32_t rows, const float* d_a, const float* d_dt,
+                                  const float* d_sa, float* d_decay, float* d_beta) {
+    if (!d_wa || !d_wb || !d_a || !d_dt || !d_sa || !d_decay || !d_beta || rows == 0 || cols == 0) {
+        return false;
+    }
+    matvec_dual_decay_kernel<<<(rows * 32 + 127) / 128, 128, 0, rt_stream()>>>(
+        d_wa, d_wb, cols, rows, d_a, d_dt, d_sa, d_decay, d_beta);
     return cudaGetLastError() == cudaSuccess;
 }
 

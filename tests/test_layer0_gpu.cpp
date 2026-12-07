@@ -239,6 +239,7 @@ int main(int argc, char** argv) {
     float *d_y = nullptr, *d_z = nullptr, *d_fout = nullptr, *d_linear = nullptr, *d_res = nullptr;
     float *d_post = nullptr, *d_fg = nullptr, *d_fu = nullptr, *d_fsw = nullptr, *d_down = nullptr;
     float *d_lout = nullptr, *d_state = nullptr;
+    uint32_t* d_pos = nullptr;
     int8_t* d_aq = nullptr;
     float* d_ad = nullptr;
     auto alloc = [](void** p, size_t bytes) {
@@ -269,6 +270,9 @@ int main(int argc, char** argv) {
     alloc(reinterpret_cast<void**>(&d_ad), (max_cols / 32) * 4);
     CHECK(cudaMemset(d_hist, 0, 3ull * conv_out * 4) == cudaSuccess);
     CHECK(cudaMemset(d_state, 0, static_cast<size_t>(hv) * s * s * 4) == cudaSuccess);
+    const uint32_t pos0 = 0;
+    alloc(reinterpret_cast<void**>(&d_pos), sizeof pos0);
+    CHECK(cudaMemcpy(d_pos, &pos0, sizeof pos0, cudaMemcpyHostToDevice) == cudaSuccess);
 
     // Слой.
     CHECK(cudaMemcpy(d_attn, d_x, hidden * 4, cudaMemcpyDeviceToDevice) == cudaSuccess);
@@ -276,7 +280,7 @@ int main(int argc, char** argv) {
     CHECK(cudaMemcpy(d_a, d_attn, hidden * 4, cudaMemcpyDeviceToDevice) == cudaSuccess);
     CHECK(hadamard_fold_cuda(d_a, hidden, d_sh, hm.block_size));
     CHECK(matvec_dev(d_wqkv, hidden, conv_out, d_a, d_qkv, d_aq, d_ad));
-    CHECK(conv_silu_cuda(d_qkv, d_cw, d_hist, d_sil, conv_out));
+    CHECK(conv_silu_cuda(d_qkv, d_cw, d_hist, d_pos, d_sil, conv_out));
     CHECK(l2_norm_cuda(d_sil, 2 * hk, s));
     CHECK(matvec_f32_cuda(d_wa, hidden, hv, d_attn, d_alpha));
     CHECK(matvec_f32_cuda(d_wb, hidden, hv, d_attn, d_betain));
