@@ -4,6 +4,7 @@
 
 #include <rt/attn_cuda.hpp>
 #include <rt/ffn_cuda.hpp>
+#include <rt/gpu_arena.hpp>
 #include <rt/gguf.hpp>
 #include <rt/hadamard.hpp>
 #include <rt/matvec_ptq1_cuda.hpp>
@@ -19,6 +20,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -184,6 +186,13 @@ struct Session {
     float* d_gate8 = nullptr;
     float* d_obuf8 = nullptr;
     float* d_scores8 = nullptr;
+
+    // Срез 3: пул 4-МиБ страниц для состояния SSM и KV.
+    bool use_arena = false;
+    std::unique_ptr<GpuArena> arena;
+    std::vector<int> arena_ssm;
+    std::vector<int> arena_kv;
+    std::vector<uint32_t> arena_kv_pages;
 
     std::vector<float> qg, qh, gate;
 
@@ -380,12 +389,68 @@ bool load_model(Session& s, const char* path, int last_layer) {
 }
 
 bool alloc_state(Session& s, uint32_t ctx) {
+    if (s.use_arena) {
+        size_t free_mem = 0, total_mem = 0;
+        if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) {
+            s.err = "arena: cudaMemGetInfo failed";
+            return false;
+        }
+        const uint64_t reserve = 1ull << 30;
+        uint64_t demand = 0;
+        for (const Layer& L : s.layers) {
+            uint64_t need = 0;
+            if (L.attn) {
+                need = 2ull * L.n_kv * ctx * L.head * sizeof(float);
+            } else {
+                need = static_cast<uint64_t>(L.hv) * L.s * L.s * sizeof(float) +
+                       3ull * L.conv_out * sizeof(float);
+            }
+            demand += (need + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes *
+                      GpuArena::kPageBytes;
+        }
+        if (free_mem <= reserve || free_mem - reserve < demand) {
+            s.err = "arena: free VRAM below demand + 1 GiB reserve";
+            return false;
+        }
+        const uint64_t bytes =
+            (free_mem - reserve) & ~static_cast<uint64_t>(GpuArena::kPageBytes - 1);
+        s.arena = std::make_unique<GpuArena>();
+        if (!s.arena->init(bytes)) {
+            s.err = "arena: cudaMalloc failed";
+            return false;
+        }
+        std::fprintf(stderr,
+                     "velart_gpu arena free_mib=%zu reserve_mib=1024 pages=%u arena_mib=%llu "
+                     "demand_mib=%llu\n",
+                     free_mem >> 20, s.arena->pages(),
+                     static_cast<unsigned long long>(s.arena->bytes() >> 20),
+                     static_cast<unsigned long long>(demand >> 20));
+        s.arena_ssm.assign(s.layers.size(), -1);
+        s.arena_kv.assign(s.layers.size(), -1);
+        s.arena_kv_pages.assign(s.layers.size(), 0);
+    }
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
         if (L.attn) {
             const size_t n = static_cast<size_t>(L.n_kv) * ctx * L.head;
-            L.kc = s.dev.alloc<float>(n);
-            L.vc = s.dev.alloc<float>(n);
+            if (s.use_arena) {
+                const uint64_t kv_bytes = 2ull * n * sizeof(float);
+                const uint32_t pages = static_cast<uint32_t>(
+                    (kv_bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
+                const int p = s.arena->alloc(pages);
+                if (p < 0) {
+                    s.err = "arena: kv pages exhausted";
+                    return false;
+                }
+                uint8_t* base = s.arena->page(static_cast<uint32_t>(p));
+                L.kc = reinterpret_cast<float*>(base);
+                L.vc = reinterpret_cast<float*>(base + n * sizeof(float));
+                s.arena_kv[i] = p;
+                s.arena_kv_pages[i] = pages;
+            } else {
+                L.kc = s.dev.alloc<float>(n);
+                L.vc = s.dev.alloc<float>(n);
+            }
             if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 4) != cudaSuccess ||
                 cudaMemset(L.vc, 0, n * 4) != cudaSuccess) {
                 s.err = "kv state allocation failed";
@@ -394,8 +459,23 @@ bool alloc_state(Session& s, uint32_t ctx) {
         } else {
             const size_t ns = static_cast<size_t>(L.hv) * L.s * L.s;
             const size_t nh = 3ull * L.conv_out;
-            L.state = s.dev.alloc<float>(ns);
-            L.hist = s.dev.alloc<float>(nh);
+            if (s.use_arena) {
+                const uint64_t need = ns * 4 + nh * 4;
+                const uint32_t pages = static_cast<uint32_t>(
+                    (need + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
+                const int p = s.arena->alloc(pages);
+                if (p < 0) {
+                    s.err = "arena: ssm pages exhausted";
+                    return false;
+                }
+                uint8_t* base = s.arena->page(static_cast<uint32_t>(p));
+                L.state = reinterpret_cast<float*>(base);
+                L.hist = reinterpret_cast<float*>(base + ns * 4);
+                s.arena_ssm[i] = p;
+            } else {
+                L.state = s.dev.alloc<float>(ns);
+                L.hist = s.dev.alloc<float>(nh);
+            }
             if (!L.state || !L.hist || cudaMemset(L.state, 0, ns * 4) != cudaSuccess ||
                 cudaMemset(L.hist, 0, nh * 4) != cudaSuccess) {
                 s.err = "ssm state allocation failed";
@@ -838,6 +918,7 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         return 2;
     }
     Session s;
+    s.use_arena = p.arena;
     const double t_load0 = now_ms();
     if (!load_model(s, path, p.last_layer)) {
         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());

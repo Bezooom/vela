@@ -79,4 +79,18 @@ if [ -z "$C1" ] || [ "$C1" != "$C8" ]; then
 fi
 echo "OK: chunk8 prefill matches token path on 33 tokens"
 
+
+# Срез 3: состояние SSM/KV в 4-МиБ арене даёт тот же top-1, что обычные cudaMalloc.
+# Проверяем только на явно выбранной карте: арена забирает свободную VRAM минус 1 ГиБ.
+if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+  P4="1,2,3,4"
+  A=$("$GPU" generate "$MODEL" --tokens "$P4" --last 15 --max-new 4 2>/dev/null | awk '/^token /{print $2}')
+  AR=$("$GPU" generate "$MODEL" --tokens "$P4" --last 15 --max-new 4 --arena 2>/dev/null | awk '/^token /{print $2}')
+  if [ -z "$A" ] || [ "$A" != "$AR" ]; then
+    echo "FAIL: arena top-1 != plain on 4 tokens"
+    exit 1
+  fi
+  echo "OK: arena matches plain path on 4 tokens"
+fi
+
 echo "OK: rt session gpu"

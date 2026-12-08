@@ -15,6 +15,7 @@ void usage() {
     std::fprintf(stderr,
                  "usage:\n"
                  "  velart_gpu generate FILE --tokens N,M [--max-new K] [--last L] [--ctx C]\n"
+                 "                    [--chunk N] [--arena]\n"
                  "  tokens: prompt token ids; sampling: argmax (temp=0)\n");
 }
 
@@ -58,6 +59,8 @@ int main(int argc, char** argv) {
             gp.ctx = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
         } else if (f == "--chunk" && k + 1 < argc) {
             gp.chunk = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
+        } else if (f == "--arena") {
+            gp.arena = true;
         } else if (!file && !f.empty() && f[0] != '-') {
             file = argv[k];
         } else {
