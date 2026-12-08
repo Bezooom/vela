@@ -69,6 +69,34 @@ __global__ void fwht_fold_q8_kernel(float* x, const float* signs, uint32_t block
     if (lane == 0) d[(base >> 5) + (tid >> 5)] = scale;
 }
 
+// Срез 5: токен-мажорный батч. blockIdx.y = b; x/q/scale сдвигаются на b*width.
+__global__ void fwht_fold_q8_batch_kernel(float* x, const float* signs, uint32_t block,
+                                          int8_t* q, float* d, uint32_t width) {
+    extern __shared__ float s[];
+    const uint32_t b = blockIdx.y;
+    const uint32_t base = b * width + blockIdx.x * block;
+    const uint32_t tid = threadIdx.x;
+    s[tid] = x[base + tid] * signs[blockIdx.x * block + tid];
+    __syncthreads();
+    fwht_butterflies(s, block, tid);
+    const float v = s[tid] * rsqrtf(static_cast<float>(block));
+    x[base + tid] = v;
+
+    const uint32_t lane = tid & 31u;
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float scale = amax / 127.0f;
+    const float r = v / (scale != 0.0f ? scale : 1.0f);
+    int val = static_cast<int>(r >= 0.0f ? floorf(r + 0.5f) : ceilf(r - 0.5f));
+    val = max(-127, min(127, val));
+    q[base + tid] = static_cast<int8_t>(val);
+    if (lane == 0) {
+        d[(base >> 5) + (tid >> 5)] = scale;
+    }
+}
+
 }  // namespace
 
 bool fwht_blocks_cuda(float* d_x, uint32_t width, uint32_t block_size) {
@@ -96,10 +124,24 @@ bool fwht_fold_q8_cuda(float* d_x, uint32_t width, const float* d_signs, uint32_
         width % block_size != 0) {
         return false;
     }
-    if (block_size > 1024 || block_size % 32 != 0) return false;  // группа Q8 – один варп
+    if (block_size > 1024 || block_size % 32 != 0) return false;  // группа Q8 - один варп
     fwht_fold_q8_kernel<<<width / block_size, block_size,
                           static_cast<size_t>(block_size) * sizeof(float), rt_stream()>>>(
         d_x, d_signs, block_size, d_q, d_scale);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool fwht_fold_q8_batch_cuda(float* d_x, uint32_t width, const float* d_signs,
+                             uint32_t block_size, int8_t* d_q, float* d_scale,
+                             uint32_t n_batch) {
+    if (!d_x || !d_signs || !d_q || !d_scale || width == 0 || block_size == 0 ||
+        width % block_size != 0 || n_batch == 0) {
+        return false;
+    }
+    if (block_size > 1024 || block_size % 32 != 0) return false;
+    fwht_fold_q8_batch_kernel<<<dim3(width / block_size, n_batch), block_size,
+                                static_cast<size_t>(block_size) * sizeof(float),
+                                rt_stream()>>>(d_x, d_signs, block_size, d_q, d_scale, width);
     return cudaGetLastError() == cudaSuccess;
 }
 

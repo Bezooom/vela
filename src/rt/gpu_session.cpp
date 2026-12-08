@@ -109,11 +109,19 @@ struct Layer {
     uint16_t* vc = nullptr;
     uint8_t* kvq = nullptr;      // K8/V4: int8-ключи + int4-значения
     uint32_t kv_stride = 0;
+
+    // Срез 5: геометрия состояния на одну последовательность. Батч лежит подряд:
+    // f16 [b][kc][vc], q [b][cache], SSM [b][state][hist].
+    size_t kv_elems = 0;      // f16: элементов kc на последовательность
+    size_t kvq_bytes = 0;     // K8/V4: байт кэша на последовательность
+    size_t state_floats = 0;  // SSM: float состояния на последовательность
+    size_t hist_floats = 0;   // SSM: float истории свёртки на последовательность
 };
 
 struct Session {
     ~Session() {
         if (graph) cudaGraphExecDestroy(graph);
+        if (batch_graph) cudaGraphExecDestroy(batch_graph);
         if (stream) cudaStreamDestroy(stream);
         if (arena_host) cudaFreeHost(arena_host);
     }
@@ -126,6 +134,7 @@ struct Session {
     cudaStream_t stream = nullptr;
     uint32_t* d_pos = nullptr;
     cudaGraphExec_t graph = nullptr;
+    cudaGraphExec_t batch_graph = nullptr;  // Срез 5: слой-стек батча, replay на шаг
 
     uint32_t hidden = 0;
     uint32_t vocab = 0;
@@ -175,6 +184,7 @@ struct Session {
     uint32_t act_pad = 0;  // max_act, округлённый до 32
     float* d_x8 = nullptr;
     float* d_o8 = nullptr;
+    float* d_post8 = nullptr;  // нормализованные активации токенов батча
     float* d_p8 = nullptr;
     float* d_r8 = nullptr;
     float* d_s8 = nullptr;
@@ -203,6 +213,13 @@ struct Session {
     std::vector<int> kv_run;         // id run в арене (streaming)
     void* arena_host = nullptr;      // pinned host-зеркало всех run
     size_t arena_host_bytes = 0;
+
+    // Срез 5: батч независимых последовательностей (1..kChunk).
+    uint32_t batch = 1;
+    uint32_t* d_pos_b = nullptr;   // позиции всех последовательностей шага
+    float* d_logits8 = nullptr;    // голова: kChunk строк по vocab
+    uint32_t* d_arg8 = nullptr;    // argmax на строку
+    std::vector<uint32_t> host_arg;
 
     std::vector<float> qg, qh, gate;
 
@@ -407,6 +424,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
         }
         const uint64_t reserve = 1ull << 30;
         const uint64_t headroom = 1ull << 30;  // запас авто-режима поверх demand
+        const uint32_t B = s.batch ? s.batch : 1;
         uint64_t demand = 0;
         uint64_t max_run = 0;
         for (const Layer& L : s.layers) {
@@ -424,8 +442,9 @@ bool alloc_state(Session& s, uint32_t ctx) {
             }
             const uint64_t rounded =
                 (need + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes * GpuArena::kPageBytes;
-            demand += rounded;
-            if (rounded > max_run) max_run = rounded;
+            demand += rounded * B;
+            const uint64_t run_bytes = rounded * B;
+            if (run_bytes > max_run) max_run = run_bytes;
         }
         if (free_mem <= reserve || free_mem - reserve < max_run) {
             s.err = "arena: free VRAM below one layer run + 1 GiB reserve";
@@ -483,18 +502,22 @@ bool alloc_state(Session& s, uint32_t ctx) {
         s.kv_run.assign(s.layers.size(), -1);
     }
     uint32_t host_cursor = 0;  // страница зеркала для следующего run
+    const uint32_t B = s.batch ? s.batch : 1;
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
         if (L.attn) {
-            size_t n = 0;
-            uint64_t bytes = 0;
+            size_t n = 0;          // элементов kc на одну последовательность
+            uint64_t per_seq = 0;  // байт состояния на одну последовательность
             if (s.kv_q) {
                 L.kv_stride = 8 + L.head + (L.head + 1) / 2;
-                bytes = static_cast<uint64_t>(L.n_kv) * ctx * L.kv_stride;
+                per_seq = static_cast<uint64_t>(L.n_kv) * ctx * L.kv_stride;
+                L.kvq_bytes = static_cast<size_t>(per_seq);
             } else {
                 n = static_cast<size_t>(L.n_kv) * ctx * L.head;
-                bytes = 2ull * n * sizeof(uint16_t);
+                per_seq = 2ull * n * sizeof(uint16_t);
+                L.kv_elems = n;
             }
+            const uint64_t bytes = per_seq * B;
             const uint32_t pages = static_cast<uint32_t>(
                 (bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
             if (s.streaming) {
@@ -520,21 +543,21 @@ bool alloc_state(Session& s, uint32_t ctx) {
                         L.kvq = base;
                     } else {
                         L.kc = reinterpret_cast<uint16_t*>(base);
-                        L.vc = reinterpret_cast<uint16_t*>(base + n * sizeof(uint16_t));
+                        L.vc = reinterpret_cast<uint16_t*>(base + n * B * sizeof(uint16_t));
                     }
                 } else if (s.kv_q) {
                     L.kvq = s.dev.alloc<uint8_t>(bytes);
                 } else {
-                    L.kc = s.dev.alloc<uint16_t>(n);
-                    L.vc = s.dev.alloc<uint16_t>(n);
+                    L.kc = s.dev.alloc<uint16_t>(n * B);
+                    L.vc = s.dev.alloc<uint16_t>(n * B);
                 }
                 if (s.kv_q) {
                     if (!L.kvq || cudaMemset(L.kvq, 0, bytes) != cudaSuccess) {
                         s.err = "kv q allocation failed";
                         return false;
                     }
-                } else if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 2) != cudaSuccess ||
-                           cudaMemset(L.vc, 0, n * 2) != cudaSuccess) {
+                } else if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 2 * B) != cudaSuccess ||
+                           cudaMemset(L.vc, 0, n * 2 * B) != cudaSuccess) {
                     s.err = "kv state allocation failed";
                     return false;
                 }
@@ -542,9 +565,12 @@ bool alloc_state(Session& s, uint32_t ctx) {
         } else {
             const size_t ns = static_cast<size_t>(L.hv) * L.s * L.s;
             const size_t nh = 3ull * L.conv_out;
-            const uint64_t need = ns * 4 + nh * 4;
+            L.state_floats = ns;
+            L.hist_floats = nh;
+            const uint64_t per_seq = (ns + nh) * sizeof(float);
+            const uint64_t bytes = per_seq * B;
             const uint32_t pages = static_cast<uint32_t>(
-                (need + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
+                (bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
             if (s.streaming) {
                 const int run =
                     s.arena->add_run(static_cast<uint32_t>(2 * i + 1), pages, host_cursor);
@@ -566,11 +592,11 @@ bool alloc_state(Session& s, uint32_t ctx) {
                     L.hist = reinterpret_cast<float*>(base + ns * 4);
                     s.arena_ssm[i] = p;
                 } else {
-                    L.state = s.dev.alloc<float>(ns);
-                    L.hist = s.dev.alloc<float>(nh);
+                    L.state = s.dev.alloc<float>((ns + nh) * B);
+                    L.hist = L.state + ns;
                 }
-                if (!L.state || !L.hist || cudaMemset(L.state, 0, ns * 4) != cudaSuccess ||
-                    cudaMemset(L.hist, 0, nh * 4) != cudaSuccess) {
+                if (!L.state || !L.hist ||
+                    cudaMemset(L.state, 0, (ns + nh) * 4 * B) != cudaSuccess) {
                     s.err = "ssm state allocation failed";
                     return false;
                 }
@@ -608,6 +634,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.act_pad = (act + 31u) & ~31u;
     s.d_x8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.hidden);
     s.d_o8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.hidden);
+    s.d_post8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.hidden);
     s.d_p8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.act_pad);
     s.d_r8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.act_pad);
     s.d_s8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.act_pad);
@@ -620,7 +647,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_ad8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * (s.act_pad / 32));
     s.d_q8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_heads);
     s.d_gate8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_heads);
-    s.d_obuf8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_heads);
+    s.d_obuf8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * std::max(s.max_heads, s.act_pad));
     s.d_scores8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.n_head_max * ctx);
     if (!s.d_x || !s.d_out || !s.d_attn || !s.d_res || !s.d_linear || !s.d_post ||
         !s.d_qg || !s.d_kbuf || !s.d_vbuf || !s.d_qh || !s.d_gate || !s.d_obuf || !s.d_qkv ||
@@ -630,7 +657,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
         s.err = "scratch allocation failed";
         return false;
     }
-    if (!s.d_x8 || !s.d_o8 || !s.d_p8 || !s.d_r8 || !s.d_s8 || !s.d_g8 || !s.d_u8 ||
+    if (!s.d_x8 || !s.d_o8 || !s.d_post8 || !s.d_p8 || !s.d_r8 || !s.d_s8 || !s.d_g8 || !s.d_u8 ||
         !s.d_dn8 || !s.d_dec8 || !s.d_bet8 || !s.d_aq8 || !s.d_ad8 || !s.d_q8 ||
         !s.d_gate8 || !s.d_obuf8 || !s.d_scores8) {
         s.err = "chunk scratch allocation failed";
@@ -649,6 +676,14 @@ bool alloc_state(Session& s, uint32_t ctx) {
     if (cudaMemcpyAsync(s.d_pos, &s.context, sizeof(uint32_t), cudaMemcpyHostToDevice,
                         s.stream) != cudaSuccess) {
         s.err = "pos init failed";
+        return false;
+    }
+    s.d_pos_b = s.dev.alloc<uint32_t>(kChunk);
+    s.d_logits8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.vocab);
+    s.d_arg8 = s.dev.alloc<uint32_t>(kChunk);
+    s.host_arg.assign(kChunk, 0);
+    if (!s.d_pos_b || !s.d_logits8 || !s.d_arg8) {
+        s.err = "batch scratch allocation failed";
         return false;
     }
     return true;
@@ -679,9 +714,9 @@ bool layer_acquire(Session& s, size_t i) {
         if (s.kv_q) {
             L.kvq = base;
         } else {
-            const size_t n = static_cast<size_t>(L.n_kv) * s.context * L.head;
+            const size_t elems = L.kv_elems * (s.batch ? s.batch : 1);
             L.kc = reinterpret_cast<uint16_t*>(base);
-            L.vc = reinterpret_cast<uint16_t*>(base + n * sizeof(uint16_t));
+            L.vc = reinterpret_cast<uint16_t*>(base + elems * sizeof(uint16_t));
         }
     } else {
         const int run = s.arena->acquire(static_cast<uint32_t>(2 * i + 1));
@@ -691,9 +726,8 @@ bool layer_acquire(Session& s, size_t i) {
         }
         s.ssm_run[i] = run;
         uint8_t* base = s.arena->run_ptr(run);
-        const size_t ns = static_cast<size_t>(L.hv) * L.s * L.s;
         L.state = reinterpret_cast<float*>(base);
-        L.hist = reinterpret_cast<float*>(base + ns * 4);
+        L.hist = reinterpret_cast<float*>(base + L.state_floats * 4);
     }
     return true;
 }
@@ -701,6 +735,23 @@ bool layer_acquire(Session& s, size_t i) {
 void layer_dirty(Session& s, size_t i) {
     if (!s.streaming) return;
     s.arena->mark_dirty(s.layers[i].attn ? s.kv_run[i] : s.ssm_run[i]);
+}
+
+// Срез 5: адреса состояния последовательности b в общем run слоя.
+float* state_of(Layer& L, uint32_t b) {
+    return L.state + static_cast<size_t>(b) * (L.state_floats + L.hist_floats);
+}
+float* hist_of(Layer& L, uint32_t b) {
+    return state_of(L, b) + L.state_floats;
+}
+uint16_t* kc_of(Layer& L, uint32_t b) {
+    return L.kc + static_cast<size_t>(b) * L.kv_elems;
+}
+uint16_t* vc_of(Layer& L, uint32_t b) {
+    return L.vc + static_cast<size_t>(b) * L.kv_elems;
+}
+uint8_t* kvq_of(Layer& L, uint32_t b) {
+    return L.kvq + static_cast<size_t>(b) * L.kvq_bytes;
 }
 
 bool run_ffn(Session& s, Layer& L, const float* in, float* out) {
@@ -856,8 +907,11 @@ bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
     return true;
 }
 
-bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0) {
+bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0,
+               uint32_t b) {
     const uint32_t hv = s.max_hv;
+    float* state = state_of(L, b);
+    float* hist = hist_of(L, b);
     for (uint32_t t = 0; t < n; ++t) {
         if (!copy_dev(s.d_attn, in + static_cast<uint64_t>(t) * s.hidden, s.hidden)) return false;
         if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
@@ -873,12 +927,12 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
     if (!matvec_ptq1_gemm8_cuda(L.wg, s.hidden, L.inner, s.d_aq8, s.d_ad8, s.d_r8)) return false;
     for (uint32_t t = 0; t < n; ++t) {
         if (!set_pos(s, pos0 + t)) return false;
-        if (!conv_silu_cuda(s.d_p8 + static_cast<uint64_t>(t) * L.conv_out, L.cw, L.hist,
+        if (!conv_silu_cuda(s.d_p8 + static_cast<uint64_t>(t) * L.conv_out, L.cw, hist,
                             s.d_pos, s.d_sil, L.conv_out)) {
             return false;
         }
         if (!l2_norm_cuda(s.d_sil, 2 * L.hk, L.s)) return false;
-        if (!gdn_step_cuda(L.state, L.s, L.hk, L.hv, s.d_sil,
+        if (!gdn_step_cuda(state, L.s, L.hk, L.hv, s.d_sil,
                            s.d_sil + static_cast<uint64_t>(L.hk) * L.s,
                            s.d_sil + 2ull * L.hk * L.s,
                            s.d_dec8 + static_cast<uint64_t>(t) * hv,
@@ -900,8 +954,12 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
     return chunk_ffn(s, L, out, n);
 }
 
-bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0) {
+bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0,
+               uint32_t b) {
     const uint32_t heads = L.n_head * L.head;
+    uint16_t* kc = kc_of(L, b);
+    uint16_t* vc = vc_of(L, b);
+    uint8_t* kvq = kvq_of(L, b);
     for (uint32_t t = 0; t < n; ++t) {
         if (!copy_dev(s.d_attn, in + static_cast<uint64_t>(t) * s.hidden, s.hidden)) return false;
         if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
@@ -923,21 +981,21 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
         if (!rope_cuda(kb, L.n_kv, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
         if (s.kv_q) {
             if (!kv_store_q_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv, L.head,
-                                 L.kvq, L.kv_stride, s.d_pos, s.context)) {
+                                 kvq, L.kv_stride, s.d_pos, s.context)) {
                 return false;
             }
         } else if (!kv_store_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv,
-                                  L.head, L.kc, L.vc, s.d_pos, s.context)) {
+                                  L.head, kc, vc, s.d_pos, s.context)) {
             return false;
         }
     }
     // Один запуск на 8 запросов: KV уже записан, каждая пара (голова, запрос) - блок.
     if (s.kv_q) {
-        if (!attention_q_batch_cuda(s.d_q8, L.kvq, L.n_head, L.n_kv, L.head, L.kv_stride, pos0,
+        if (!attention_q_batch_cuda(s.d_q8, kvq, L.n_head, L.n_kv, L.head, L.kv_stride, pos0,
                                     n, s.context, s.context, s.d_gate8, s.d_obuf8, s.d_scores8)) {
             return false;
         }
-    } else if (!attention_batch_cuda(s.d_q8, L.kc, L.vc, L.n_head, L.n_kv, L.head, pos0, n,
+    } else if (!attention_batch_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0, n,
                                      s.context, s.context, s.d_gate8, s.d_obuf8, s.d_scores8)) {
         return false;
     }
@@ -957,7 +1015,7 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
 
 // Прогоняет до 8 токенов; логиты считаются только по последнему токену чанка.
 bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint32_t* pos_after,
-                   bool want_logits) {
+                   bool want_logits, uint32_t b) {
     const uint32_t n = static_cast<uint32_t>(toks.size());
     if (n == 0 || n > kChunk) {
         s.err = "bad chunk size";
@@ -974,8 +1032,8 @@ bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
         if (!layer_acquire(s, i)) return false;
-        const bool ok = L.attn ? chunk_attn(s, L, in, out, n, pos0)
-                               : chunk_ssm(s, L, in, out, n, pos0);
+        const bool ok = L.attn ? chunk_attn(s, L, in, out, n, pos0, b)
+                               : chunk_ssm(s, L, in, out, n, pos0, b);
         if (!ok) {
             s.err = "chunk layer " + std::to_string(i) + " failed";
             return false;
@@ -995,6 +1053,206 @@ bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint
     }
     if (pos_after) *pos_after = pos0 + n;
     return true;
+}
+
+// --- Срез 5: шаг B независимых последовательностей, веса читаются один раз. ---
+
+bool set_pos_batch(Session& s, const uint32_t* poss, uint32_t n) {
+    if (cudaMemcpyAsync(s.d_pos_b, poss, static_cast<size_t>(n) * sizeof(uint32_t),
+                        cudaMemcpyHostToDevice, s.stream) != cudaSuccess) {
+        s.err = "batch pos upload failed";
+        return false;
+    }
+    return true;
+}
+
+bool batch_ffn(Session& s, Layer& L, float* x, uint32_t n) {
+    if (!copy_dev(s.d_post8, x, static_cast<size_t>(n) * s.hidden)) return false;
+    if (!rms_norm_heads_batch_cuda(s.d_post8, 1, s.hidden, L.pn, s.eps, n, s.hidden))
+        return false;
+    if (!hadamard_fold_q8_batch_cuda(s.d_post8, s.hidden, L.sh, s.hm.block_size, s.d_aq8,
+                                     s.d_ad8, n)) {
+        return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.fgt, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_g8)) return false;
+    if (!matvec_ptq1_gemm8_cuda(L.fup, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_u8)) return false;
+    if (!swiglu_batch_cuda(s.d_g8, s.d_u8, s.d_s8, L.ffn, n)) return false;
+    if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.ffn, L.sf, s.hm.block_size, s.d_aq8, s.d_ad8, n))
+        return false;
+    if (!matvec_ptq1_gemm8_cuda(L.fdn, L.ffn, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8)) return false;
+    return add_batch_cuda(x, s.d_dn8, x, s.hidden, n);
+}
+
+bool batch_ssm(Session& s, Layer& L, float* x, uint32_t n) {
+    if (!copy_dev(s.d_post8, x, static_cast<size_t>(n) * s.hidden)) return false;
+    if (!rms_norm_heads_batch_cuda(s.d_post8, 1, s.hidden, L.an, s.eps, n, s.hidden))
+        return false;
+    if (!matvec_alpha_beta_decay_batch_cuda(L.wa, L.wb, s.hidden, L.hv, s.d_post8, L.dt, L.da,
+                                            s.d_dec8, s.d_bet8, n)) {
+        return false;
+    }
+    if (!hadamard_fold_q8_batch_cuda(s.d_post8, s.hidden, L.sh, s.hm.block_size, s.d_aq8,
+                                     s.d_ad8, n)) {
+        return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.wqkv, s.hidden, L.conv_out, s.d_aq8, s.d_ad8, s.d_p8))
+        return false;
+    if (!matvec_ptq1_gemm8_cuda(L.wg, s.hidden, L.inner, s.d_aq8, s.d_ad8, s.d_r8)) return false;
+    if (!conv_silu_batch_cuda(s.d_p8, L.cw, hist_of(L, 0), s.d_pos_b, s.d_s8, L.conv_out, n,
+                              L.state_floats + L.hist_floats)) {
+        return false;
+    }
+    if (!l2_norm_batch_cuda(s.d_s8, 2 * L.hk, L.s, n, L.conv_out)) return false;
+    if (!gdn_step_batch_cuda(state_of(L, 0), L.s, L.hk, L.hv, s.d_s8, s.d_dec8, s.d_bet8,
+                             s.d_obuf8, n, L.state_floats + L.hist_floats, L.conv_out)) {
+        return false;
+    }
+    if (!gdn_gate_batch_cuda(s.d_obuf8, s.d_r8, L.gn, s.d_s8, L.hv, L.hk, L.s, s.eps, n))
+        return false;
+    if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.inner, L.si, s.hm.block_size, s.d_aq8,
+                                     s.d_ad8, n)) {
+        return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.wo_ssm, L.inner, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
+        return false;
+    if (!add_batch_cuda(x, s.d_dn8, x, s.hidden, n)) return false;
+    return batch_ffn(s, L, x, n);
+}
+
+bool batch_attn(Session& s, Layer& L, float* x, uint32_t n) {
+    const uint32_t heads = L.n_head * L.head;
+    if (!copy_dev(s.d_post8, x, static_cast<size_t>(n) * s.hidden)) return false;
+    if (!rms_norm_heads_batch_cuda(s.d_post8, 1, s.hidden, L.an, s.eps, n, s.hidden))
+        return false;
+    if (!hadamard_fold_q8_batch_cuda(s.d_post8, s.hidden, L.sh, s.hm.block_size, s.d_aq8,
+                                     s.d_ad8, n)) {
+        return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.wq, s.hidden, L.q_out, s.d_aq8, s.d_ad8, s.d_p8)) return false;
+    if (!matvec_ptq1_gemm8_cuda(L.wk, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_r8)) return false;
+    if (!matvec_ptq1_gemm8_cuda(L.wv, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_s8)) return false;
+    if (!split_qgate_batch_cuda(s.d_p8, L.n_head, L.head, s.d_q8, s.d_gate8, n)) return false;
+    if (!rms_norm_heads_batch_cuda(s.d_q8, L.n_head, L.head, L.qn, s.eps, n, heads)) return false;
+    if (!rope_batch_cuda(s.d_q8, L.n_head, L.head, L.n_rot, s.d_pos_b, s.rope_base, n, heads))
+        return false;
+    if (!rms_norm_heads_batch_cuda(s.d_r8, L.n_kv, L.head, L.kn, s.eps, n, L.kv_out))
+        return false;
+    if (!rope_batch_cuda(s.d_r8, L.n_kv, L.head, L.n_rot, s.d_pos_b, s.rope_base, n, L.kv_out))
+        return false;
+    if (s.kv_q) {
+        if (!kv_store_q_batch_cuda(s.d_r8, s.d_s8, L.n_kv, L.head, L.kvq, L.kv_stride,
+                                   L.kvq_bytes, s.d_pos_b, s.context, n)) {
+            return false;
+        }
+        if (!attention_q_seq_batch_cuda(s.d_q8, L.kvq, L.n_head, L.n_kv, L.head, L.kv_stride,
+                                        L.kvq_bytes, s.d_pos_b, s.context, s.context, s.d_gate8,
+                                        s.d_obuf8, s.d_scores8, n)) {
+            return false;
+        }
+    } else {
+        if (!kv_store_batch_cuda(s.d_r8, s.d_s8, L.n_kv, L.head, L.kc, L.vc, L.kv_elems,
+                                 s.d_pos_b, s.context, n)) {
+            return false;
+        }
+        if (!attention_seq_batch_cuda(s.d_q8, L.kc, L.vc, L.n_head, L.n_kv, L.head, L.kv_elems,
+                                      s.d_pos_b, s.context, s.context, s.d_gate8, s.d_obuf8,
+                                      s.d_scores8, n)) {
+            return false;
+        }
+    }
+    if (!hadamard_fold_q8_batch_cuda(s.d_obuf8, heads, L.so, s.hm.block_size, s.d_aq8, s.d_ad8,
+                                     n)) {
+        return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(L.wo_attn, heads, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
+        return false;
+    if (!add_batch_cuda(x, s.d_dn8, x, s.hidden, n)) return false;
+    return batch_ffn(s, L, x, n);
+}
+
+bool head_batch(Session& s, const float* d_hidden, uint32_t n) {
+    if (!copy_dev(s.d_post8, d_hidden, static_cast<size_t>(n) * s.hidden)) return false;
+    if (!rms_norm_heads_batch_cuda(s.d_post8, 1, s.hidden, s.d_on, s.eps, n, s.hidden))
+        return false;
+    if (!hadamard_fold_q8_batch_cuda(s.d_post8, s.hidden, s.d_sh, s.hm.block_size, s.d_aq8,
+                                     s.d_ad8, n)) {
+        return false;
+    }
+    if (!matvec_ptq1_gemm8_cuda(s.d_ow, s.hidden, s.vocab, s.d_aq8, s.d_ad8, s.d_logits8))
+        return false;
+    if (!argmax_batch_cuda(s.d_logits8, s.vocab, n, s.d_arg8)) return false;
+    if (cudaMemcpyAsync(s.host_arg.data(), s.d_arg8, static_cast<size_t>(n) * sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost, s.stream) != cudaSuccess) {
+        return false;
+    }
+    return cudaStreamSynchronize(s.stream) == cudaSuccess;
+}
+
+bool batch_layers(Session& s, uint32_t n) {
+    for (size_t i = 0; i < s.layers.size(); ++i) {
+        Layer& L = s.layers[i];
+        if (!layer_acquire(s, i)) return false;
+        const bool ok = L.attn ? batch_attn(s, L, s.d_x8, n) : batch_ssm(s, L, s.d_x8, n);
+        if (!ok) {
+            s.err = "batch layer " + std::to_string(i) + " failed";
+            return false;
+        }
+        layer_dirty(s, i);
+    }
+    return true;
+}
+
+// Граф батчевого стека: адреса состояния и буферов фиксированы, позиции и токены
+// приходят до replay. В streaming арене адреса run меняются, поэтому граф запрещён.
+bool capture_batch_graph(Session& s) {
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
+        s.err = "batch graph: sync failed";
+        return false;
+    }
+    cudaGraph_t raw = nullptr;
+    if (cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        s.err = "batch graph: begin failed";
+        return false;
+    }
+    const bool ok = batch_layers(s, s.batch);
+    const cudaError_t end = cudaStreamEndCapture(s.stream, &raw);
+    if (!ok) return false;
+    if (end != cudaSuccess || !raw) {
+        s.err = std::string("batch graph: end failed: ") + cudaGetErrorString(end);
+        return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t inst = cudaGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
+    cudaGraphDestroy(raw);
+    if (inst != cudaSuccess || !exec) {
+        s.err = std::string("batch graph: instantiate failed: ") + cudaGetErrorString(inst);
+        return false;
+    }
+    s.batch_graph = exec;
+    return true;
+}
+
+bool decode_batch(Session& s, const int* toks, const uint32_t* poss, uint32_t n) {
+    if (n == 0 || n > s.batch || n > kChunk) {
+        s.err = "bad batch size";
+        return false;
+    }
+    if (!set_pos_batch(s, poss, n)) return false;
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!embed(s, toks[t], s.d_x8 + static_cast<uint64_t>(t) * s.hidden)) {
+            s.err = "embedding failed";
+            return false;
+        }
+    }
+    if (s.batch_graph && n == s.batch) {
+        if (cudaGraphLaunch(s.batch_graph, s.stream) != cudaSuccess) {
+            s.err = "batch graph launch failed";
+            return false;
+        }
+    } else if (!batch_layers(s, n)) {
+        return false;
+    }
+    return head_batch(s, s.d_x8, n);
 }
 
 // Слой-стек на устройстве; embed и чтение логитов остаются снаружи, в граф не входят.
@@ -1124,7 +1382,7 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         if (chunk > 1) {
             std::vector<int> part(p.prompt.begin() + static_cast<std::ptrdiff_t>(done),
                                   p.prompt.begin() + static_cast<std::ptrdiff_t>(done + take));
-            if (!prefill_chunk(s, part, pos, &pos, last)) {
+            if (!prefill_chunk(s, part, pos, &pos, last, 0)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                 return 1;
             }
@@ -1165,6 +1423,130 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
                  "gpu_session layers=0..%zu ctx=%u load_ms=%.1f ttft_ms=%.1f tokens=%d "
                  "decode_ms=%.1f decode_tok_s=%.2f arena_faults=%llu arena_evicts=%llu\n",
                  s.layers.size() - 1, ctx, load_ms, ttft, gen, decode, tps,
+                 static_cast<unsigned long long>(s.arena ? s.arena->faults() : 0),
+                 static_cast<unsigned long long>(s.arena ? s.arena->evictions() : 0));
+    s.g.close();
+    return 0;
+}
+
+int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out) {
+    const uint32_t B = static_cast<uint32_t>(p.prompts.size());
+    if (B < 2 || B > kChunk || p.max_new < 1) {
+        std::fprintf(stderr, "velart_gpu: batch needs 2..%u prompts and max_new >= 1\n", kChunk);
+        return 2;
+    }
+    uint32_t max_prompt = 0;
+    for (const auto& pr : p.prompts) {
+        if (pr.empty()) {
+            std::fprintf(stderr, "velart_gpu: empty prompt in batch\n");
+            return 2;
+        }
+        max_prompt = std::max(max_prompt, static_cast<uint32_t>(pr.size()));
+    }
+    Session s;
+    s.batch = B;
+    s.use_arena = p.arena;
+    s.arena_mib = p.arena && p.arena_mib ? p.arena_mib : 0;
+    s.kv_q = p.kv_q;
+    const double t_load0 = now_ms();
+    if (!load_model(s, path, p.last_layer)) {
+        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+        return 1;
+    }
+    const uint32_t ctx =
+        p.ctx ? p.ctx : static_cast<uint32_t>(max_prompt + static_cast<uint32_t>(p.max_new) + 8);
+    if (ctx < max_prompt + static_cast<uint32_t>(p.max_new)) {
+        std::fprintf(stderr, "velart_gpu: ctx too small\n");
+        return 2;
+    }
+    if (!alloc_state(s, ctx)) {
+        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+        return 1;
+    }
+    const double load_ms = now_ms() - t_load0;
+
+    int eos = -1;
+    if (const GgufKv* e = s.g.find_kv("tokenizer.ggml.eos_token_id");
+        e && e->kind == GgufKv::Kind::Int) {
+        eos = static_cast<int>(e->u);
+    }
+    const GgufKv* tk = s.g.find_kv("tokenizer.ggml.tokens");
+
+    if (s.streaming) {
+        std::fprintf(stderr, "velart_gpu: batch graph skipped (arena streaming)\n");
+    } else if (!capture_batch_graph(s)) {
+        std::fprintf(stderr, "velart_gpu: batch graph skipped (%s)\n", s.err.c_str());
+        s.err.clear();
+    }
+
+    // Prefill каждой последовательности в свой отрезок состояния.
+    const double t0 = now_ms();
+    std::vector<int> ids(B, 0);
+    std::vector<uint32_t> pos(B, 0);
+    for (uint32_t b = 0; b < B; ++b) {
+        const auto& pr = p.prompts[b];
+        uint32_t at = 0;
+        while (at < pr.size()) {
+            const size_t take = std::min<size_t>(kChunk, pr.size() - at);
+            const bool last = at + take == pr.size();
+            std::vector<int> part(pr.begin() + static_cast<std::ptrdiff_t>(at),
+                                  pr.begin() + static_cast<std::ptrdiff_t>(at + take));
+            if (!prefill_chunk(s, part, at, &at, last, b)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+        }
+        pos[b] = static_cast<uint32_t>(pr.size());
+        ids[b] = static_cast<int>(argmax(s.host_logits));
+        std::string text;
+        if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size()) text = tk->strs[ids[b]];
+        std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
+    }
+    std::fflush(out);
+    const double t1 = now_ms();
+
+    std::vector<uint32_t> gen(B, 1);
+    std::vector<char> done(B, 0);
+    uint32_t active = B;
+    for (uint32_t b = 0; b < B; ++b) {
+        if (gen[b] >= static_cast<uint32_t>(p.max_new) || (eos >= 0 && ids[b] == eos)) {
+            done[b] = 1;
+            --active;
+        }
+    }
+    int steps = 0;
+    while (active > 0 && steps < p.max_new) {
+        if (!decode_batch(s, ids.data(), pos.data(), B)) {
+            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+            return 1;
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            if (done[b]) continue;
+            ids[b] = static_cast<int>(s.host_arg[b]);
+            ++pos[b];
+            ++gen[b];
+            std::string text;
+            if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size()) text = tk->strs[ids[b]];
+            std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
+            if (gen[b] >= static_cast<uint32_t>(p.max_new) || (eos >= 0 && ids[b] == eos)) {
+                done[b] = 1;
+                --active;
+            }
+        }
+        std::fflush(out);
+        ++steps;
+    }
+    const double t2 = now_ms();
+    size_t decoded = 0;
+    for (uint32_t b = 0; b < B; ++b) decoded += gen[b];
+    decoded -= B;  // первые токены посчитаны prefill-ом
+    const double ttft = t1 - t0;
+    const double decode = t2 - t1;
+    const double tps = decode > 0.0 ? static_cast<double>(decoded) * 1000.0 / decode : 0.0;
+    std::fprintf(stderr,
+                 "gpu_batch batch=%u ctx=%u layers=0..%zu load_ms=%.1f ttft_ms=%.1f "
+                 "decode_ms=%.1f tokens=%zu tok_s=%.2f arena_faults=%llu arena_evicts=%llu\n",
+                 B, ctx, s.layers.size() - 1, load_ms, ttft, decode, decoded, tps,
                  static_cast<unsigned long long>(s.arena ? s.arena->faults() : 0),
                  static_cast<unsigned long long>(s.arena ? s.arena->evictions() : 0));
     s.g.close();

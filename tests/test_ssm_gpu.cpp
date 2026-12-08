@@ -88,6 +88,51 @@ int main() {
         cudaFree(d_sil);
     }
 
+    // Срез 5: батч двух одинаковых последовательностей, позиция 4 (слот 1).
+    {
+        const uint32_t ch = 10240;
+        std::vector<float> qkv(ch), cw(4 * ch), hist(3 * ch), host(ch);
+        for (auto& v : qkv) v = rnd(x, -1.0f, 1.0f);
+        for (auto& v : hist) v = rnd(x, -1.0f, 1.0f);
+        for (auto& v : cw) v = rnd(x, -1.0f, 1.0f);
+        const uint32_t pos = 4;
+        const uint32_t k = pos % 3, i1 = (k + 1) % 3, i2 = (k + 2) % 3;
+        for (uint32_t c = 0; c < ch; ++c) {
+            const float v = cw[4u * c] * hist[k * ch + c] + cw[4u * c + 1] * hist[i1 * ch + c] +
+                            cw[4u * c + 2] * hist[i2 * ch + c] + cw[4u * c + 3] * qkv[c];
+            host[c] = v / (1.0f + std::exp(-v));
+        }
+        std::vector<float> q2(2 * ch), h2(6 * ch);
+        std::vector<uint32_t> p2 = {pos, pos};
+        for (uint32_t b = 0; b < 2; ++b) {
+            for (uint32_t c = 0; c < ch; ++c) q2[b * ch + c] = qkv[c];
+            for (uint32_t j = 0; j < 3 * ch; ++j) h2[b * 3 * ch + j] = hist[j];
+        }
+        float *d_qkv = nullptr, *d_cw = nullptr, *d_hist = nullptr, *d_sil = nullptr;
+        uint32_t* d_pos = nullptr;
+        CHECK(to_dev(q2.data(), q2.size() * 4, reinterpret_cast<void**>(&d_qkv)));
+        CHECK(to_dev(cw.data(), cw.size() * 4, reinterpret_cast<void**>(&d_cw)));
+        CHECK(to_dev(h2.data(), h2.size() * 4, reinterpret_cast<void**>(&d_hist)));
+        CHECK(to_dev(p2.data(), p2.size() * 4, reinterpret_cast<void**>(&d_pos)));
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_sil), 2 * ch * 4) == cudaSuccess);
+        CHECK(conv_silu_batch_cuda(d_qkv, d_cw, d_hist, d_pos, d_sil, ch, 2, 3ull * ch));
+        std::vector<float> dev2(2 * ch);
+        CHECK(cudaMemcpy(dev2.data(), d_sil, dev2.size() * 4, cudaMemcpyDeviceToHost) ==
+              cudaSuccess);
+        for (uint32_t b = 0; b < 2; ++b) {
+            for (uint32_t c = 0; c < ch; ++c) {
+                const double d = std::fabs(static_cast<double>(dev2[b * ch + c] - host[c]));
+                CHECK(d < 1e-6);
+            }
+        }
+        std::printf("conv batch exact\n");
+        cudaFree(d_qkv);
+        cudaFree(d_cw);
+        cudaFree(d_hist);
+        cudaFree(d_pos);
+        cudaFree(d_sil);
+    }
+
     // L2 по группам
     {
         const uint32_t groups = 32, s = 128;

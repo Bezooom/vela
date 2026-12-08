@@ -23,4 +23,18 @@ struct GpuGenerateParams {
 // Возвращает 0 при успехе.
 int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out);
 
+// Срез 5: батч независимых последовательностей B = 2..8. Веса читаются на шаг
+// один раз, состояние каждой последовательности живёт в своём отрезке арены.
+struct GpuBatchParams {
+    std::vector<std::vector<int>> prompts;
+    int max_new = 8;
+    int last_layer = -1;
+    uint32_t ctx = 0;        // 0 – max(prompt) + max_new + 8
+    bool arena = false;
+    uint32_t arena_mib = 0;
+    bool kv_q = false;
+};
+
+int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out);
+
 }  // namespace vela::rt

@@ -16,6 +16,8 @@ void usage() {
                  "usage:\n"
                  "  velart_gpu generate FILE --tokens N,M [--max-new K] [--last L] [--ctx C]\n"
                  "                    [--chunk N] [--arena] [--arena-mib M] [--kv f16|k8v4]\n"
+                 "  velart_gpu batch FILE --prompts \"N,M|N,M\" --max-new K [--last L] [--ctx C]\n"
+                 "                    [--arena] [--arena-mib M] [--kv f16|k8v4]\n"
                  "  tokens: prompt token ids; sampling: argmax (temp=0)\n");
 }
 
@@ -30,6 +32,23 @@ bool parse_tokens(const char* list, std::vector<int>& out) {
     return !out.empty();
 }
 
+// "1,2|3,4,5" -> два промпта.
+bool parse_prompts(const char* text, std::vector<std::vector<int>>& out) {
+    std::string all = text;
+    size_t at = 0;
+    while (at <= all.size()) {
+        const size_t bar = all.find('|', at);
+        const std::string part = all.substr(at, bar == std::string::npos ? std::string::npos
+                                                                         : bar - at);
+        std::vector<int> pr;
+        if (!parse_tokens(part.c_str(), pr)) return false;
+        out.push_back(std::move(pr));
+        if (bar == std::string::npos) break;
+        at = bar + 1;
+    }
+    return !out.empty();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -38,12 +57,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string cmd = argv[1];
-    if (cmd != "generate") {
+    if (cmd != "generate" && cmd != "batch") {
         usage();
         return 2;
     }
+    const bool batch = cmd == "batch";
     const char* file = nullptr;
     GpuGenerateParams gp;
+    GpuBatchParams bp;
     for (int k = 2; k < argc; ++k) {
         const std::string f = argv[k];
         if ((f == "--token" || f == "--tokens") && k + 1 < argc) {
@@ -51,23 +72,35 @@ int main(int argc, char** argv) {
                 usage();
                 return 2;
             }
+        } else if (f == "--prompts" && k + 1 < argc) {
+            if (!parse_prompts(argv[++k], bp.prompts)) {
+                usage();
+                return 2;
+            }
         } else if (f == "--max-new" && k + 1 < argc) {
             gp.max_new = std::atoi(argv[++k]);
+            bp.max_new = gp.max_new;
         } else if (f == "--last" && k + 1 < argc) {
             gp.last_layer = std::atoi(argv[++k]);
+            bp.last_layer = gp.last_layer;
         } else if (f == "--ctx" && k + 1 < argc) {
             gp.ctx = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
+            bp.ctx = gp.ctx;
         } else if (f == "--chunk" && k + 1 < argc) {
             gp.chunk = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
         } else if (f == "--arena") {
             gp.arena = true;
+            bp.arena = true;
         } else if (f == "--arena-mib" && k + 1 < argc) {
             gp.arena = true;
             gp.arena_mib = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
+            bp.arena = true;
+            bp.arena_mib = gp.arena_mib;
         } else if (f == "--kv" && k + 1 < argc) {
             const std::string v = argv[++k];
             if (v == "k8v4") {
                 gp.kv_q = true;
+                bp.kv_q = true;
             } else if (v != "f16") {
                 usage();
                 return 2;
@@ -79,7 +112,12 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (!file || gp.prompt.empty()) {
+    if (!file) {
+        usage();
+        return 2;
+    }
+    if (batch) return gpu_generate_batch(file, bp, stdout);
+    if (gp.prompt.empty()) {
         usage();
         return 2;
     }

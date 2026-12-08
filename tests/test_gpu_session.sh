@@ -127,6 +127,47 @@ if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
     exit 1
   fi
   echo "OK: k8v4 matches f16 on 128 tokens"
+
+  # Срез 5: батч независимых последовательностей. Каждая сессия обязана совпасть
+  # с одиночным прогоном; B=8 проверяется восемью копиями одного промпта.
+  A_REF=$("$GPU" generate "$MODEL" --tokens 1,2,3,4 --last 15 --max-new 4 --ctx 16 \
+          2>/dev/null | awk '/^token /{print $2}' | paste -sd,)
+  B_REF=$("$GPU" generate "$MODEL" --tokens 5,6,7,8 --last 15 --max-new 4 --ctx 16 \
+          2>/dev/null | awk '/^token /{print $2}' | paste -sd,)
+  B2=$("$GPU" batch "$MODEL" --prompts "1,2,3,4|5,6,7,8" --last 15 --max-new 4 --ctx 16 \
+       2>/dev/null)
+  if [ -z "$A_REF" ] || [ -z "$B_REF" ]; then
+    echo "FAIL: batch reference run returned no tokens"
+    exit 1
+  fi
+  for pair in "b0:$A_REF" "b1:$B_REF"; do
+    tag=${pair%%:*}
+    want=${pair#*:}
+    got=$(printf '%s\n' "$B2" | awk -v t="$tag" '$1==t && $2=="token"{print $3}' | paste -sd,)
+    if [ "$got" != "$want" ]; then
+      echo "FAIL: batch $tag tokens '$got' != single '$want'"
+      exit 1
+    fi
+  done
+  echo "OK: batch B=2 matches single runs"
+  P8="1,2,3,4|1,2,3,4|1,2,3,4|1,2,3,4|1,2,3,4|1,2,3,4|1,2,3,4|1,2,3,4"
+  B8=$("$GPU" batch "$MODEL" --prompts "$P8" --last 15 --max-new 4 --ctx 16 2>/dev/null)
+  for b in 0 1 2 3 4 5 6 7; do
+    got=$(printf '%s\n' "$B8" | awk -v t="b$b" '$1==t && $2=="token"{print $3}' | paste -sd,)
+    if [ "$got" != "$A_REF" ]; then
+      echo "FAIL: batch B=8 sequence b$b '$got' != single '$A_REF'"
+      exit 1
+    fi
+  done
+  echo "OK: batch B=8 matches single run on all sequences"
+  ARENA=$("$GPU" batch "$MODEL" --prompts "1,2,3,4|5,6,7,8" --last 15 --max-new 4 --ctx 16 \
+          --arena 2>/dev/null)
+  if [ "$(printf '%s\n' "$ARENA" | awk '/token /{print $3}' | paste -sd,)" != \
+       "$(printf '%s\n' "$B2" | awk '/token /{print $3}' | paste -sd,)" ]; then
+    echo "FAIL: batch with arena differs from plain batch"
+    exit 1
+  fi
+  echo "OK: batch with arena matches plain batch"
 fi
 
 echo "OK: rt session gpu"

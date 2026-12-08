@@ -312,6 +312,255 @@ __global__ void attention_q_kernel(const float* q, const uint8_t* cache, uint32_
     }
 }
 
+// --- Срез 5: батч независимых последовательностей. blockIdx.y = b. --------------
+__global__ void rms_heads_batch_kernel(float* x, uint32_t heads, uint32_t s, const float* w,
+                                       float eps, size_t stride) {
+    const uint32_t h = blockIdx.x;
+    if (h >= heads) return;
+    float* p = x + static_cast<size_t>(blockIdx.y) * stride + static_cast<size_t>(h) * s;
+    const uint32_t t = threadIdx.x;
+    const uint32_t T = blockDim.x;
+    float ss = 0.0f;
+    for (uint32_t i = t; i < s; i += T) ss += p[i] * p[i];
+    __shared__ float red[256];
+    red[t] = ss;
+    __syncthreads();
+    for (uint32_t off = T / 2; off > 0; off >>= 1) {
+        if (t < off) red[t] += red[t + off];
+        __syncthreads();
+    }
+    const float r = 1.0f / sqrtf(red[0] / static_cast<float>(s) + eps);
+    for (uint32_t i = t; i < s; i += T) p[i] *= r * w[i];
+}
+
+__global__ void rope_batch_kernel(float* x, uint32_t heads, uint32_t head_dim, uint32_t n_rot,
+                                  const uint32_t* d_pos, float base, size_t stride) {
+    const uint32_t b = blockIdx.y;
+    const uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= heads) return;
+    const uint32_t pos = d_pos[b];
+    float* p = x + static_cast<size_t>(b) * stride + static_cast<size_t>(h) * head_dim;
+    const float scale = powf(base, -2.0f / static_cast<float>(n_rot));
+    const uint32_t half = n_rot / 2;
+    float theta = static_cast<float>(pos);
+    for (uint32_t i = 0; i < half; ++i) {
+        const float c = cosf(theta);
+        const float s = sinf(theta);
+        const float x0 = p[i];
+        const float x1 = p[i + half];
+        p[i] = x0 * c - x1 * s;
+        p[i + half] = x0 * s + x1 * c;
+        theta *= scale;
+    }
+}
+
+__global__ void split_qg_batch_kernel(const float* qg, uint32_t n_head, uint32_t head, float* q,
+                                      float* gate) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t total = n_head * head;
+    if (idx >= total) return;
+    const uint32_t h = idx / head;
+    const uint32_t i = idx % head;
+    const size_t dst = static_cast<size_t>(blockIdx.y) * total + idx;
+    const size_t src = static_cast<size_t>(blockIdx.y) * n_head * 2 * head +
+                       static_cast<size_t>(h) * 2 * head;
+    q[dst] = qg[src + i];
+    gate[dst] = qg[src + head + i];
+}
+
+__global__ void kv_store_batch_kernel(const float* k, const float* v, uint32_t n_kv,
+                                      uint32_t head, uint16_t* kc, uint16_t* vc,
+                                      uint64_t kv_elems, const uint32_t* d_pos, uint32_t cap) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_kv * head) return;
+    const uint32_t b = blockIdx.y;
+    const uint32_t pos = d_pos[b];
+    const uint32_t h = idx / head;
+    const uint32_t i = idx % head;
+    const size_t src = static_cast<size_t>(b) * n_kv * head + idx;
+    const size_t block = static_cast<size_t>(b) * kv_elems;
+    const size_t off = block + (static_cast<size_t>(h) * cap + pos) * head + i;
+    kc[off] = d_f32_to_f16(k[src]);
+    vc[off] = d_f32_to_f16(v[src]);
+}
+
+__global__ void kv_store_q_batch_kernel(const float* k, const float* v, uint32_t n_kv,
+                                        uint32_t head, uint8_t* cache, uint32_t stride,
+                                        uint64_t kvq_bytes, const uint32_t* d_pos, uint32_t cap) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t i = threadIdx.x;
+    const uint32_t T = blockDim.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t pos = d_pos[b];
+    const size_t src = static_cast<size_t>(b) * n_kv * head + static_cast<size_t>(h) * head;
+    __shared__ float red[256];
+    __shared__ int8_t vq[256];
+    float kk = 0.0f, vv = 0.0f;
+    if (i < head) {
+        kk = d_round_f16(k[src + i]);
+        vv = d_round_f16(v[src + i]);
+    }
+    red[i] = fabsf(kk);
+    __syncthreads();
+    for (uint32_t off = T / 2; off > 0; off >>= 1) {
+        if (i < off) red[i] = fmaxf(red[i], red[i + off]);
+        __syncthreads();
+    }
+    const float max_k = red[0];
+    __syncthreads();
+    red[i] = fabsf(vv);
+    __syncthreads();
+    for (uint32_t off = T / 2; off > 0; off >>= 1) {
+        if (i < off) red[i] = fmaxf(red[i], red[i + off]);
+        __syncthreads();
+    }
+    const float max_v = red[0];
+    const float ks = max_k > 0.0f ? max_k / 127.0f : 1.0f;
+    const float vs = max_v > 0.0f ? max_v / 7.0f : 1.0f;
+    uint8_t* e = cache + static_cast<size_t>(b) * kvq_bytes +
+                 (static_cast<size_t>(h) * cap + pos) * stride;
+    if (i < head) {
+        reinterpret_cast<int8_t*>(e + 8)[i] = static_cast<int8_t>(q_round(kk, ks, -127, 127));
+        vq[i] = static_cast<int8_t>(q_round(vv, vs, -7, 7));
+    }
+    __syncthreads();
+    if (i == 0) {
+        *reinterpret_cast<float*>(e) = ks;
+        *reinterpret_cast<float*>(e + 4) = vs;
+    }
+    if (i < (head + 1) / 2) {
+        const int8_t a = vq[2 * i];
+        const int8_t c = 2 * i + 1 < head ? vq[2 * i + 1] : 0;
+        e[8 + head + i] = static_cast<uint8_t>((a & 0xF) | ((c & 0xF) << 4));
+    }
+}
+
+__global__ void attention_seq_kernel(const float* q, const uint16_t* kc, const uint16_t* vc,
+                                     uint32_t n_head, uint32_t n_kv, uint32_t head,
+                                     uint64_t kv_elems, const uint32_t* d_pos, uint32_t cap,
+                                     uint32_t ctx, const float* gate, float* out, float* scores) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t pos = d_pos[b];
+    const uint32_t t = threadIdx.x;
+    const uint32_t group = n_head / n_kv;
+    const uint32_t kh = h / group;
+    const size_t tok = static_cast<size_t>(b) * n_head * head;
+    const float* qh = q + tok + static_cast<size_t>(h) * head;
+    float* sc = scores + static_cast<size_t>(b) * n_head * ctx + static_cast<size_t>(h) * ctx;
+    kc += static_cast<size_t>(b) * kv_elems;
+    vc += static_cast<size_t>(b) * kv_elems;
+    __shared__ float red[256];
+    __shared__ float qr[256];
+    for (uint32_t i = t; i < head; i += blockDim.x) qr[i] = d_round_f16(qh[i]);
+    __syncthreads();
+
+    float lmax = -INFINITY;
+    for (uint32_t j = t; j <= pos; j += blockDim.x) {
+        const uint16_t* kp = kc + (static_cast<size_t>(kh) * cap + j) * head;
+        float acc = 0.0f;
+        for (uint32_t i = 0; i < head; ++i) {
+            acc += qr[i] * __half2float(__ushort_as_half(kp[i]));
+        }
+        sc[j] = acc * (1.0f / sqrtf(static_cast<float>(head)));
+        lmax = fmaxf(lmax, sc[j]);
+    }
+    red[t] = lmax;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (t < stride) red[t] = fmaxf(red[t], red[t + stride]);
+        __syncthreads();
+    }
+    const float mx = red[0];
+    __syncthreads();
+    float lsum = 0.0f;
+    for (uint32_t j = t; j <= pos; j += blockDim.x) {
+        sc[j] = expf(sc[j] - mx);
+        lsum += sc[j];
+    }
+    red[t] = lsum;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (t < stride) red[t] += red[t + stride];
+        __syncthreads();
+    }
+    const float sum = red[0];
+    for (uint32_t i = t; i < head; i += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t j = 0; j <= pos; ++j) {
+            acc += sc[j] * __half2float(
+                              __ushort_as_half(vc[(static_cast<size_t>(kh) * cap + j) * head + i]));
+        }
+        const float g = 1.0f / (1.0f + expf(-gate[tok + static_cast<size_t>(h) * head + i]));
+        out[tok + static_cast<size_t>(h) * head + i] = acc * (1.0f / sum) * g;
+    }
+}
+
+__global__ void attention_q_seq_kernel(const float* q, const uint8_t* cache, uint32_t n_head,
+                                       uint32_t n_kv, uint32_t head, uint32_t stride,
+                                       uint64_t kvq_bytes, const uint32_t* d_pos, uint32_t cap,
+                                       uint32_t ctx, const float* gate, float* out,
+                                       float* scores) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t pos = d_pos[b];
+    const uint32_t t = threadIdx.x;
+    const uint32_t group = n_head / n_kv;
+    const uint32_t kh = h / group;
+    const size_t tok = static_cast<size_t>(b) * n_head * head;
+    const float* qh = q + tok + static_cast<size_t>(h) * head;
+    float* sc = scores + static_cast<size_t>(b) * n_head * ctx + static_cast<size_t>(h) * ctx;
+    cache += static_cast<size_t>(b) * kvq_bytes;
+    __shared__ float red[256];
+    __shared__ float qr[256];
+    for (uint32_t i = t; i < head; i += blockDim.x) qr[i] = d_round_f16(qh[i]);
+    __syncthreads();
+
+    float lmax = -INFINITY;
+    for (uint32_t j = t; j <= pos; j += blockDim.x) {
+        const uint8_t* ep = cache + (static_cast<size_t>(kh) * cap + j) * stride;
+        const int8_t* kp = reinterpret_cast<const int8_t*>(ep + 8);
+        const float ks = *reinterpret_cast<const float*>(ep);
+        float acc = 0.0f;
+        for (uint32_t i = 0; i < head; ++i) acc += qr[i] * (static_cast<float>(kp[i]) * ks);
+        sc[j] = acc * (1.0f / sqrtf(static_cast<float>(head)));
+        lmax = fmaxf(lmax, sc[j]);
+    }
+    red[t] = lmax;
+    __syncthreads();
+    for (uint32_t off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (t < off) red[t] = fmaxf(red[t], red[t + off]);
+        __syncthreads();
+    }
+    const float mx = red[0];
+    __syncthreads();
+    float lsum = 0.0f;
+    for (uint32_t j = t; j <= pos; j += blockDim.x) {
+        sc[j] = expf(sc[j] - mx);
+        lsum += sc[j];
+    }
+    red[t] = lsum;
+    __syncthreads();
+    for (uint32_t off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (t < off) red[t] += red[t + off];
+        __syncthreads();
+    }
+    const float sum = red[0];
+    for (uint32_t i = t; i < head; i += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t j = 0; j <= pos; ++j) {
+            const uint8_t* ep = cache + (static_cast<size_t>(kh) * cap + j) * stride;
+            const float vs = *reinterpret_cast<const float*>(ep + 4);
+            const uint8_t e = ep[8 + head + (i >> 1)];
+            const int nib = (e >> (4 * (i & 1))) & 0xF;
+            const int val = (nib ^ 8) - 8;
+            acc += sc[j] * (static_cast<float>(val) * vs);
+        }
+        const float g = 1.0f / (1.0f + expf(-gate[tok + static_cast<size_t>(h) * head + i]));
+        out[tok + static_cast<size_t>(h) * head + i] = acc * (1.0f / sum) * g;
+    }
+}
+
 }  // namespace
 
 bool rms_norm_heads_cuda(float* d_x, uint32_t heads, uint32_t s, const float* d_weight,
@@ -410,6 +659,97 @@ bool attention_q_batch_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n
     }
     attention_q_kernel<<<dim3(n_head, n_q), 256, 0, rt_stream()>>>(
         d_q, d_cache, n_head, n_kv, head, stride, nullptr, pos0, cap, ctx, d_gate, d_out,
+        d_scores);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool rms_norm_heads_batch_cuda(float* d_x, uint32_t heads, uint32_t s, const float* d_weight,
+                               float eps, uint32_t n_batch, size_t x_stride) {
+    if (!d_x || !d_weight || heads == 0 || s == 0 || n_batch == 0 ||
+        x_stride < static_cast<size_t>(heads) * s) {
+        return false;
+    }
+    rms_heads_batch_kernel<<<dim3(heads, n_batch), 256, 0, rt_stream()>>>(d_x, heads, s, d_weight,
+                                                                          eps, x_stride);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool rope_batch_cuda(float* d_x, uint32_t heads, uint32_t head_dim, uint32_t n_rot,
+                     const uint32_t* d_pos, float base, uint32_t n_batch, size_t x_stride) {
+    if (!d_x || !d_pos || heads == 0 || head_dim == 0 || n_rot == 0 || n_rot > head_dim ||
+        n_batch == 0 || x_stride < static_cast<size_t>(heads) * head_dim) {
+        return false;
+    }
+    rope_batch_kernel<<<dim3((heads + 63) / 64, n_batch), 64, 0, rt_stream()>>>(
+        d_x, heads, head_dim, n_rot, d_pos, base, x_stride);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool split_qgate_batch_cuda(const float* d_qg, uint32_t n_head, uint32_t head, float* d_q,
+                            float* d_gate, uint32_t n_batch) {
+    if (!d_qg || !d_q || !d_gate || n_head == 0 || head == 0 || n_batch == 0) return false;
+    const uint32_t total = n_head * head;
+    split_qg_batch_kernel<<<dim3((total + 255) / 256, n_batch), 256, 0, rt_stream()>>>(
+        d_qg, n_head, head, d_q, d_gate);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool kv_store_batch_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
+                         uint16_t* d_kcache, uint16_t* d_vcache, uint64_t kv_batch_elems,
+                         const uint32_t* d_pos, uint32_t cap, uint32_t n_batch) {
+    if (!d_k || !d_v || !d_kcache || !d_vcache || !d_pos || n_kv == 0 || head == 0 ||
+        n_batch == 0 || kv_batch_elems < static_cast<uint64_t>(n_kv) * cap * head) {
+        return false;
+    }
+    const uint32_t total = n_kv * head;
+    kv_store_batch_kernel<<<dim3((total + 255) / 256, n_batch), 256, 0, rt_stream()>>>(
+        d_k, d_v, n_kv, head, d_kcache, d_vcache, kv_batch_elems, d_pos, cap);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool kv_store_q_batch_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
+                           uint8_t* d_cache, uint32_t stride, uint64_t kvq_batch_bytes,
+                           const uint32_t* d_pos, uint32_t cap, uint32_t n_batch) {
+    if (!d_k || !d_v || !d_cache || !d_pos || n_kv == 0 || head == 0 || head > 256 ||
+        n_batch == 0 || stride < 8 + head + (head + 1) / 2 ||
+        kvq_batch_bytes < static_cast<uint64_t>(n_kv) * cap * stride) {
+        return false;
+    }
+    kv_store_q_batch_kernel<<<dim3(n_kv, n_batch), 256, 0, rt_stream()>>>(
+        d_k, d_v, n_kv, head, d_cache, stride, kvq_batch_bytes, d_pos, cap);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool attention_seq_batch_cuda(const float* d_q, const uint16_t* d_kcache,
+                              const uint16_t* d_vcache, uint32_t n_head, uint32_t n_kv,
+                              uint32_t head, uint64_t kv_batch_elems, const uint32_t* d_pos,
+                              uint32_t cap, uint32_t ctx, const float* d_gate, float* d_out,
+                              float* d_scores, uint32_t n_batch) {
+    if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_scores || !d_pos ||
+        n_head == 0 || n_kv == 0 || head == 0 || head > 256 || n_batch == 0 ||
+        n_head % n_kv != 0 ||
+        kv_batch_elems < static_cast<uint64_t>(n_kv) * cap * head) {
+        return false;
+    }
+    attention_seq_kernel<<<dim3(n_head, n_batch), 256, 0, rt_stream()>>>(
+        d_q, d_kcache, d_vcache, n_head, n_kv, head, kv_batch_elems, d_pos, cap, ctx, d_gate,
+        d_out, d_scores);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool attention_q_seq_batch_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head,
+                                uint32_t n_kv, uint32_t head, uint32_t stride,
+                                uint64_t kvq_batch_bytes, const uint32_t* d_pos, uint32_t cap,
+                                uint32_t ctx, const float* d_gate, float* d_out, float* d_scores,
+                                uint32_t n_batch) {
+    if (!d_q || !d_cache || !d_gate || !d_out || !d_scores || !d_pos || n_head == 0 ||
+        n_kv == 0 || head == 0 || head > 256 || n_batch == 0 || n_head % n_kv != 0 ||
+        stride < 8 + head + (head + 1) / 2 ||
+        kvq_batch_bytes < static_cast<uint64_t>(n_kv) * cap * stride) {
+        return false;
+    }
+    attention_q_seq_kernel<<<dim3(n_head, n_batch), 256, 0, rt_stream()>>>(
+        d_q, d_cache, n_head, n_kv, head, stride, kvq_batch_bytes, d_pos, cap, ctx, d_gate, d_out,
         d_scores);
     return cudaGetLastError() == cudaSuccess;
 }

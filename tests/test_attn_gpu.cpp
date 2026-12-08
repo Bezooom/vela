@@ -162,6 +162,52 @@ int main() {
         cudaFree(d_vc);
     }
 
+    // Срез 5: запись KV двух последовательностей в соседние блоки кэша.
+    {
+        const uint64_t elems = kc.size();
+        std::vector<float> k2(2 * k.size()), v2(2 * vv.size());
+        for (size_t i = 0; i < k.size(); ++i) {
+            k2[i] = k[i];
+            k2[k.size() + i] = -k[i] * 0.5f;
+            v2[i] = vv[i];
+            v2[vv.size() + i] = vv[i] * 0.25f;
+        }
+        float *d_k = nullptr, *d_v = nullptr;
+        uint16_t *d_kc = nullptr, *d_vc = nullptr;
+        uint32_t* d_pos = nullptr;
+        CHECK(to_dev(k2.data(), k2.size() * 4, reinterpret_cast<void**>(&d_k)));
+        CHECK(to_dev(v2.data(), v2.size() * 4, reinterpret_cast<void**>(&d_v)));
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_kc), 2 * elems * 2) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_vc), 2 * elems * 2) == cudaSuccess);
+        CHECK(cudaMemset(d_kc, 0, 2 * elems * 2) == cudaSuccess);
+        CHECK(cudaMemset(d_vc, 0, 2 * elems * 2) == cudaSuccess);
+        const std::vector<uint32_t> pos2 = {pos, pos};
+        CHECK(to_dev(pos2.data(), pos2.size() * 4, reinterpret_cast<void**>(&d_pos)));
+        CHECK(kv_store_batch_cuda(d_k, d_v, n_kv, head, d_kc, d_vc, elems, d_pos, cap, 2));
+        std::vector<uint16_t> kdev(2 * elems), vdev(2 * elems);
+        CHECK(cudaMemcpy(kdev.data(), d_kc, kdev.size() * 2, cudaMemcpyDeviceToHost) ==
+              cudaSuccess);
+        CHECK(cudaMemcpy(vdev.data(), d_vc, vdev.size() * 2, cudaMemcpyDeviceToHost) ==
+              cudaSuccess);
+        for (uint32_t b = 0; b < 2; ++b) {
+            for (uint32_t h = 0; h < n_kv; ++h) {
+                for (uint32_t i = 0; i < head; ++i) {
+                    const size_t dst = static_cast<size_t>(b) * elems +
+                                       (static_cast<size_t>(h) * cap + pos) * head + i;
+                    const size_t src = static_cast<size_t>(b) * n_kv * head + h * head + i;
+                    CHECK(kdev[dst] == f32_to_f16(k2[src]));
+                    CHECK(vdev[dst] == f32_to_f16(v2[src]));
+                }
+            }
+        }
+        std::printf("kv store batch exact\n");
+        cudaFree(d_k);
+        cudaFree(d_v);
+        cudaFree(d_kc);
+        cudaFree(d_vc);
+        cudaFree(d_pos);
+    }
+
     // Внимание: KV заполнен для всех позиций, gейт отдельным массивом.
     for (uint32_t h = 0; h < n_kv; ++h) {
         for (uint32_t j = 0; j <= pos; ++j) {
@@ -231,6 +277,63 @@ int main() {
         cudaFree(d_gate);
         cudaFree(d_kc);
         cudaFree(d_vc);
+        cudaFree(d_out);
+        cudaFree(d_scores);
+    }
+
+    // Срез 5: батч двух независимых последовательностей тем же ядром; KV-блоки
+    // лежат подряд, сверка каждого выхода с host-эталоном одного токена.
+    {
+        const uint64_t elems = kc.size();
+        std::vector<uint16_t> kh(elems), vh(elems);
+        for (size_t i = 0; i < elems; ++i) {
+            kh[i] = f32_to_f16(kc[i]);
+            vh[i] = f32_to_f16(vc[i]);
+        }
+        std::vector<float> q2(2 * q.size()), g2(2 * gate.size());
+        for (size_t i = 0; i < q.size(); ++i) {
+            q2[i] = q[i];
+            q2[q.size() + i] = q[i];
+            g2[i] = gate[i];
+            g2[gate.size() + i] = gate[i];
+        }
+        float *d_q = nullptr, *d_gate = nullptr, *d_out = nullptr, *d_scores = nullptr;
+        uint16_t *d_kc = nullptr, *d_vc = nullptr;
+        uint32_t* d_pos = nullptr;
+        CHECK(to_dev(q2.data(), q2.size() * 4, reinterpret_cast<void**>(&d_q)));
+        CHECK(to_dev(g2.data(), g2.size() * 4, reinterpret_cast<void**>(&d_gate)));
+        std::vector<uint16_t> kc2(2 * elems), vc2(2 * elems);
+        for (size_t i = 0; i < elems; ++i) {
+            kc2[i] = kh[i];
+            kc2[elems + i] = kh[i];
+            vc2[i] = vh[i];
+            vc2[elems + i] = vh[i];
+        }
+        CHECK(to_dev(kc2.data(), kc2.size() * 2, reinterpret_cast<void**>(&d_kc)));
+        CHECK(to_dev(vc2.data(), vc2.size() * 2, reinterpret_cast<void**>(&d_vc)));
+        const std::vector<uint32_t> pos2 = {pos, pos};
+        CHECK(to_dev(pos2.data(), pos2.size() * 4, reinterpret_cast<void**>(&d_pos)));
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_out), 2 * host.size() * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_scores), 2ull * n_head * ctx * 4) ==
+              cudaSuccess);
+        CHECK(attention_seq_batch_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, elems, d_pos, cap,
+                                       ctx, d_gate, d_out, d_scores, 2));
+        std::vector<float> dev(2 * host.size());
+        CHECK(cudaMemcpy(dev.data(), d_out, dev.size() * 4, cudaMemcpyDeviceToHost) ==
+              cudaSuccess);
+        std::vector<float> ref(2 * host.size());
+        for (size_t i = 0; i < host.size(); ++i) {
+            ref[i] = host[i];
+            ref[host.size() + i] = host[i];
+        }
+        const double md = max_rel(ref, dev);
+        CHECK(md < 1e-6);
+        std::printf("attention batch maxdiff %.2e\n", md);
+        cudaFree(d_q);
+        cudaFree(d_gate);
+        cudaFree(d_kc);
+        cudaFree(d_vc);
+        cudaFree(d_pos);
         cudaFree(d_out);
         cudaFree(d_scores);
     }
