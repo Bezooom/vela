@@ -249,8 +249,8 @@ static bool run_ssm_layer(const GgufFile& g, const HadamardMeta& hm, int il, uin
 }
 
 static bool run_attn_layer(const GgufFile& g, const HadamardMeta& hm, int il, uint32_t ctx,
-                           const float* d_x, float* d_out, uint32_t pos, float* ext_kc,
-                           float* ext_vc, std::string& err) {
+                           const float* d_x, float* d_out, uint32_t pos, uint16_t* ext_kc,
+                           uint16_t* ext_vc, std::string& err) {
     const GgufTensor* emb = g.find("token_embd.weight");
     const GgufTensor* an = g.find(tn(il, "attn_norm.weight"));
     const GgufTensor* wq = g.find(tn(il, "attn_q.weight"));
@@ -314,8 +314,10 @@ static bool run_attn_layer(const GgufFile& g, const HadamardMeta& hm, int il, ui
     float* d_qh = p.alloc<float>(n_head * head * 4);
     float* d_gate = p.alloc<float>(n_head * head * 4);
     float* d_obuf = p.alloc<float>(n_head * head * 4);
-    float* d_kc = ext_kc ? ext_kc : p.alloc<float>(static_cast<size_t>(n_kv) * ctx * head * 4);
-    float* d_vc = ext_vc ? ext_vc : p.alloc<float>(static_cast<size_t>(n_kv) * ctx * head * 4);
+    uint16_t* d_kc = ext_kc ? ext_kc
+                            : p.alloc<uint16_t>(static_cast<size_t>(n_kv) * ctx * head * 2);
+    uint16_t* d_vc = ext_vc ? ext_vc
+                            : p.alloc<uint16_t>(static_cast<size_t>(n_kv) * ctx * head * 2);
     float* d_scores = p.alloc<float>(static_cast<size_t>(n_head) * ctx * 4);
     float* d_linear = p.alloc<float>(hidden * 4);
     float* d_res = p.alloc<float>(hidden * 4);
@@ -399,8 +401,8 @@ static bool run_attn_layer(const GgufFile& g, const HadamardMeta& hm, int il, ui
 struct LayerState {
     float* state = nullptr;
     float* hist = nullptr;
-    float* kc = nullptr;
-    float* vc = nullptr;
+    uint16_t* kc = nullptr;
+    uint16_t* vc = nullptr;
 };
 
 static bool embed_token(const GgufFile& g, const GgufTensor& emb, const HadamardMeta& hm,
@@ -531,7 +533,7 @@ int main(int argc, char** argv) {
                 if (!qn || !wk) return 1;
                 const uint32_t head = static_cast<uint32_t>(qn->dims[0]);
                 const uint32_t n_kv = static_cast<uint32_t>(wk->dims[1]) / head;
-                const size_t n = static_cast<size_t>(n_kv) * ctx * head * 4;
+                const size_t n = static_cast<size_t>(n_kv) * ctx * head * 2;
                 if (cudaMalloc(reinterpret_cast<void**>(&st.kc), n) != cudaSuccess ||
                     cudaMalloc(reinterpret_cast<void**>(&st.vc), n) != cudaSuccess ||
                     cudaMemset(st.kc, 0, n) != cudaSuccess ||

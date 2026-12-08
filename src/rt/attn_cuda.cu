@@ -3,6 +3,7 @@
 #include <rt/attn_cuda.hpp>
 #include <rt/stream.hpp>
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace vela::rt {
@@ -99,15 +100,15 @@ __global__ void rope_kernel(float* x, uint32_t heads, uint32_t head_dim, uint32_
 }
 
 __global__ void kv_store_kernel(const float* k, const float* v, uint32_t n_kv, uint32_t head,
-                                float* kc, float* vc, const uint32_t* d_pos, uint32_t cap) {
+                                uint16_t* kc, uint16_t* vc, const uint32_t* d_pos, uint32_t cap) {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_kv * head) return;
     const uint32_t pos = *d_pos;
     const uint32_t h = idx / head;
     const uint32_t i = idx % head;
     const size_t off = (static_cast<size_t>(h) * cap + pos) * head + i;
-    kc[off] = d_round_f16(k[idx]);
-    vc[off] = d_round_f16(v[idx]);
+    kc[off] = d_f32_to_f16(k[idx]);
+    vc[off] = d_f32_to_f16(v[idx]);
 }
 
 // Один блок на голову: потоки покрывают позиции score и измерения выхода.
@@ -126,7 +127,7 @@ __global__ void split_qg_kernel(const float* qg, uint32_t n_head, uint32_t head,
 // blockIdx.y — номер запроса в чанке: один блок на (голова, запрос), поэтому 8 запросов
 // prefill идут одним запуском и занимают карту в 8 раз плотнее. token path зовёт его
 // с grid.y=1 и d_pos != nullptr; чанк передаёт pos0 и d_pos = nullptr.
-__global__ void attention_kernel(const float* q, const float* kc, const float* vc,
+__global__ void attention_kernel(const float* q, const uint16_t* kc, const uint16_t* vc,
                                  uint32_t n_head, uint32_t n_kv, uint32_t head,
                                  const uint32_t* d_pos, uint32_t pos0, uint32_t cap,
                                  uint32_t ctx, const float* gate, float* out, float* scores) {
@@ -141,12 +142,18 @@ __global__ void attention_kernel(const float* q, const float* kc, const float* v
     float* sc = scores + static_cast<size_t>(qi) * n_head * ctx +
                 static_cast<size_t>(h) * ctx;
     __shared__ float red[256];
+    // q округляется один раз на голову, а не pos раз внутри цикла по позициям.
+    __shared__ float qr[256];
+    for (uint32_t i = t; i < head; i += blockDim.x) qr[i] = d_round_f16(qh[i]);
+    __syncthreads();
 
     float lmax = -INFINITY;
     for (uint32_t j = t; j <= pos; j += blockDim.x) {
-        const float* kp = kc + (static_cast<size_t>(kh) * cap + j) * head;
+        const uint16_t* kp = kc + (static_cast<size_t>(kh) * cap + j) * head;
         float acc = 0.0f;
-        for (uint32_t i = 0; i < head; ++i) acc += d_round_f16(qh[i]) * kp[i];
+        for (uint32_t i = 0; i < head; ++i) {
+            acc += qr[i] * __half2float(__ushort_as_half(kp[i]));
+        }
         sc[j] = acc * (1.0f / sqrtf(static_cast<float>(head)));
         lmax = fmaxf(lmax, sc[j]);
     }
@@ -172,7 +179,8 @@ __global__ void attention_kernel(const float* q, const float* kc, const float* v
     for (uint32_t i = t; i < head; i += blockDim.x) {
         float acc = 0.0f;
         for (uint32_t j = 0; j <= pos; ++j) {
-            acc += sc[j] * vc[(static_cast<size_t>(kh) * cap + j) * head + i];
+            acc += sc[j] *
+                   __half2float(__ushort_as_half(vc[(static_cast<size_t>(kh) * cap + j) * head + i]));
         }
         const float g = 1.0f / (1.0f + expf(-gate[tok + static_cast<size_t>(h) * head + i]));
         out[tok + static_cast<size_t>(h) * head + i] = acc * (1.0f / sum) * g;
@@ -199,7 +207,7 @@ bool rope_cuda(float* d_x, uint32_t heads, uint32_t head_dim, uint32_t n_rot,
 }
 
 bool kv_store_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
-                   float* d_kcache, float* d_vcache, const uint32_t* d_pos, uint32_t cap) {
+                   uint16_t* d_kcache, uint16_t* d_vcache, const uint32_t* d_pos, uint32_t cap) {
     if (!d_k || !d_v || !d_kcache || !d_vcache || !d_pos || n_kv == 0 || head == 0) {
         return false;
     }
@@ -216,7 +224,7 @@ bool split_qgate_cuda(const float* d_qg, uint32_t n_head, uint32_t head, float* 
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool attention_cuda(const float* d_q, const float* d_kcache, const float* d_vcache,
+bool attention_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                     uint32_t n_head, uint32_t n_kv, uint32_t head, const uint32_t* d_pos,
                     uint32_t cap, uint32_t ctx, const float* d_gate, float* d_out, float* d_scores) {
     if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_scores || !d_pos || n_head == 0 ||
@@ -228,7 +236,7 @@ bool attention_cuda(const float* d_q, const float* d_kcache, const float* d_vcac
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool attention_batch_cuda(const float* d_q, const float* d_kcache, const float* d_vcache,
+bool attention_batch_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                           uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
                           uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
                           float* d_out, float* d_scores) {

@@ -120,7 +120,7 @@ int run_plan(int argc, char** argv, int i) {
     constexpr uint64_t kKvF32 = 8192;
 
     uint64_t vram = 0, ctx = 4096, want_agents = 0;
-    uint64_t kv_layer = kKvF32;  // сейчас рантайм держит KV во float; f16 - после Среза 4
+    uint64_t kv_layer = kKvF16;  // рантайм с 2026-12-08 держит KV в f16
     for (int k = i + 1; k < argc; ++k) {
         const char* a = argv[k];
         if (std::strcmp(a, "--vram") == 0 && k + 1 < argc) {

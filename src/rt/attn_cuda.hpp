@@ -13,13 +13,13 @@ bool rope_cuda(float* d_x, uint32_t heads, uint32_t head_dim, uint32_t n_rot,
 // q/gate одной полосой [голова][2*head] -> два массива.
 bool split_qgate_cuda(const float* d_qg, uint32_t n_head, uint32_t head, float* d_q, float* d_gate);
 bool kv_store_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
-                   float* d_kcache, float* d_vcache, const uint32_t* d_pos, uint32_t cap);
-bool attention_cuda(const float* d_q, const float* d_kcache, const float* d_vcache,
+                   uint16_t* d_kcache, uint16_t* d_vcache, const uint32_t* d_pos, uint32_t cap);
+bool attention_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                     uint32_t n_head, uint32_t n_kv, uint32_t head, const uint32_t* d_pos,
                     uint32_t cap, uint32_t ctx, const float* d_gate, float* d_out, float* d_scores);
 // Чанк prefill: n_q запросов одним запуском, KV уже записан для позиций pos0..pos0+n_q-1.
 // q/gate/out token-major (t*n_head*head), scores token-major (t*n_head*ctx).
-bool attention_batch_cuda(const float* d_q, const float* d_kcache, const float* d_vcache,
+bool attention_batch_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                           uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
                           uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
                           float* d_out, float* d_scores);

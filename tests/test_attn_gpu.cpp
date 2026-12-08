@@ -136,19 +136,25 @@ int main() {
         }
     }
     {
-        float *d_k = nullptr, *d_v = nullptr, *d_kc = nullptr, *d_vc = nullptr;
+        float *d_k = nullptr, *d_v = nullptr;
+        uint16_t *d_kc = nullptr, *d_vc = nullptr;
         CHECK(to_dev(k.data(), k.size() * 4, reinterpret_cast<void**>(&d_k)));
         CHECK(to_dev(vv.data(), vv.size() * 4, reinterpret_cast<void**>(&d_v)));
-        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_kc), kc.size() * 4) == cudaSuccess);
-        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_vc), vc.size() * 4) == cudaSuccess);
-        CHECK(cudaMemset(d_kc, 0, kc.size() * 4) == cudaSuccess);
-        CHECK(cudaMemset(d_vc, 0, vc.size() * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_kc), kc.size() * 2) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_vc), vc.size() * 2) == cudaSuccess);
+        CHECK(cudaMemset(d_kc, 0, kc.size() * 2) == cudaSuccess);
+        CHECK(cudaMemset(d_vc, 0, vc.size() * 2) == cudaSuccess);
         CHECK(kv_store_cuda(d_k, d_v, n_kv, head, d_kc, d_vc, pos_dev(pos), cap));
-        std::vector<float> kdev(kc.size()), vdev(vc.size());
-        CHECK(cudaMemcpy(kdev.data(), d_kc, kc.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
-        CHECK(cudaMemcpy(vdev.data(), d_vc, vc.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
-        CHECK(std::memcmp(kdev.data(), kc.data(), kc.size() * 4) == 0);
-        CHECK(std::memcmp(vdev.data(), vc.data(), vc.size() * 4) == 0);
+        std::vector<uint16_t> kdev(kc.size()), vdev(vc.size());
+        CHECK(cudaMemcpy(kdev.data(), d_kc, kc.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(cudaMemcpy(vdev.data(), d_vc, vc.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        std::vector<uint16_t> kexp(kc.size()), vexp(vc.size());
+        for (size_t i = 0; i < kc.size(); ++i) {
+            kexp[i] = f32_to_f16(kc[i]);
+            vexp[i] = f32_to_f16(vc[i]);
+        }
+        CHECK(kdev == kexp);
+        CHECK(vdev == vexp);
         std::printf("kv store exact\n");
         cudaFree(d_k);
         cudaFree(d_v);
@@ -198,12 +204,18 @@ int main() {
         }
     }
     {
-        float *d_q = nullptr, *d_gate = nullptr, *d_kc = nullptr, *d_vc = nullptr;
+        float *d_q = nullptr, *d_gate = nullptr;
+        uint16_t *d_kc = nullptr, *d_vc = nullptr;
         float *d_out = nullptr, *d_scores = nullptr;
         CHECK(to_dev(q.data(), q.size() * 4, reinterpret_cast<void**>(&d_q)));
         CHECK(to_dev(gate.data(), gate.size() * 4, reinterpret_cast<void**>(&d_gate)));
-        CHECK(to_dev(kc.data(), kc.size() * 4, reinterpret_cast<void**>(&d_kc)));
-        CHECK(to_dev(vc.data(), vc.size() * 4, reinterpret_cast<void**>(&d_vc)));
+        std::vector<uint16_t> kh(kc.size()), vh(vc.size());
+        for (size_t i = 0; i < kc.size(); ++i) {
+            kh[i] = f32_to_f16(kc[i]);
+            vh[i] = f32_to_f16(vc[i]);
+        }
+        CHECK(to_dev(kh.data(), kh.size() * 2, reinterpret_cast<void**>(&d_kc)));
+        CHECK(to_dev(vh.data(), vh.size() * 2, reinterpret_cast<void**>(&d_vc)));
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_out), host.size() * 4) == cudaSuccess);
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_scores),
                          static_cast<size_t>(n_head) * ctx * 4) == cudaSuccess);

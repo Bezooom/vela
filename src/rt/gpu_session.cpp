@@ -105,8 +105,8 @@ struct Layer {
     // Состояние.
     float* state = nullptr;
     float* hist = nullptr;
-    float* kc = nullptr;
-    float* vc = nullptr;
+    uint16_t* kc = nullptr;
+    uint16_t* vc = nullptr;
 };
 
 struct Session {
@@ -401,7 +401,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
         for (const Layer& L : s.layers) {
             uint64_t need = 0;
             if (L.attn) {
-                need = 2ull * L.n_kv * ctx * L.head * sizeof(float);
+                need = 2ull * L.n_kv * ctx * L.head * sizeof(uint16_t);
             } else {
                 need = static_cast<uint64_t>(L.hv) * L.s * L.s * sizeof(float) +
                        3ull * L.conv_out * sizeof(float);
@@ -438,7 +438,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
         if (L.attn) {
             const size_t n = static_cast<size_t>(L.n_kv) * ctx * L.head;
             if (s.use_arena) {
-                const uint64_t kv_bytes = 2ull * n * sizeof(float);
+                const uint64_t kv_bytes = 2ull * n * sizeof(uint16_t);
                 const uint32_t pages = static_cast<uint32_t>(
                     (kv_bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
                 const int p = s.arena->alloc(pages);
@@ -447,16 +447,16 @@ bool alloc_state(Session& s, uint32_t ctx) {
                     return false;
                 }
                 uint8_t* base = s.arena->page(static_cast<uint32_t>(p));
-                L.kc = reinterpret_cast<float*>(base);
-                L.vc = reinterpret_cast<float*>(base + n * sizeof(float));
+                L.kc = reinterpret_cast<uint16_t*>(base);
+                L.vc = reinterpret_cast<uint16_t*>(base + n * sizeof(uint16_t));
                 s.arena_kv[i] = p;
                 s.arena_kv_pages[i] = pages;
             } else {
-                L.kc = s.dev.alloc<float>(n);
-                L.vc = s.dev.alloc<float>(n);
+                L.kc = s.dev.alloc<uint16_t>(n);
+                L.vc = s.dev.alloc<uint16_t>(n);
             }
-            if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 4) != cudaSuccess ||
-                cudaMemset(L.vc, 0, n * 4) != cudaSuccess) {
+            if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 2) != cudaSuccess ||
+                cudaMemset(L.vc, 0, n * 2) != cudaSuccess) {
                 s.err = "kv state allocation failed";
                 return false;
             }
