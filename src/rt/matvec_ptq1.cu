@@ -197,11 +197,12 @@ __global__ void matvec_ptq1_dp4a_kernel(const uint8_t* blocks, uint32_t cols, ui
     }
 }
 
-// Чанк из 8 токенов: блок PTQ1 декодируется один раз и переиспользуется во всех восьми
-// dp4a; порядок сложения тот же, что у split4, поэтому результат с ним совпадает.
+// Чанк из N токенов (N = 1, 2, 4, 8): блок PTQ1 декодируется один раз и переиспользуется
+// во всех N dp4a; порядок сложения тот же, что у split4, поэтому результат с ним совпадает.
 // Раскладка: aq/ad token-major (aq + t*cols, ad + t*cols/32), out + t*rows.
-__global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, uint32_t rows,
-                                         const int8_t* aq, const float* ad, float* out) {
+template <uint32_t N>
+__global__ void matvec_ptq1_gemm_kernel(const uint8_t* blocks, uint32_t cols, uint32_t rows,
+                                        const int8_t* aq, const float* ad, float* out) {
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 3u;
     const uint32_t r = blockIdx.x * 32u + (tid >> 2);
@@ -210,17 +211,17 @@ __global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, u
     const bool active = r < rows;
     const uint8_t* row =
         active ? blocks + static_cast<uint64_t>(r) * nblk * kPtq1BlockBytes : nullptr;
-    // Четыре блока x 8 токенов активаций грузятся в shared один раз на 32 строки блока.
+    // Четыре блока x N токенов активаций грузятся в shared один раз на 32 строки блока.
     // +4/+5 байт паддинга сдвигают банки: четыре lane читают разные блоки без конфликта.
-    __shared__ __align__(16) int8_t saq[4][8][kPtq1Group + 4];
-    __shared__ float sad[4][8][5];
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    __shared__ __align__(16) int8_t saq[4][N][kPtq1Group + 4];
+    __shared__ float sad[4][N][5];
+    float acc[N] = {};
     const uint32_t groups = (nblk + 3u) / 4u;
     for (uint32_t k = 0; k < groups; ++k) {
         const uint32_t pbase = k * 4u;
-        for (uint32_t u = tid; u < 4u * 8u * (kPtq1Group / 4u); u += blockDim.x) {
-            const uint32_t b = u / (8u * (kPtq1Group / 4u));
-            const uint32_t rem = u % (8u * (kPtq1Group / 4u));
+        for (uint32_t u = tid; u < 4u * N * (kPtq1Group / 4u); u += blockDim.x) {
+            const uint32_t b = u / (N * (kPtq1Group / 4u));
+            const uint32_t rem = u % (N * (kPtq1Group / 4u));
             const uint32_t t = rem / (kPtq1Group / 4u);
             const uint32_t j = rem % (kPtq1Group / 4u);
             const uint32_t pb = pbase + b;
@@ -232,9 +233,9 @@ __global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, u
             }
             *reinterpret_cast<int32_t*>(&saq[b][t][4u * j]) = v;
         }
-        for (uint32_t u = tid; u < 4u * 8u * 4u; u += blockDim.x) {
-            const uint32_t b = u >> 5;
-            const uint32_t t = (u >> 2) & 7u;
+        for (uint32_t u = tid; u < 4u * N * 4u; u += blockDim.x) {
+            const uint32_t b = (u >> 2) / N;
+            const uint32_t t = (u >> 2) % N;
             const uint32_t g = u & 3u;
             const uint32_t pb = pbase + b;
             sad[b][t][g] = pb < nblk
@@ -248,8 +249,7 @@ __global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, u
         if (active && pb < nblk) {
             const uint32_t* w =
             reinterpret_cast<const uint32_t*>(row + static_cast<uint64_t>(pb) * kPtq1BlockBytes);
-        int32_t p[8][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0},
-                           {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+        int32_t p[N][4] = {};
         uint32_t bw[4][4];
         for (uint32_t i = 0; i < 4; ++i) {
             const uint32_t x = w[i];
@@ -265,7 +265,7 @@ __global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, u
                                          trit(bw[i][3], n));
                 const uint32_t o = 16 * n + 4 * i;
                 const uint32_t g = o >> 5;  // номер 32-группы внутри блока, p[..][0..3]
-                for (uint32_t t = 0; t < 8; ++t) {
+                for (uint32_t t = 0; t < N; ++t) {
                     p[t][g] = __dp4a(
                         static_cast<int32_t>(x),
                         *reinterpret_cast<const int32_t*>(&saq[b][t][o]), p[t][g]);
@@ -280,7 +280,7 @@ __global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, u
                                          trit((xw >> 16) & 0xFF, n), trit(xw >> 24, n));
                 const uint32_t o = 80 + 8 * n + 4 * i;
                 const uint32_t g = o >> 5;
-                for (uint32_t t = 0; t < 8; ++t) {
+                for (uint32_t t = 0; t < N; ++t) {
                     p[t][g] = __dp4a(
                         static_cast<int32_t>(x),
                         *reinterpret_cast<const int32_t*>(&saq[b][t][o]), p[t][g]);
@@ -296,7 +296,7 @@ __global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, u
             const uint32_t x1 =
                 pack4(trit(qh0, 2), trit(qh1, 2), trit(qh0, 3), trit(qh1, 3));
             const uint32_t g = 120u >> 5;
-            for (uint32_t t = 0; t < 8; ++t) {
+            for (uint32_t t = 0; t < N; ++t) {
                 p[t][g] = __dp4a(static_cast<int32_t>(x0),
                                  *reinterpret_cast<const int32_t*>(&saq[b][t][120u]), p[t][g]);
                 p[t][g] = __dp4a(static_cast<int32_t>(x1),
@@ -305,7 +305,7 @@ __global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, u
         }
         const uint16_t hbits = static_cast<uint16_t>(w[6] >> 16);
         const float d = __half2float(*reinterpret_cast<const __half*>(&hbits));
-        for (uint32_t t = 0; t < 8; ++t) {
+        for (uint32_t t = 0; t < N; ++t) {
             const float* db = &sad[b][t][0];
             float v = static_cast<float>(p[t][0]) * db[0];
             v += static_cast<float>(p[t][1]) * db[1];
@@ -316,11 +316,11 @@ __global__ void matvec_ptq1_gemm8_kernel(const uint8_t* blocks, uint32_t cols, u
         }
         __syncthreads();
     }
-    __shared__ float sm[32][4][8];
-    for (uint32_t t = 0; t < 8; ++t) sm[threadIdx.x >> 2][lane][t] = acc[t];
+    __shared__ float sm[32][4][N];
+    for (uint32_t t = 0; t < N; ++t) sm[threadIdx.x >> 2][lane][t] = acc[t];
     __syncthreads();
     if (active && lane == 0) {
-        for (uint32_t t = 0; t < 8; ++t) {
+        for (uint32_t t = 0; t < N; ++t) {
             out[static_cast<uint64_t>(t) * rows + r] =
                 sm[threadIdx.x >> 2][0][t] + sm[threadIdx.x >> 2][1][t] +
                 sm[threadIdx.x >> 2][2][t] + sm[threadIdx.x >> 2][3][t];
@@ -382,8 +382,31 @@ bool matvec_ptq1_gemm8_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t row
         cols % kPtq1Group != 0) {
         return false;
     }
-    matvec_ptq1_gemm8_kernel<<<(rows + 31) / 32, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
-                                                                       d_ad, d_out);
+    matvec_ptq1_gemm_kernel<8><<<(rows + 31) / 32, 128, 0, rt_stream()>>>(
+        d_blocks, cols, rows, d_aq, d_ad, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool matvec_ptq1_gemm_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                           const int8_t* d_aq, const float* d_ad, float* d_out, uint32_t n) {
+    if (!d_blocks || !d_aq || !d_ad || !d_out || rows == 0 || cols == 0 ||
+        cols % kPtq1Group != 0 || n == 0 || n > 8) {
+        return false;
+    }
+    const uint32_t threads = (rows + 31) / 32;
+    if (n <= 1) {
+        matvec_ptq1_gemm_kernel<1><<<threads, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
+                                                                    d_ad, d_out);
+    } else if (n <= 2) {
+        matvec_ptq1_gemm_kernel<2><<<threads, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
+                                                                    d_ad, d_out);
+    } else if (n <= 4) {
+        matvec_ptq1_gemm_kernel<4><<<threads, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
+                                                                    d_ad, d_out);
+    } else {
+        matvec_ptq1_gemm_kernel<8><<<threads, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
+                                                                    d_ad, d_out);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

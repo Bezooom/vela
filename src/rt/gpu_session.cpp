@@ -1074,12 +1074,12 @@ bool batch_ffn(Session& s, Layer& L, float* x, uint32_t n) {
                                      s.d_ad8, n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.fgt, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_g8)) return false;
-    if (!matvec_ptq1_gemm8_cuda(L.fup, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_u8)) return false;
+    if (!matvec_ptq1_gemm_cuda(L.fgt, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_g8, n)) return false;
+    if (!matvec_ptq1_gemm_cuda(L.fup, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_u8, n)) return false;
     if (!swiglu_batch_cuda(s.d_g8, s.d_u8, s.d_s8, L.ffn, n)) return false;
     if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.ffn, L.sf, s.hm.block_size, s.d_aq8, s.d_ad8, n))
         return false;
-    if (!matvec_ptq1_gemm8_cuda(L.fdn, L.ffn, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8)) return false;
+    if (!matvec_ptq1_gemm_cuda(L.fdn, L.ffn, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8, n)) return false;
     return add_batch_cuda(x, s.d_dn8, x, s.hidden, n);
 }
 
@@ -1095,9 +1095,9 @@ bool batch_ssm(Session& s, Layer& L, float* x, uint32_t n) {
                                      s.d_ad8, n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.wqkv, s.hidden, L.conv_out, s.d_aq8, s.d_ad8, s.d_p8))
+    if (!matvec_ptq1_gemm_cuda(L.wqkv, s.hidden, L.conv_out, s.d_aq8, s.d_ad8, s.d_p8, n))
         return false;
-    if (!matvec_ptq1_gemm8_cuda(L.wg, s.hidden, L.inner, s.d_aq8, s.d_ad8, s.d_r8)) return false;
+    if (!matvec_ptq1_gemm_cuda(L.wg, s.hidden, L.inner, s.d_aq8, s.d_ad8, s.d_r8, n)) return false;
     if (!conv_silu_batch_cuda(s.d_p8, L.cw, hist_of(L, 0), s.d_pos_b, s.d_s8, L.conv_out, n,
                               L.state_floats + L.hist_floats)) {
         return false;
@@ -1113,7 +1113,7 @@ bool batch_ssm(Session& s, Layer& L, float* x, uint32_t n) {
                                      s.d_ad8, n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.wo_ssm, L.inner, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
+    if (!matvec_ptq1_gemm_cuda(L.wo_ssm, L.inner, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8, n))
         return false;
     if (!add_batch_cuda(x, s.d_dn8, x, s.hidden, n)) return false;
     return batch_ffn(s, L, x, n);
@@ -1128,9 +1128,9 @@ bool batch_attn(Session& s, Layer& L, float* x, uint32_t n) {
                                      s.d_ad8, n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.wq, s.hidden, L.q_out, s.d_aq8, s.d_ad8, s.d_p8)) return false;
-    if (!matvec_ptq1_gemm8_cuda(L.wk, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_r8)) return false;
-    if (!matvec_ptq1_gemm8_cuda(L.wv, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_s8)) return false;
+    if (!matvec_ptq1_gemm_cuda(L.wq, s.hidden, L.q_out, s.d_aq8, s.d_ad8, s.d_p8, n)) return false;
+    if (!matvec_ptq1_gemm_cuda(L.wk, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_r8, n)) return false;
+    if (!matvec_ptq1_gemm_cuda(L.wv, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_s8, n)) return false;
     if (!split_qgate_batch_cuda(s.d_p8, L.n_head, L.head, s.d_q8, s.d_gate8, n)) return false;
     if (!rms_norm_heads_batch_cuda(s.d_q8, L.n_head, L.head, L.qn, s.eps, n, heads)) return false;
     if (!rope_batch_cuda(s.d_q8, L.n_head, L.head, L.n_rot, s.d_pos_b, s.rope_base, n, heads))
@@ -1164,7 +1164,7 @@ bool batch_attn(Session& s, Layer& L, float* x, uint32_t n) {
                                      n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.wo_attn, heads, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
+    if (!matvec_ptq1_gemm_cuda(L.wo_attn, heads, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8, n))
         return false;
     if (!add_batch_cuda(x, s.d_dn8, x, s.hidden, n)) return false;
     return batch_ffn(s, L, x, n);
@@ -1178,7 +1178,7 @@ bool head_batch(Session& s, const float* d_hidden, uint32_t n) {
                                      s.d_ad8, n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(s.d_ow, s.hidden, s.vocab, s.d_aq8, s.d_ad8, s.d_logits8))
+    if (!matvec_ptq1_gemm_cuda(s.d_ow, s.hidden, s.vocab, s.d_aq8, s.d_ad8, s.d_logits8, n))
         return false;
     if (!argmax_batch_cuda(s.d_logits8, s.vocab, n, s.d_arg8)) return false;
     if (cudaMemcpyAsync(s.host_arg.data(), s.d_arg8, static_cast<size_t>(n) * sizeof(uint32_t),

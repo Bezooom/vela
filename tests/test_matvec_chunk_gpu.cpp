@@ -92,6 +92,30 @@ int main() {
     std::printf("chunk8 maxdiff %.3e exact %u/%zu\n", md, exact, ref.size());
     CHECK(md < 1e-6);
 
+    // Бакеты N=1/2/4 обязаны давать тот же результат по своим токенам, что split4
+    // (порядок сложения у шаблона общий), и не читать хвостовые слоты в ответ.
+    for (uint32_t nb : {1u, 2u, 4u}) {
+        CHECK(matvec_ptq1_gemm_cuda(d_w, cols, rows, d_aq, d_ad, d_chunk, nb));
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(cudaMemcpy(chunk.data(), d_chunk, chunk.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost) == cudaSuccess);
+        double bmd = 0.0;
+        size_t bad = 0;
+        for (uint32_t t = 0; t < nb; ++t) {
+            for (uint32_t r = 0; r < rows; ++r) {
+                const double d = std::fabs(static_cast<double>(
+                    chunk[static_cast<size_t>(t) * rows + r] -
+                    ref[static_cast<size_t>(t) * rows + r]));
+                if (d > 0.0) ++bad;
+                bmd = std::max(bmd, d);
+            }
+        }
+        std::printf("bucket N=%u maxdiff %.3e bad %zu/%zu\n", nb, bmd, bad,
+                    static_cast<size_t>(nb) * rows);
+        CHECK(bad == 0);
+    }
+    std::printf("gemm buckets N=1/2/4 match split4 bitwise\n");
+
     // Скорость на реальной форме FFN: один токен против восьми.
     const uint32_t C = 5120, R = 17408;
     const uint64_t rb2 = static_cast<uint64_t>(C / kPtq1Group) * kPtq1BlockBytes;
@@ -155,6 +179,42 @@ int main() {
                 "ускорение %.2fx\n",
                 t8, t8 / n, tg, tg / n, t8 / tg);
     CHECK(tg < t8);
+
+    // B=2: два вызова split4 против одного gemm2 на той же форме.
+    for (int i = 0; i < 3; ++i) {
+        for (uint32_t t = 0; t < 2; ++t) {
+            matvec_ptq1_split4_cuda(dw, C, R, dq + static_cast<size_t>(t) * C,
+                                    dsc + static_cast<size_t>(t) * (C / 32),
+                                    dout + static_cast<size_t>(t) * R);
+        }
+    }
+    cudaStreamSynchronize(s);
+    cudaEventRecord(e0, s);
+    for (int i = 0; i < iters; ++i) {
+        for (uint32_t t = 0; t < 2; ++t) {
+            matvec_ptq1_split4_cuda(dw, C, R, dq + static_cast<size_t>(t) * C,
+                                    dsc + static_cast<size_t>(t) * (C / 32),
+                                    dout + static_cast<size_t>(t) * R);
+        }
+    }
+    cudaEventRecord(e1, s);
+    cudaEventSynchronize(e1);
+    float ms2 = 0.0f;
+    cudaEventElapsedTime(&ms2, e0, e1);
+    for (int i = 0; i < 3; ++i) matvec_ptq1_gemm_cuda(dw, C, R, dq, dsc, dout, 2);
+    cudaStreamSynchronize(s);
+    cudaEventRecord(e0, s);
+    for (int i = 0; i < iters; ++i) matvec_ptq1_gemm_cuda(dw, C, R, dq, dsc, dout, 2);
+    cudaEventRecord(e1, s);
+    cudaEventSynchronize(e1);
+    float mg2 = 0.0f;
+    cudaEventElapsedTime(&mg2, e0, e1);
+    const double s2ms = ms2 / iters;
+    const double g2ms = mg2 / iters;
+    std::printf("ffn B=2: split4 x2 %.3f ms, gemm2 %.3f ms (%.2fx)\n", s2ms, g2ms, s2ms / g2ms);
+    CHECK(g2ms < s2ms);
+    CHECK(g2ms < tg * 1.6);  // gemm2 не дороже 8-полосного на той же форме
+
     cudaFree(dw);
     return failures == 0 ? 0 : 1;
 }
