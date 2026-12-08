@@ -164,6 +164,9 @@ __global__ void attention_kernel(const float* q, const uint16_t* kc, const uint1
         __syncthreads();
     }
     const float mx = red[0];
+    // Барьер до переиспользования red: иначе быстрый варп затрёт red[0] раньше,
+    // чем медленный прочитает mx, и softmax станет недетерминированным.
+    __syncthreads();
     float lsum = 0.0f;
     for (uint32_t j = t; j <= pos; j += blockDim.x) {
         sc[j] = expf(sc[j] - mx);
@@ -279,6 +282,9 @@ __global__ void attention_q_kernel(const float* q, const uint8_t* cache, uint32_
         __syncthreads();
     }
     const float mx = red[0];
+    // Барьер до переиспользования red: иначе быстрый варп затрёт red[0] раньше,
+    // чем медленный прочитает mx, и softmax станет недетерминированным.
+    __syncthreads();
     float lsum = 0.0f;
     for (uint32_t j = t; j <= pos; j += blockDim.x) {
         sc[j] = expf(sc[j] - mx);
