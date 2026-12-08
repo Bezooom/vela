@@ -115,6 +115,7 @@ struct Session {
     ~Session() {
         if (graph) cudaGraphExecDestroy(graph);
         if (stream) cudaStreamDestroy(stream);
+        if (arena_host) cudaFreeHost(arena_host);
     }
     GgufFile g;
     HadamardMeta hm;
@@ -191,11 +192,17 @@ struct Session {
 
     // Срез 3: пул 4-МиБ страниц для состояния SSM и KV.
     bool use_arena = false;
+    uint32_t arena_mib = 0;
     bool kv_q = false;
+    bool streaming = false;  // арена меньше demand: состояния слоёв ездят в pinned RAM
     std::unique_ptr<GpuArena> arena;
     std::vector<int> arena_ssm;
     std::vector<int> arena_kv;
     std::vector<uint32_t> arena_kv_pages;
+    std::vector<int> ssm_run;        // id run в арене (streaming)
+    std::vector<int> kv_run;         // id run в арене (streaming)
+    void* arena_host = nullptr;      // pinned host-зеркало всех run
+    size_t arena_host_bytes = 0;
 
     std::vector<float> qg, qh, gate;
 
@@ -399,8 +406,9 @@ bool alloc_state(Session& s, uint32_t ctx) {
             return false;
         }
         const uint64_t reserve = 1ull << 30;
-        const uint64_t headroom = 1ull << 30;  // запас до появления вытеснения (Срез 5)
+        const uint64_t headroom = 1ull << 30;  // запас авто-режима поверх demand
         uint64_t demand = 0;
+        uint64_t max_run = 0;
         for (const Layer& L : s.layers) {
             uint64_t need = 0;
             if (L.attn) {
@@ -414,79 +422,119 @@ bool alloc_state(Session& s, uint32_t ctx) {
                 need = static_cast<uint64_t>(L.hv) * L.s * L.s * sizeof(float) +
                        3ull * L.conv_out * sizeof(float);
             }
-            demand += (need + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes *
-                      GpuArena::kPageBytes;
+            const uint64_t rounded =
+                (need + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes * GpuArena::kPageBytes;
+            demand += rounded;
+            if (rounded > max_run) max_run = rounded;
         }
-        if (free_mem <= reserve || free_mem - reserve < demand) {
-            s.err = "arena: free VRAM below demand + 1 GiB reserve";
+        if (free_mem <= reserve || free_mem - reserve < max_run) {
+            s.err = "arena: free VRAM below one layer run + 1 GiB reserve";
             return false;
         }
-        // Пока нет вытеснения, пул не больше demand + 1 ГиБ: иначе арена вытесняет
-        // с карты Strata/Nemotron и падает, как только чужая память уже занята.
         const uint64_t avail = free_mem - reserve;
-        const uint64_t want = demand + headroom;
+        // Без --arena-mib режим резидентный: demand + 1 ГиБ, но не больше free − 1 ГиБ.
+        // С --arena-mib меньше demand включается вытеснение: run слоёв ездят в pinned RAM.
+        const uint64_t want =
+            s.arena_mib ? static_cast<uint64_t>(s.arena_mib) << 20 : demand + headroom;
         uint64_t bytes = avail < want ? avail : want;
         bytes &= ~static_cast<uint64_t>(GpuArena::kPageBytes - 1);
+        s.streaming = bytes < demand;
+        if (s.streaming && bytes < max_run) {
+            s.err = "arena: budget " + std::to_string(bytes >> 20) +
+                    " MiB below one layer run " + std::to_string(max_run >> 20) + " MiB";
+            return false;
+        }
         s.arena = std::make_unique<GpuArena>();
         if (!s.arena->init(bytes)) {
             s.err = "arena: cudaMalloc failed";
             return false;
         }
+        if (s.streaming) {
+            const uint64_t host_cap = 8ull << 30;  // не пиновать десятки ГиБ (PITFALLS)
+            if (demand > host_cap) {
+                s.err = "arena: state " + std::to_string(demand >> 20) +
+                        " MiB above pinned mirror cap 8192 MiB";
+                return false;
+            }
+            void* h = nullptr;
+            if (cudaMallocHost(&h, static_cast<size_t>(demand)) != cudaSuccess) {
+                s.err = "arena: cudaMallocHost for pinned mirror failed";
+                return false;
+            }
+            std::memset(h, 0, static_cast<size_t>(demand));
+            s.arena_host = h;
+            s.arena_host_bytes = static_cast<size_t>(demand);
+            if (!s.arena->enable_eviction(h, demand)) {
+                s.err = "arena: eviction mirror setup failed";
+                return false;
+            }
+        }
         std::fprintf(stderr,
-                     "velart_gpu arena free_mib=%zu demand_mib=%llu reserve_mib=1024 "
+                     "velart_gpu arena mode=%s free_mib=%zu demand_mib=%llu reserve_mib=1024 "
                      "arena_mib=%llu pages=%u\n",
-                     free_mem >> 20, static_cast<unsigned long long>(demand >> 20),
-                     static_cast<unsigned long long>(s.arena->bytes() >> 20), s.arena->pages());
+                     s.streaming ? "streaming" : "resident", free_mem >> 20,
+                     static_cast<unsigned long long>(demand >> 20),
+                     static_cast<unsigned long long>(s.arena->bytes() >> 20),
+                     s.arena->pages());
         s.arena_ssm.assign(s.layers.size(), -1);
         s.arena_kv.assign(s.layers.size(), -1);
         s.arena_kv_pages.assign(s.layers.size(), 0);
+        s.ssm_run.assign(s.layers.size(), -1);
+        s.kv_run.assign(s.layers.size(), -1);
     }
+    uint32_t host_cursor = 0;  // страница зеркала для следующего run
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
         if (L.attn) {
+            size_t n = 0;
+            uint64_t bytes = 0;
             if (s.kv_q) {
                 L.kv_stride = 8 + L.head + (L.head + 1) / 2;
-                const uint64_t bytes = static_cast<uint64_t>(L.n_kv) * ctx * L.kv_stride;
-                if (s.use_arena) {
-                    const uint32_t pages = static_cast<uint32_t>(
-                        (bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
-                    const int p = s.arena->alloc(pages);
-                    if (p < 0) {
-                        s.err = "arena: kv pages exhausted";
-                        return false;
-                    }
-                    L.kvq = s.arena->page(static_cast<uint32_t>(p));
-                    s.arena_kv[i] = p;
-                    s.arena_kv_pages[i] = pages;
-                } else {
-                    L.kvq = s.dev.alloc<uint8_t>(bytes);
-                }
-                if (!L.kvq || cudaMemset(L.kvq, 0, bytes) != cudaSuccess) {
-                    s.err = "kv q allocation failed";
+                bytes = static_cast<uint64_t>(L.n_kv) * ctx * L.kv_stride;
+            } else {
+                n = static_cast<size_t>(L.n_kv) * ctx * L.head;
+                bytes = 2ull * n * sizeof(uint16_t);
+            }
+            const uint32_t pages = static_cast<uint32_t>(
+                (bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
+            if (s.streaming) {
+                const int run = s.arena->add_run(static_cast<uint32_t>(2 * i), pages, host_cursor);
+                if (run < 0) {
+                    s.err = "arena: kv run registration failed";
                     return false;
                 }
+                s.kv_run[i] = run;
+                s.arena_kv_pages[i] = pages;
+                host_cursor += pages;
             } else {
-                const size_t n = static_cast<size_t>(L.n_kv) * ctx * L.head;
                 if (s.use_arena) {
-                    const uint64_t kv_bytes = 2ull * n * sizeof(uint16_t);
-                    const uint32_t pages = static_cast<uint32_t>(
-                        (kv_bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
                     const int p = s.arena->alloc(pages);
                     if (p < 0) {
                         s.err = "arena: kv pages exhausted";
                         return false;
                     }
                     uint8_t* base = s.arena->page(static_cast<uint32_t>(p));
-                    L.kc = reinterpret_cast<uint16_t*>(base);
-                    L.vc = reinterpret_cast<uint16_t*>(base + n * sizeof(uint16_t));
                     s.arena_kv[i] = p;
                     s.arena_kv_pages[i] = pages;
+                    if (s.kv_q) {
+                        L.kvq = base;
+                    } else {
+                        L.kc = reinterpret_cast<uint16_t*>(base);
+                        L.vc = reinterpret_cast<uint16_t*>(base + n * sizeof(uint16_t));
+                    }
+                } else if (s.kv_q) {
+                    L.kvq = s.dev.alloc<uint8_t>(bytes);
                 } else {
                     L.kc = s.dev.alloc<uint16_t>(n);
                     L.vc = s.dev.alloc<uint16_t>(n);
                 }
-                if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 2) != cudaSuccess ||
-                    cudaMemset(L.vc, 0, n * 2) != cudaSuccess) {
+                if (s.kv_q) {
+                    if (!L.kvq || cudaMemset(L.kvq, 0, bytes) != cudaSuccess) {
+                        s.err = "kv q allocation failed";
+                        return false;
+                    }
+                } else if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 2) != cudaSuccess ||
+                           cudaMemset(L.vc, 0, n * 2) != cudaSuccess) {
                     s.err = "kv state allocation failed";
                     return false;
                 }
@@ -494,27 +542,38 @@ bool alloc_state(Session& s, uint32_t ctx) {
         } else {
             const size_t ns = static_cast<size_t>(L.hv) * L.s * L.s;
             const size_t nh = 3ull * L.conv_out;
-            if (s.use_arena) {
-                const uint64_t need = ns * 4 + nh * 4;
-                const uint32_t pages = static_cast<uint32_t>(
-                    (need + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
-                const int p = s.arena->alloc(pages);
-                if (p < 0) {
-                    s.err = "arena: ssm pages exhausted";
+            const uint64_t need = ns * 4 + nh * 4;
+            const uint32_t pages = static_cast<uint32_t>(
+                (need + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
+            if (s.streaming) {
+                const int run =
+                    s.arena->add_run(static_cast<uint32_t>(2 * i + 1), pages, host_cursor);
+                if (run < 0) {
+                    s.err = "arena: ssm run registration failed";
                     return false;
                 }
-                uint8_t* base = s.arena->page(static_cast<uint32_t>(p));
-                L.state = reinterpret_cast<float*>(base);
-                L.hist = reinterpret_cast<float*>(base + ns * 4);
-                s.arena_ssm[i] = p;
+                s.ssm_run[i] = run;
+                host_cursor += pages;
             } else {
-                L.state = s.dev.alloc<float>(ns);
-                L.hist = s.dev.alloc<float>(nh);
-            }
-            if (!L.state || !L.hist || cudaMemset(L.state, 0, ns * 4) != cudaSuccess ||
-                cudaMemset(L.hist, 0, nh * 4) != cudaSuccess) {
-                s.err = "ssm state allocation failed";
-                return false;
+                if (s.use_arena) {
+                    const int p = s.arena->alloc(pages);
+                    if (p < 0) {
+                        s.err = "arena: ssm pages exhausted";
+                        return false;
+                    }
+                    uint8_t* base = s.arena->page(static_cast<uint32_t>(p));
+                    L.state = reinterpret_cast<float*>(base);
+                    L.hist = reinterpret_cast<float*>(base + ns * 4);
+                    s.arena_ssm[i] = p;
+                } else {
+                    L.state = s.dev.alloc<float>(ns);
+                    L.hist = s.dev.alloc<float>(nh);
+                }
+                if (!L.state || !L.hist || cudaMemset(L.state, 0, ns * 4) != cudaSuccess ||
+                    cudaMemset(L.hist, 0, nh * 4) != cudaSuccess) {
+                    s.err = "ssm state allocation failed";
+                    return false;
+                }
             }
         }
     }
@@ -582,6 +641,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
         return false;
     }
     rt_set_stream(s.stream);
+    if (s.arena) s.arena->set_stream(s.stream);
     if (!(s.d_pos = s.dev.alloc<uint32_t>(1))) {
         s.err = "pos allocation failed";
         return false;
@@ -601,6 +661,46 @@ bool mvq(Session& s, const uint8_t* d_w, uint32_t cols, uint32_t rows, float* d_
 
 bool copy_dev(float* dst, const float* src, size_t n) {
     return rt_copy_async(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice);
+}
+
+// Streaming-арена: перед слоем его run поднимается из pinned RAM, после слоя
+// страницы помечаются грязными. Указатели L.* переезжают вместе с run.
+bool layer_acquire(Session& s, size_t i) {
+    if (!s.streaming) return true;
+    Layer& L = s.layers[i];
+    if (L.attn) {
+        const int run = s.arena->acquire(static_cast<uint32_t>(2 * i));
+        if (run < 0) {
+            s.err = "arena: kv acquire failed at layer " + std::to_string(i);
+            return false;
+        }
+        s.kv_run[i] = run;
+        uint8_t* base = s.arena->run_ptr(run);
+        if (s.kv_q) {
+            L.kvq = base;
+        } else {
+            const size_t n = static_cast<size_t>(L.n_kv) * s.context * L.head;
+            L.kc = reinterpret_cast<uint16_t*>(base);
+            L.vc = reinterpret_cast<uint16_t*>(base + n * sizeof(uint16_t));
+        }
+    } else {
+        const int run = s.arena->acquire(static_cast<uint32_t>(2 * i + 1));
+        if (run < 0) {
+            s.err = "arena: ssm acquire failed at layer " + std::to_string(i);
+            return false;
+        }
+        s.ssm_run[i] = run;
+        uint8_t* base = s.arena->run_ptr(run);
+        const size_t ns = static_cast<size_t>(L.hv) * L.s * L.s;
+        L.state = reinterpret_cast<float*>(base);
+        L.hist = reinterpret_cast<float*>(base + ns * 4);
+    }
+    return true;
+}
+
+void layer_dirty(Session& s, size_t i) {
+    if (!s.streaming) return;
+    s.arena->mark_dirty(s.layers[i].attn ? s.kv_run[i] : s.ssm_run[i]);
 }
 
 bool run_ffn(Session& s, Layer& L, const float* in, float* out) {
@@ -873,12 +973,14 @@ bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint
     float* out = s.d_o8;
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
+        if (!layer_acquire(s, i)) return false;
         const bool ok = L.attn ? chunk_attn(s, L, in, out, n, pos0)
                                : chunk_ssm(s, L, in, out, n, pos0);
         if (!ok) {
             s.err = "chunk layer " + std::to_string(i) + " failed";
             return false;
         }
+        layer_dirty(s, i);
         std::swap(in, out);
     }
     if (want_logits) {
@@ -901,8 +1003,10 @@ bool forward_layers(Session& s, const float** hidden_out) {
     float* out = s.d_out;
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
+        if (!layer_acquire(s, i)) return false;
         const bool ok = L.attn ? run_attn(s, L, in, out) : run_ssm(s, L, in, out);
         if (!ok) { s.err = "layer " + std::to_string(i) + " failed"; return false; }
+        layer_dirty(s, i);
         std::swap(in, out);
     }
     *hidden_out = in;
@@ -975,6 +1079,7 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     }
     Session s;
     s.use_arena = p.arena;
+    s.arena_mib = p.arena && p.arena_mib ? p.arena_mib : 0;
     s.kv_q = p.kv_q;
     const double t_load0 = now_ms();
     if (!load_model(s, path, p.last_layer)) {
@@ -1002,7 +1107,10 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     const GgufKv* tk = s.g.find_kv("tokenizer.ggml.tokens");
 
     // Если драйвер не умеет захват, работаем прямыми запусками: это медленнее, но верно.
-    if (!capture_step_graph(s)) {
+    // Streaming-арена двигает адреса состояния между шагами, поэтому граф запрещён.
+    if (s.streaming) {
+        std::fprintf(stderr, "velart_gpu: graph skipped (arena streaming)\n");
+    } else if (!capture_step_graph(s)) {
         std::fprintf(stderr, "velart_gpu: graph capture skipped (%s)\n", s.err.c_str());
         s.err.clear();
     }
@@ -1055,8 +1163,10 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     const double tps = gen > 1 && decode > 0.0 ? (gen - 1) * 1000.0 / decode : 0.0;
     std::fprintf(stderr,
                  "gpu_session layers=0..%zu ctx=%u load_ms=%.1f ttft_ms=%.1f tokens=%d "
-                 "decode_ms=%.1f decode_tok_s=%.2f\n",
-                 s.layers.size() - 1, ctx, load_ms, ttft, gen, decode, tps);
+                 "decode_ms=%.1f decode_tok_s=%.2f arena_faults=%llu arena_evicts=%llu\n",
+                 s.layers.size() - 1, ctx, load_ms, ttft, gen, decode, tps,
+                 static_cast<unsigned long long>(s.arena ? s.arena->faults() : 0),
+                 static_cast<unsigned long long>(s.arena ? s.arena->evictions() : 0));
     s.g.close();
     return 0;
 }

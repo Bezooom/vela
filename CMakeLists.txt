@@ -135,6 +135,11 @@ if(VELA_CUDA)
   target_compile_options(test_hadamard_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
   add_test(NAME rt_hadamard_gpu COMMAND test_hadamard_gpu)
 
+  # Срез 3: вытеснение 4-МиБ run в pinned host-зеркало и возврат байт-в-байт.
+  add_executable(test_gpu_arena tests/test_gpu_arena.cu)
+  target_include_directories(test_gpu_arena PRIVATE src)
+  add_test(NAME rt_gpu_arena COMMAND test_gpu_arena)
+
   # M4c: резидентная GPU-сессия – веса в VRAM один раз, состояние между токенами.
   add_executable(velart_gpu src/rt/gpu_main.cpp src/rt/gpu_session.cpp
                  src/rt/matvec_ptq1.cu src/rt/ssm_cuda.cu src/rt/attn_cuda.cu

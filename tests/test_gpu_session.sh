@@ -92,6 +92,32 @@ if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
   fi
   echo "OK: arena matches plain path on 4 tokens"
 
+  # Срез 3: вытеснение. Бюджет меньше demand поднимает run слоёв из pinned RAM;
+  # top-1 должен совпасть с резидентной ареной, а счётчик промахов быть больше нуля.
+  SMALL_ERR=$(mktemp)
+  trap 'rm -f "$ERR" "$SMALL_ERR"' EXIT
+  R15=$("$GPU" generate "$MODEL" --tokens "$P4" --last 15 --max-new 4 --arena 2>/dev/null |
+       awk '/^token /{print $2}')
+  S15=$("$GPU" generate "$MODEL" --tokens "$P4" --last 15 --max-new 4 --arena-mib 32 \
+       2>"$SMALL_ERR" | awk '/^token /{print $2}')
+  if ! grep -q 'arena mode=streaming' "$SMALL_ERR"; then
+    echo "FAIL: --arena-mib did not enter streaming mode"
+    cat "$SMALL_ERR"
+    exit 1
+  fi
+  FAULTS=$(sed -n 's/.*arena_faults=\([0-9]*\).*/\1/p' "$SMALL_ERR")
+  if [ -z "$FAULTS" ] || [ "$FAULTS" -eq 0 ]; then
+    echo "FAIL: streaming arena reported no faults ($FAULTS)"
+    cat "$SMALL_ERR"
+    exit 1
+  fi
+  if [ -z "$R15" ] || [ "$R15" != "$S15" ]; then
+    echo "FAIL: streaming arena top-1 != resident arena on 4 tokens"
+    printf 'resident: %s\nstream:   %s\n' "$R15" "$S15"
+    exit 1
+  fi
+  echo "OK: streaming arena matches resident path (faults=$FAULTS)"
+
   # Срез 4: K8/V4 не меняет top-1 на 128 токенах относительно f16 (гейт качества).
   K128=$(seq -s, 0 127)
   F16=$("$GPU" generate "$MODEL" --tokens "$K128" --max-new 8 2>/dev/null | awk '/^token /{print $2}')
