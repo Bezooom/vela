@@ -107,6 +107,8 @@ struct Layer {
     float* hist = nullptr;
     uint16_t* kc = nullptr;
     uint16_t* vc = nullptr;
+    uint8_t* kvq = nullptr;      // K8/V4: int8-ключи + int4-значения
+    uint32_t kv_stride = 0;
 };
 
 struct Session {
@@ -189,6 +191,7 @@ struct Session {
 
     // Срез 3: пул 4-МиБ страниц для состояния SSM и KV.
     bool use_arena = false;
+    bool kv_q = false;
     std::unique_ptr<GpuArena> arena;
     std::vector<int> arena_ssm;
     std::vector<int> arena_kv;
@@ -401,7 +404,12 @@ bool alloc_state(Session& s, uint32_t ctx) {
         for (const Layer& L : s.layers) {
             uint64_t need = 0;
             if (L.attn) {
-                need = 2ull * L.n_kv * ctx * L.head * sizeof(uint16_t);
+                if (s.kv_q) {
+                    const uint32_t stride = 8 + L.head + (L.head + 1) / 2;
+                    need = static_cast<uint64_t>(L.n_kv) * ctx * stride;
+                } else {
+                    need = 2ull * L.n_kv * ctx * L.head * sizeof(uint16_t);
+                }
             } else {
                 need = static_cast<uint64_t>(L.hv) * L.s * L.s * sizeof(float) +
                        3ull * L.conv_out * sizeof(float);
@@ -436,29 +444,52 @@ bool alloc_state(Session& s, uint32_t ctx) {
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
         if (L.attn) {
-            const size_t n = static_cast<size_t>(L.n_kv) * ctx * L.head;
-            if (s.use_arena) {
-                const uint64_t kv_bytes = 2ull * n * sizeof(uint16_t);
-                const uint32_t pages = static_cast<uint32_t>(
-                    (kv_bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
-                const int p = s.arena->alloc(pages);
-                if (p < 0) {
-                    s.err = "arena: kv pages exhausted";
+            if (s.kv_q) {
+                L.kv_stride = 8 + L.head + (L.head + 1) / 2;
+                const uint64_t bytes = static_cast<uint64_t>(L.n_kv) * ctx * L.kv_stride;
+                if (s.use_arena) {
+                    const uint32_t pages = static_cast<uint32_t>(
+                        (bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
+                    const int p = s.arena->alloc(pages);
+                    if (p < 0) {
+                        s.err = "arena: kv pages exhausted";
+                        return false;
+                    }
+                    L.kvq = s.arena->page(static_cast<uint32_t>(p));
+                    s.arena_kv[i] = p;
+                    s.arena_kv_pages[i] = pages;
+                } else {
+                    L.kvq = s.dev.alloc<uint8_t>(bytes);
+                }
+                if (!L.kvq || cudaMemset(L.kvq, 0, bytes) != cudaSuccess) {
+                    s.err = "kv q allocation failed";
                     return false;
                 }
-                uint8_t* base = s.arena->page(static_cast<uint32_t>(p));
-                L.kc = reinterpret_cast<uint16_t*>(base);
-                L.vc = reinterpret_cast<uint16_t*>(base + n * sizeof(uint16_t));
-                s.arena_kv[i] = p;
-                s.arena_kv_pages[i] = pages;
             } else {
-                L.kc = s.dev.alloc<uint16_t>(n);
-                L.vc = s.dev.alloc<uint16_t>(n);
-            }
-            if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 2) != cudaSuccess ||
-                cudaMemset(L.vc, 0, n * 2) != cudaSuccess) {
-                s.err = "kv state allocation failed";
-                return false;
+                const size_t n = static_cast<size_t>(L.n_kv) * ctx * L.head;
+                if (s.use_arena) {
+                    const uint64_t kv_bytes = 2ull * n * sizeof(uint16_t);
+                    const uint32_t pages = static_cast<uint32_t>(
+                        (kv_bytes + GpuArena::kPageBytes - 1) / GpuArena::kPageBytes);
+                    const int p = s.arena->alloc(pages);
+                    if (p < 0) {
+                        s.err = "arena: kv pages exhausted";
+                        return false;
+                    }
+                    uint8_t* base = s.arena->page(static_cast<uint32_t>(p));
+                    L.kc = reinterpret_cast<uint16_t*>(base);
+                    L.vc = reinterpret_cast<uint16_t*>(base + n * sizeof(uint16_t));
+                    s.arena_kv[i] = p;
+                    s.arena_kv_pages[i] = pages;
+                } else {
+                    L.kc = s.dev.alloc<uint16_t>(n);
+                    L.vc = s.dev.alloc<uint16_t>(n);
+                }
+                if (!L.kc || !L.vc || cudaMemset(L.kc, 0, n * 2) != cudaSuccess ||
+                    cudaMemset(L.vc, 0, n * 2) != cudaSuccess) {
+                    s.err = "kv state allocation failed";
+                    return false;
+                }
             }
         } else {
             const size_t ns = static_cast<size_t>(L.hv) * L.s * L.s;
@@ -623,11 +654,22 @@ bool run_attn(Session& s, Layer& L, const float* in, float* out) {
     if (!rope_cuda(s.d_qh, L.n_head, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
     if (!rms_norm_heads_cuda(s.d_kbuf, L.n_kv, L.head, L.kn, s.eps)) return false;
     if (!rope_cuda(s.d_kbuf, L.n_kv, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
-    if (!kv_store_cuda(s.d_kbuf, s.d_vbuf, L.n_kv, L.head, L.kc, L.vc, s.d_pos, s.context))
-        return false;
-    if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos, s.context, s.context,
-                        s.d_gate, s.d_obuf, s.d_scores))
-        return false;
+    if (s.kv_q) {
+        if (!kv_store_q_cuda(s.d_kbuf, s.d_vbuf, L.n_kv, L.head, L.kvq, L.kv_stride, s.d_pos,
+                             s.context)) {
+            return false;
+        }
+        if (!attention_q_cuda(s.d_qh, L.kvq, L.n_head, L.n_kv, L.head, L.kv_stride, s.d_pos,
+                              s.context, s.context, s.d_gate, s.d_obuf, s.d_scores)) {
+            return false;
+        }
+    } else {
+        if (!kv_store_cuda(s.d_kbuf, s.d_vbuf, L.n_kv, L.head, L.kc, L.vc, s.d_pos, s.context))
+            return false;
+        if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos, s.context,
+                            s.context, s.d_gate, s.d_obuf, s.d_scores))
+            return false;
+    }
     if (!hadamard_fold_q8_cuda(s.d_obuf, L.n_head * L.head, L.so, s.hm.block_size, s.d_aq,
                                s.d_ad))
         return false;
@@ -779,14 +821,24 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
         if (!rope_cuda(qt, L.n_head, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
         if (!rms_norm_heads_cuda(kb, L.n_kv, L.head, L.kn, s.eps)) return false;
         if (!rope_cuda(kb, L.n_kv, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
-        if (!kv_store_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv, L.head,
-                           L.kc, L.vc, s.d_pos, s.context)) {
+        if (s.kv_q) {
+            if (!kv_store_q_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv, L.head,
+                                 L.kvq, L.kv_stride, s.d_pos, s.context)) {
+                return false;
+            }
+        } else if (!kv_store_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv,
+                                  L.head, L.kc, L.vc, s.d_pos, s.context)) {
             return false;
         }
     }
     // Один запуск на 8 запросов: KV уже записан, каждая пара (голова, запрос) - блок.
-    if (!attention_batch_cuda(s.d_q8, L.kc, L.vc, L.n_head, L.n_kv, L.head, pos0, n,
-                              s.context, s.context, s.d_gate8, s.d_obuf8, s.d_scores8)) {
+    if (s.kv_q) {
+        if (!attention_q_batch_cuda(s.d_q8, L.kvq, L.n_head, L.n_kv, L.head, L.kv_stride, pos0,
+                                    n, s.context, s.context, s.d_gate8, s.d_obuf8, s.d_scores8)) {
+            return false;
+        }
+    } else if (!attention_batch_cuda(s.d_q8, L.kc, L.vc, L.n_head, L.n_kv, L.head, pos0, n,
+                                     s.context, s.context, s.d_gate8, s.d_obuf8, s.d_scores8)) {
         return false;
     }
     for (uint32_t t = 0; t < n; ++t) {
@@ -923,6 +975,7 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     }
     Session s;
     s.use_arena = p.arena;
+    s.kv_q = p.kv_q;
     const double t_load0 = now_ms();
     if (!load_model(s, path, p.last_layer)) {
         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());

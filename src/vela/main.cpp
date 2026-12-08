@@ -116,11 +116,13 @@ int run_plan(int argc, char** argv, int i) {
     constexpr uint64_t kSafety = 1ull * kGiB;     // активации, голова, запас
     constexpr uint64_t kSsmPerAgent = 192ull * kMiB;  // 48 страниц по 4 МиБ
     constexpr uint32_t kAttentionLayers = 16;
-    constexpr uint64_t kKvF16 = 4096;  // 4 КиБ на токен на attention-слой
+    constexpr uint64_t kKvF16 = 4096;   // 4 КиБ на токен на attention-слой
     constexpr uint64_t kKvF32 = 8192;
+    constexpr uint64_t kKvK8V4 = 1568;  // 4 kv-головы x 392 байта (8+256+128)
 
     uint64_t vram = 0, ctx = 4096, want_agents = 0;
     uint64_t kv_layer = kKvF16;  // рантайм с 2026-12-08 держит KV в f16
+    const char* kv_name = "f16";
     for (int k = i + 1; k < argc; ++k) {
         const char* a = argv[k];
         if (std::strcmp(a, "--vram") == 0 && k + 1 < argc) {
@@ -141,15 +143,20 @@ int run_plan(int argc, char** argv, int i) {
             const char* v = argv[++k];
             if (std::strcmp(v, "f16") == 0) {
                 kv_layer = kKvF16;
+                kv_name = "f16";
             } else if (std::strcmp(v, "f32") == 0) {
                 kv_layer = kKvF32;
+                kv_name = "f32";
+            } else if (std::strcmp(v, "k8v4") == 0) {
+                kv_layer = kKvK8V4;
+                kv_name = "k8v4";
             } else {
-                std::fprintf(stderr, "plan: --kv expects f16|f32\n");
+                std::fprintf(stderr, "plan: --kv expects f16|f32|k8v4\n");
                 return 2;
             }
         } else {
             std::fprintf(stderr,
-                         "usage: vela plan --vram 12G|24G|48G [--ctx TOKENS] [--kv f16|f32] "
+                         "usage: vela plan --vram 12G|24G|48G [--ctx TOKENS] [--kv f16|f32|k8v4] "
                          "[--agents N]\n");
             return 2;
         }
@@ -173,7 +180,7 @@ int run_plan(int argc, char** argv, int i) {
     std::printf("safety_mib=%llu\n", static_cast<unsigned long long>(kSafety >> 20));
     std::printf("arena_mib=%llu\n", static_cast<unsigned long long>(arena >> 20));
     std::printf("ctx=%llu\n", static_cast<unsigned long long>(ctx));
-    std::printf("kv=%s\n", kv_layer == kKvF16 ? "f16" : "f32");
+    std::printf("kv=%s\n", kv_name);
     std::printf("ssm_mib=%llu\n", static_cast<unsigned long long>(kSsmPerAgent >> 20));
     std::printf("kv_mib=%llu\n", static_cast<unsigned long long>(kv_agent >> 20));
     std::printf("per_agent_mib=%llu\n", static_cast<unsigned long long>(per_agent >> 20));

@@ -187,6 +187,125 @@ __global__ void attention_kernel(const float* q, const uint16_t* kc, const uint1
     }
 }
 
+
+// K8/V4: int8-ключи и int4-значения с пер-головными scale. Раскладка записи:
+// [0..3] kscale, [4..7] vscale, [8..8+head) k int8, [8+head..8+head+head/2) v nibbles.
+__device__ __forceinline__ int q_round(float x, float scale, int lo, int hi) {
+    const float r = x / scale;
+    int v = static_cast<int>(__float2int_rn(r));
+    return max(lo, min(hi, v));
+}
+
+__global__ void kv_store_q_kernel(const float* k, const float* v, uint32_t n_kv, uint32_t head,
+                                  uint8_t* cache, uint32_t stride, const uint32_t* d_pos,
+                                  uint32_t cap) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t i = threadIdx.x;
+    const uint32_t T = blockDim.x;
+    const uint32_t pos = *d_pos;
+    __shared__ float red[256];
+    __shared__ int8_t vq[256];
+    float kk = 0.0f, vv = 0.0f;
+    if (i < head) {
+        kk = d_round_f16(k[static_cast<size_t>(h) * head + i]);
+        vv = d_round_f16(v[static_cast<size_t>(h) * head + i]);
+    }
+    red[i] = fabsf(kk);
+    __syncthreads();
+    for (uint32_t off = T / 2; off > 0; off >>= 1) {
+        if (i < off) red[i] = fmaxf(red[i], red[i + off]);
+        __syncthreads();
+    }
+    const float max_k = red[0];
+    __syncthreads();
+    red[i] = fabsf(vv);
+    __syncthreads();
+    for (uint32_t off = T / 2; off > 0; off >>= 1) {
+        if (i < off) red[i] = fmaxf(red[i], red[i + off]);
+        __syncthreads();
+    }
+    const float max_v = red[0];
+    const float ks = max_k > 0.0f ? max_k / 127.0f : 1.0f;
+    const float vs = max_v > 0.0f ? max_v / 7.0f : 1.0f;
+    uint8_t* e = cache + (static_cast<size_t>(h) * cap + pos) * stride;
+    if (i < head) {
+        reinterpret_cast<int8_t*>(e + 8)[i] = static_cast<int8_t>(q_round(kk, ks, -127, 127));
+        vq[i] = static_cast<int8_t>(q_round(vv, vs, -7, 7));
+    }
+    __syncthreads();
+    if (i == 0) {
+        *reinterpret_cast<float*>(e) = ks;
+        *reinterpret_cast<float*>(e + 4) = vs;
+    }
+    if (i < (head + 1) / 2) {
+        const int8_t a = vq[2 * i];
+        const int8_t b = 2 * i + 1 < head ? vq[2 * i + 1] : 0;
+        e[8 + head + i] = static_cast<uint8_t>((a & 0xF) | ((b & 0xF) << 4));
+    }
+}
+
+__global__ void attention_q_kernel(const float* q, const uint8_t* cache, uint32_t n_head,
+                                   uint32_t n_kv, uint32_t head, uint32_t stride,
+                                   const uint32_t* d_pos, uint32_t pos0, uint32_t cap,
+                                   uint32_t ctx, const float* gate, float* out, float* scores) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t qi = blockIdx.y;
+    const uint32_t pos = d_pos ? *d_pos : pos0 + qi;
+    const uint32_t t = threadIdx.x;
+    const uint32_t group = n_head / n_kv;
+    const uint32_t kh = h / group;
+    const size_t tok = static_cast<size_t>(qi) * n_head * head;
+    const float* qh = q + tok + static_cast<size_t>(h) * head;
+    float* sc = scores + static_cast<size_t>(qi) * n_head * ctx + static_cast<size_t>(h) * ctx;
+    __shared__ float red[256];
+    __shared__ float qr[256];
+    for (uint32_t i = t; i < head; i += blockDim.x) qr[i] = d_round_f16(qh[i]);
+    __syncthreads();
+
+    float lmax = -INFINITY;
+    for (uint32_t j = t; j <= pos; j += blockDim.x) {
+        const uint8_t* ep = cache + (static_cast<size_t>(kh) * cap + j) * stride;
+        const int8_t* kp = reinterpret_cast<const int8_t*>(ep + 8);
+        const float ks = *reinterpret_cast<const float*>(ep);
+        float acc = 0.0f;
+        for (uint32_t i = 0; i < head; ++i) acc += qr[i] * (static_cast<float>(kp[i]) * ks);
+        sc[j] = acc * (1.0f / sqrtf(static_cast<float>(head)));
+        lmax = fmaxf(lmax, sc[j]);
+    }
+    red[t] = lmax;
+    __syncthreads();
+    for (uint32_t off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (t < off) red[t] = fmaxf(red[t], red[t + off]);
+        __syncthreads();
+    }
+    const float mx = red[0];
+    float lsum = 0.0f;
+    for (uint32_t j = t; j <= pos; j += blockDim.x) {
+        sc[j] = expf(sc[j] - mx);
+        lsum += sc[j];
+    }
+    red[t] = lsum;
+    __syncthreads();
+    for (uint32_t off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (t < off) red[t] += red[t + off];
+        __syncthreads();
+    }
+    const float sum = red[0];
+    for (uint32_t i = t; i < head; i += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t j = 0; j <= pos; ++j) {
+            const uint8_t* ep = cache + (static_cast<size_t>(kh) * cap + j) * stride;
+            const float vs = *reinterpret_cast<const float*>(ep + 4);
+            const uint8_t b = ep[8 + head + (i >> 1)];
+            const int nib = (b >> (4 * (i & 1))) & 0xF;
+            const int val = (nib ^ 8) - 8;
+            acc += sc[j] * (static_cast<float>(val) * vs);
+        }
+        const float g = 1.0f / (1.0f + expf(-gate[tok + static_cast<size_t>(h) * head + i]));
+        out[tok + static_cast<size_t>(h) * head + i] = acc * (1.0f / sum) * g;
+    }
+}
+
 }  // namespace
 
 bool rms_norm_heads_cuda(float* d_x, uint32_t heads, uint32_t s, const float* d_weight,
@@ -246,6 +365,45 @@ bool attention_batch_cuda(const float* d_q, const uint16_t* d_kcache, const uint
     }
     attention_kernel<<<dim3(n_head, n_q), 256, 0, rt_stream()>>>(
         d_q, d_kcache, d_vcache, n_head, n_kv, head, nullptr, pos0, cap, ctx, d_gate, d_out,
+        d_scores);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool kv_store_q_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
+                     uint8_t* d_cache, uint32_t stride, const uint32_t* d_pos, uint32_t cap) {
+    if (!d_k || !d_v || !d_cache || !d_pos || n_kv == 0 || head == 0 || head > 256 ||
+        stride < 8 + head + (head + 1) / 2) {
+        return false;
+    }
+    kv_store_q_kernel<<<n_kv, 256, 0, rt_stream()>>>(d_k, d_v, n_kv, head, d_cache, stride, d_pos,
+                                                     cap);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool attention_q_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head, uint32_t n_kv,
+                      uint32_t head, uint32_t stride, const uint32_t* d_pos, uint32_t cap,
+                      uint32_t ctx, const float* d_gate, float* d_out, float* d_scores) {
+    if (!d_q || !d_cache || !d_gate || !d_out || !d_scores || !d_pos || n_head == 0 || n_kv == 0 ||
+        head == 0 || head > 256 || n_head % n_kv != 0 ||
+        stride < 8 + head + (head + 1) / 2) {
+        return false;
+    }
+    attention_q_kernel<<<dim3(n_head, 1), 256, 0, rt_stream()>>>(
+        d_q, d_cache, n_head, n_kv, head, stride, d_pos, 0, cap, ctx, d_gate, d_out, d_scores);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool attention_q_batch_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head,
+                            uint32_t n_kv, uint32_t head, uint32_t stride, uint32_t pos0,
+                            uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
+                            float* d_out, float* d_scores) {
+    if (!d_q || !d_cache || !d_gate || !d_out || !d_scores || n_head == 0 || n_kv == 0 ||
+        head == 0 || head > 256 || n_q == 0 || n_head % n_kv != 0 ||
+        stride < 8 + head + (head + 1) / 2) {
+        return false;
+    }
+    attention_q_kernel<<<dim3(n_head, n_q), 256, 0, rt_stream()>>>(
+        d_q, d_cache, n_head, n_kv, head, stride, nullptr, pos0, cap, ctx, d_gate, d_out,
         d_scores);
     return cudaGetLastError() == cudaSuccess;
 }

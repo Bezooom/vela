@@ -15,6 +15,7 @@ struct GpuGenerateParams {
     uint32_t ctx = 0;     // 0 – prompt + max_new + 8
     uint32_t chunk = 8;   // prefill чанком: 2..8, 1 – токен-за-токеном
     bool arena = false;   // Срез 3: состояние SSM/KV в едином 4-МиБ пуле VRAM
+    bool kv_q = false;    // Срез 4: KV в K8/V4 вместо f16
 };
 
 // Печатает сгенерированные токены в out и сводку (TTFT, decode tok/s) в stderr.

@@ -235,6 +235,55 @@ int main() {
         cudaFree(d_scores);
     }
 
+    // K8/V4: те же q/gate и KV, но кэш в int8/int4; сверка с host-эталоном по допуску.
+    {
+        const uint32_t stride = 8 + head + (head + 1) / 2;
+        const size_t bytes = static_cast<size_t>(n_kv) * cap * stride;
+        uint8_t* d_cache = nullptr;
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_cache), bytes) == cudaSuccess);
+        CHECK(cudaMemset(d_cache, 0, bytes) == cudaSuccess);
+        float *d_kin = nullptr, *d_vin = nullptr, *d_q = nullptr, *d_gate = nullptr;
+        float *d_out = nullptr, *d_scores = nullptr;
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_kin), n_kv * head * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_vin), n_kv * head * 4) == cudaSuccess);
+        CHECK(to_dev(q.data(), q.size() * 4, reinterpret_cast<void**>(&d_q)));
+        CHECK(to_dev(gate.data(), gate.size() * 4, reinterpret_cast<void**>(&d_gate)));
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_out), host.size() * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_scores),
+                         static_cast<size_t>(n_head) * ctx * 4) == cudaSuccess);
+        std::vector<float> kin(n_kv * head), vin(n_kv * head);
+        for (uint32_t j = 0; j <= pos; ++j) {
+            for (uint32_t h = 0; h < n_kv; ++h) {
+                for (uint32_t i = 0; i < head; ++i) {
+                    kin[static_cast<size_t>(h) * head + i] =
+                        kc[(static_cast<size_t>(h) * cap + j) * head + i];
+                    vin[static_cast<size_t>(h) * head + i] =
+                        vc[(static_cast<size_t>(h) * cap + j) * head + i];
+                }
+            }
+            CHECK(cudaMemcpy(d_kin, kin.data(), kin.size() * 4, cudaMemcpyHostToDevice) ==
+                  cudaSuccess);
+            CHECK(cudaMemcpy(d_vin, vin.data(), vin.size() * 4, cudaMemcpyHostToDevice) ==
+                  cudaSuccess);
+            CHECK(kv_store_q_cuda(d_kin, d_vin, n_kv, head, d_cache, stride, pos_dev(j), cap));
+        }
+        CHECK(attention_q_cuda(d_q, d_cache, n_head, n_kv, head, stride, pos_dev(pos), cap, ctx,
+                               d_gate, d_out, d_scores));
+        std::vector<float> qdev(host.size());
+        CHECK(cudaMemcpy(qdev.data(), d_out, host.size() * 4, cudaMemcpyDeviceToHost) ==
+              cudaSuccess);
+        const double qmd = max_rel(host, qdev);
+        std::printf("attention k8v4 maxrel %.3e\n", qmd);
+        CHECK(qmd < 5e-2);
+        cudaFree(d_kin);
+        cudaFree(d_vin);
+        cudaFree(d_q);
+        cudaFree(d_gate);
+        cudaFree(d_out);
+        cudaFree(d_scores);
+        cudaFree(d_cache);
+    }
+
     if (failures == 0) std::printf("OK: rt attn gpu\n");
     return failures == 0 ? 0 : 1;
 }

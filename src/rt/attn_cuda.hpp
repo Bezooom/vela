@@ -24,4 +24,16 @@ bool attention_batch_cuda(const float* d_q, const uint16_t* d_kcache, const uint
                           uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
                           float* d_out, float* d_scores);
 
+// Срез 4: K8/V4. На (kv-голову, позицию) — int8-ключи и int4-значения с
+// отдельными scale; stride = 8 + head + (head+1)/2 байт.
+bool kv_store_q_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
+                     uint8_t* d_cache, uint32_t stride, const uint32_t* d_pos, uint32_t cap);
+bool attention_q_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head, uint32_t n_kv,
+                      uint32_t head, uint32_t stride, const uint32_t* d_pos, uint32_t cap,
+                      uint32_t ctx, const float* d_gate, float* d_out, float* d_scores);
+bool attention_q_batch_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head,
+                            uint32_t n_kv, uint32_t head, uint32_t stride, uint32_t pos0,
+                            uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
+                            float* d_out, float* d_scores);
+
 }  // namespace vela::rt

@@ -91,6 +91,16 @@ if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
     exit 1
   fi
   echo "OK: arena matches plain path on 4 tokens"
+
+  # Срез 4: K8/V4 не меняет top-1 на 128 токенах относительно f16 (гейт качества).
+  K128=$(seq -s, 0 127)
+  F16=$("$GPU" generate "$MODEL" --tokens "$K128" --max-new 8 2>/dev/null | awk '/^token /{print $2}')
+  KQ=$("$GPU" generate "$MODEL" --tokens "$K128" --max-new 8 --kv k8v4 2>/dev/null | awk '/^token /{print $2}')
+  if [ -z "$F16" ] || [ "$F16" != "$KQ" ]; then
+    echo "FAIL: k8v4 top-1 != f16 on 128 tokens"
+    exit 1
+  fi
+  echo "OK: k8v4 matches f16 on 128 tokens"
 fi
 
 echo "OK: rt session gpu"
