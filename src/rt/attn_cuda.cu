@@ -123,17 +123,23 @@ __global__ void split_qg_kernel(const float* qg, uint32_t n_head, uint32_t head,
     gate[idx] = qg[static_cast<size_t>(h) * 2 * head + head + i];
 }
 
+// blockIdx.y — номер запроса в чанке: один блок на (голова, запрос), поэтому 8 запросов
+// prefill идут одним запуском и занимают карту в 8 раз плотнее. token path зовёт его
+// с grid.y=1 и d_pos != nullptr; чанк передаёт pos0 и d_pos = nullptr.
 __global__ void attention_kernel(const float* q, const float* kc, const float* vc,
                                  uint32_t n_head, uint32_t n_kv, uint32_t head,
-                                 const uint32_t* d_pos, uint32_t cap, uint32_t ctx,
-                                 const float* gate, float* out, float* scores) {
+                                 const uint32_t* d_pos, uint32_t pos0, uint32_t cap,
+                                 uint32_t ctx, const float* gate, float* out, float* scores) {
     const uint32_t h = blockIdx.x;
-    const uint32_t pos = *d_pos;
+    const uint32_t qi = blockIdx.y;
+    const uint32_t pos = d_pos ? *d_pos : pos0 + qi;
     const uint32_t t = threadIdx.x;
     const uint32_t group = n_head / n_kv;
     const uint32_t kh = h / group;
-    const float* qh = q + static_cast<size_t>(h) * head;
-    float* sc = scores + static_cast<size_t>(h) * ctx;
+    const size_t tok = static_cast<size_t>(qi) * n_head * head;
+    const float* qh = q + tok + static_cast<size_t>(h) * head;
+    float* sc = scores + static_cast<size_t>(qi) * n_head * ctx +
+                static_cast<size_t>(h) * ctx;
     __shared__ float red[256];
 
     float lmax = -INFINITY;
@@ -168,8 +174,8 @@ __global__ void attention_kernel(const float* q, const float* kc, const float* v
         for (uint32_t j = 0; j <= pos; ++j) {
             acc += sc[j] * vc[(static_cast<size_t>(kh) * cap + j) * head + i];
         }
-        const float g = 1.0f / (1.0f + expf(-gate[static_cast<size_t>(h) * head + i]));
-        out[static_cast<size_t>(h) * head + i] = acc * (1.0f / sum) * g;
+        const float g = 1.0f / (1.0f + expf(-gate[tok + static_cast<size_t>(h) * head + i]));
+        out[tok + static_cast<size_t>(h) * head + i] = acc * (1.0f / sum) * g;
     }
 }
 
@@ -217,8 +223,22 @@ bool attention_cuda(const float* d_q, const float* d_kcache, const float* d_vcac
         n_kv == 0 || head == 0 || n_head % n_kv != 0 || head > 256) {
         return false;
     }
-    attention_kernel<<<n_head, 256, 0, rt_stream()>>>(d_q, d_kcache, d_vcache, n_head, n_kv, head,
-                                                      d_pos, cap, ctx, d_gate, d_out, d_scores);
+    attention_kernel<<<dim3(n_head, 1), 256, 0, rt_stream()>>>(
+        d_q, d_kcache, d_vcache, n_head, n_kv, head, d_pos, 0, cap, ctx, d_gate, d_out, d_scores);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool attention_batch_cuda(const float* d_q, const float* d_kcache, const float* d_vcache,
+                          uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
+                          uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
+                          float* d_out, float* d_scores) {
+    if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_scores || n_head == 0 ||
+        n_kv == 0 || head == 0 || n_q == 0 || n_head % n_kv != 0 || head > 256) {
+        return false;
+    }
+    attention_kernel<<<dim3(n_head, n_q), 256, 0, rt_stream()>>>(
+        d_q, d_kcache, d_vcache, n_head, n_kv, head, nullptr, pos0, cap, ctx, d_gate, d_out,
+        d_scores);
     return cudaGetLastError() == cudaSuccess;
 }
 

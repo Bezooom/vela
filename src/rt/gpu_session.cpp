@@ -180,6 +180,10 @@ struct Session {
     float* d_bet8 = nullptr;
     int8_t* d_aq8 = nullptr;
     float* d_ad8 = nullptr;
+    float* d_q8 = nullptr;
+    float* d_gate8 = nullptr;
+    float* d_obuf8 = nullptr;
+    float* d_scores8 = nullptr;
 
     std::vector<float> qg, qh, gate;
 
@@ -440,6 +444,10 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_bet8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_hv);
     s.d_aq8 = s.dev.alloc<int8_t>(static_cast<size_t>(kChunk) * s.act_pad);
     s.d_ad8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * (s.act_pad / 32));
+    s.d_q8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_heads);
+    s.d_gate8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_heads);
+    s.d_obuf8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_heads);
+    s.d_scores8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.n_head_max * ctx);
     if (!s.d_x || !s.d_out || !s.d_attn || !s.d_res || !s.d_linear || !s.d_post ||
         !s.d_qg || !s.d_kbuf || !s.d_vbuf || !s.d_qh || !s.d_gate || !s.d_obuf || !s.d_qkv ||
         !s.d_sil || !s.d_decay || !s.d_beta || !s.d_y || !s.d_z ||
@@ -449,7 +457,8 @@ bool alloc_state(Session& s, uint32_t ctx) {
         return false;
     }
     if (!s.d_x8 || !s.d_o8 || !s.d_p8 || !s.d_r8 || !s.d_s8 || !s.d_g8 || !s.d_u8 ||
-        !s.d_dn8 || !s.d_dec8 || !s.d_bet8 || !s.d_aq8 || !s.d_ad8) {
+        !s.d_dn8 || !s.d_dec8 || !s.d_bet8 || !s.d_aq8 || !s.d_ad8 || !s.d_q8 ||
+        !s.d_gate8 || !s.d_obuf8 || !s.d_scores8) {
         s.err = "chunk scratch allocation failed";
         return false;
     }
@@ -679,20 +688,27 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
         if (!set_pos(s, pos0 + t)) return false;
         float* qg = s.d_p8 + static_cast<uint64_t>(t) * L.q_out;
         float* kb = s.d_r8 + static_cast<uint64_t>(t) * L.kv_out;
-        if (!split_qgate_cuda(qg, L.n_head, L.head, s.d_qh, s.d_gate)) return false;
-        if (!rms_norm_heads_cuda(s.d_qh, L.n_head, L.head, L.qn, s.eps)) return false;
-        if (!rope_cuda(s.d_qh, L.n_head, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
+        float* qt = s.d_q8 + static_cast<uint64_t>(t) * heads;
+        float* gt = s.d_gate8 + static_cast<uint64_t>(t) * heads;
+        if (!split_qgate_cuda(qg, L.n_head, L.head, qt, gt)) return false;
+        if (!rms_norm_heads_cuda(qt, L.n_head, L.head, L.qn, s.eps)) return false;
+        if (!rope_cuda(qt, L.n_head, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
         if (!rms_norm_heads_cuda(kb, L.n_kv, L.head, L.kn, s.eps)) return false;
         if (!rope_cuda(kb, L.n_kv, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
         if (!kv_store_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv, L.head,
                            L.kc, L.vc, s.d_pos, s.context)) {
             return false;
         }
-        if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos, s.context,
-                            s.context, s.d_gate, s.d_obuf, s.d_scores)) {
+    }
+    // Один запуск на 8 запросов: KV уже записан, каждая пара (голова, запрос) - блок.
+    if (!attention_batch_cuda(s.d_q8, L.kc, L.vc, L.n_head, L.n_kv, L.head, pos0, n,
+                              s.context, s.context, s.d_gate8, s.d_obuf8, s.d_scores8)) {
+        return false;
+    }
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!fold_chunk(s, s.d_obuf8 + static_cast<uint64_t>(t) * heads, t, heads, L.so)) {
             return false;
         }
-        if (!fold_chunk(s, s.d_obuf, t, heads, L.so)) return false;
     }
     if (!matvec_ptq1_gemm8_cuda(L.wo_attn, heads, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
         return false;
