@@ -396,6 +396,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
             return false;
         }
         const uint64_t reserve = 1ull << 30;
+        const uint64_t headroom = 1ull << 30;  // запас до появления вытеснения (Срез 5)
         uint64_t demand = 0;
         for (const Layer& L : s.layers) {
             uint64_t need = 0;
@@ -412,19 +413,22 @@ bool alloc_state(Session& s, uint32_t ctx) {
             s.err = "arena: free VRAM below demand + 1 GiB reserve";
             return false;
         }
-        const uint64_t bytes =
-            (free_mem - reserve) & ~static_cast<uint64_t>(GpuArena::kPageBytes - 1);
+        // Пока нет вытеснения, пул не больше demand + 1 ГиБ: иначе арена вытесняет
+        // с карты Strata/Nemotron и падает, как только чужая память уже занята.
+        const uint64_t avail = free_mem - reserve;
+        const uint64_t want = demand + headroom;
+        uint64_t bytes = avail < want ? avail : want;
+        bytes &= ~static_cast<uint64_t>(GpuArena::kPageBytes - 1);
         s.arena = std::make_unique<GpuArena>();
         if (!s.arena->init(bytes)) {
             s.err = "arena: cudaMalloc failed";
             return false;
         }
         std::fprintf(stderr,
-                     "velart_gpu arena free_mib=%zu reserve_mib=1024 pages=%u arena_mib=%llu "
-                     "demand_mib=%llu\n",
-                     free_mem >> 20, s.arena->pages(),
-                     static_cast<unsigned long long>(s.arena->bytes() >> 20),
-                     static_cast<unsigned long long>(demand >> 20));
+                     "velart_gpu arena free_mib=%zu demand_mib=%llu reserve_mib=1024 "
+                     "arena_mib=%llu pages=%u\n",
+                     free_mem >> 20, static_cast<unsigned long long>(demand >> 20),
+                     static_cast<unsigned long long>(s.arena->bytes() >> 20), s.arena->pages());
         s.arena_ssm.assign(s.layers.size(), -1);
         s.arena_kv.assign(s.layers.size(), -1);
         s.arena_kv_pages.assign(s.layers.size(), 0);
