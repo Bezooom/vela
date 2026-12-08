@@ -168,6 +168,11 @@ target_include_directories(test_dequant PRIVATE src)
 target_compile_options(test_dequant PRIVATE -Wall -Wextra -Werror)
 add_test(NAME rt_dequant COMMAND test_dequant)
 
+add_executable(test_dequant_q4k tests/test_dequant_q4k.cpp)
+target_include_directories(test_dequant_q4k PRIVATE src)
+target_compile_options(test_dequant_q4k PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rt_dequant_q4k COMMAND test_dequant_q4k)
+
 add_test(NAME rt_cli COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_rt_cli.sh $<TARGET_FILE:velart>)
 
 add_executable(test_gguf_rt tests/test_gguf_rt.cpp)

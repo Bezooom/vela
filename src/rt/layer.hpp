@@ -16,7 +16,8 @@ int layers_forward(const char* path, const std::vector<int>& tokens, int last_la
 // Слои 0..last_layer, затем output_norm и output.weight: суммы, 6 значений и top-5 логитов.
 // last_layer < 0 — весь стек. use_arena — состояние SSM-слоёв в страницах арены.
 int logits_forward(const char* path, const std::vector<int>& tokens, int last_layer,
-                   bool use_arena = false);
+                   bool use_arena = false, const char* dump_logits = nullptr,
+                   const char* dump_hidden = nullptr);
 
 // M4a: генерация токенов на host-forward. Префикс пересчитывается на каждом шаге
 // (O(n^2)), поэтому это семантика сэмплера и стриминга, не продуктовая скорость.

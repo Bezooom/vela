@@ -22,6 +22,7 @@
 | `Hint` не ждёт диск | PASS | `hint_latency`: ответ 0,2 мс, следующий `Alloc` 0,2 мс, промах 101,2 мс |
 | Свой io_uring и `O_DIRECT` | PASS | `ctest` uring, uring_shard; чтение 4 МиБ с `O_DIRECT` |
 | GGUF Bonsai и деквант PTQ1_0 | PASS | `velart gguf-inspect`: 851 тензор, payload совпал; `gguf-verify` на 8192 блоках; хост и GPU бит-в-бит (2026-12-05: `rt_ptq1_gpu` в составе 43/43) |
+| GGUF K-quant деквант (Q4_K/Q6_K, host) | PASS | `ctest rt_dequant_q4k`: maxdiff 0 / 0 против numpy-золота по формулам ggml-quants.c; host-сьют 27/27 (2026-12-08) |
 | Hadamard 1024 и знаки | PASS | `embd_parity`: узлы `GET_ROWS`, `MUL_MAT(H)`, `MUL(signs)` совпали с Prism |
 | Forward слоя 0 (Gated DeltaNet) | PASS | `layer0_parity.sh`: все узлы в бюджете, `l_out-0` 0,04 при L1 1068 |
 | Forward attention-слоёв | PASS | слои 3 и 7, 1/2/6 токенов; суммы в бюджете, значения – по полосе `1% + max(0.02, 2·|cpu−gpu|)` |

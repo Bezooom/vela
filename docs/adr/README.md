@@ -22,5 +22,7 @@
 | [0016](0016-encoder-adapter.md) | Accepted | Карта тензоров GGUF → страницы 4 МиБ, CLI `map` |
 | [0017](0017-fill-address.md) | Accepted | `Fill` пишет в `pages_[id].dev_addr`; `Sum` доказывает байты, адрес на провод не идёт |
 | [0018](0018-hint.md) | Accepted | `Hint`: чтение кольцом io_uring, ответ сразу, без потока демона |
+| [0019](0019-gguf-kquant-dequant.md) | Accepted |
+| [0020](0020-cpu-only-target.md) | Accepted | Целевое железо всегда CPU-only: путь Qwen3 в Vela host-only, GPU-срезы отложены | GGUF K-quant деквант Q4_K/Q6_K в хост-слое; в Q6_K `d` в хвосте блока; золото — реальные тензоры через пакет `gguf` |
 
 Контракт, который код обязан повторить: [../contract.md](../contract.md).

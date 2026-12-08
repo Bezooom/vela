@@ -19,8 +19,10 @@ bool parse_hadamard(const GgufFile& g, HadamardMeta& out, std::string& err) {
     out = HadamardMeta{};
     const GgufKv* bs = g.find_kv("prism.hadamard.block_size");
     if (!bs || bs->kind != GgufKv::Kind::Int) {
-        err = "no prism.hadamard.block_size";
-        return false;
+        // Нет prism.hadamard.* — обычный GGUF (например Qwen3): Hadamard
+        // выключен, fold/unfold становятся no-op через signs_for
+        out = HadamardMeta{};
+        return true;
     }
     const uint64_t block = bs->u;
     if (block < 2 || (block & (block - 1)) != 0 || block > (1u << 16)) {

@@ -13,6 +13,7 @@
 #include <rt/gdn.hpp>
 #include <rt/gguf.hpp>
 #include <rt/hadamard.hpp>
+#include <rt/gguf_dequant.hpp>
 #include <rt/ptq1.hpp>
 
 #include <algorithm>
@@ -169,6 +170,27 @@ void apply_rope(float* x, uint32_t n_rot, uint32_t pos, float base) {
     }
 }
 
+const GgufTensor* need_any(const GgufFile& g, const std::string& name,
+                           const std::vector<uint32_t>& types, uint32_t dims,
+                           std::string& err) {
+    const GgufTensor* t = g.find(name);
+    if (!t) {
+        err = "no tensor " + name;
+        return nullptr;
+    }
+    bool ok = false;
+    for (uint32_t ty : types) ok = ok || t->type == ty;
+    if (!ok) {
+        err = "wrong type for " + name;
+        return nullptr;
+    }
+    if (t->dims.size() != dims) {
+        err = "wrong rank for " + name;
+        return nullptr;
+    }
+    return t;
+}
+
 const GgufTensor* need(const GgufFile& g, const std::string& name, uint32_t type, uint32_t dims,
                        std::string& err) {
     const GgufTensor* t = g.find(name);
@@ -198,11 +220,28 @@ struct FfnBuf {
     std::vector<float> norm_r, attn_post, fold, gate, up, sw, down;
 };
 
+// Проекционная matvec: PTQ1_0 идёт k8-квантованной активацией (путь движка),
+// K-кванты (Q4_K/Q6_K) — host-матвектором по непрерывным ne0-рядам.
+void proj_matvec(const GgufFile& g, const GgufTensor& w, uint32_t in, uint32_t out,
+                 const float* a, float* y, std::vector<float>& row, std::vector<int8_t>& aq,
+                 std::vector<float>& ad) {
+    if (w.type == 143) {
+        matvec_q8(g, w, in, out, a, y, row, aq, ad);
+        return;
+    }
+    for (uint32_t o = 0; o < out; ++o) matvec_row(w.type, g.data(w), in, o, a, y + o);
+}
+
 void ffn_block(const GgufFile& g, const HadamardMeta& hm, int il, float eps, uint32_t hidden,
                uint32_t ffn, const float* res, float* lout, FfnBuf& b, std::vector<float>& row,
                std::vector<int8_t>& aq, std::vector<float>& ad, Acc* acc, size_t token) {
     const float r2 = rms_scale(res, hidden, eps);
     const GgufTensor* pn = g.find(tensor_name(il, "post_attention_norm.weight"));
+    if (!pn) pn = g.find(tensor_name(il, "ffn_norm.weight"));  // Qwen3: ffn_norm
+    if (!pn) {
+        std::fprintf(stderr, "velart: layer %d: post-attention norm missing\n", il);
+        return;
+    }
     const float* pnw = reinterpret_cast<const float*>(g.data(*pn));
     for (uint32_t i = 0; i < hidden; ++i) {
         b.norm_r[i] = res[i] * r2;
@@ -210,15 +249,15 @@ void ffn_block(const GgufFile& g, const HadamardMeta& hm, int il, float eps, uin
     }
     b.fold = b.attn_post;
     hadamard_fold(b.fold.data(), hidden, hm);
-    matvec_q8(g, *g.find(tensor_name(il, "ffn_gate.weight")), hidden, ffn, b.fold.data(),
-              b.gate.data(), row, aq, ad);
-    matvec_q8(g, *g.find(tensor_name(il, "ffn_up.weight")), hidden, ffn, b.fold.data(),
-              b.up.data(), row, aq, ad);
+    proj_matvec(g, *g.find(tensor_name(il, "ffn_gate.weight")), hidden, ffn, b.fold.data(),
+                b.gate.data(), row, aq, ad);
+    proj_matvec(g, *g.find(tensor_name(il, "ffn_up.weight")), hidden, ffn, b.fold.data(),
+                b.up.data(), row, aq, ad);
     for (uint32_t i = 0; i < ffn; ++i) b.sw[i] = b.gate[i] * sigmoid(b.gate[i]) * b.up[i];
     b.fold.assign(b.sw.begin(), b.sw.end());
     hadamard_fold(b.fold.data(), ffn, hm);
-    matvec_q8(g, *g.find(tensor_name(il, "ffn_down.weight")), ffn, hidden, b.fold.data(),
-              b.down.data(), row, aq, ad);
+    proj_matvec(g, *g.find(tensor_name(il, "ffn_down.weight")), ffn, hidden, b.fold.data(),
+                b.down.data(), row, aq, ad);
     for (uint32_t i = 0; i < hidden; ++i) lout[i] = res[i] + b.down[i];
 
     if (acc) {
@@ -235,18 +274,32 @@ void ffn_block(const GgufFile& g, const HadamardMeta& hm, int il, float eps, uin
 struct ModelDims {
     uint32_t hidden = 0;
     uint32_t vocab = 0;
-    uint32_t n_layer = 64;
+    uint32_t n_layer = 0;  // 0 — скан blk.N.* как фолбэк
     float eps = 1e-6f;
 };
 
 bool open_model(const char* path, GgufFile& g, HadamardMeta& hm, ModelDims& d, std::string& err) {
     if (!g.open(path, err)) return false;
     if (!parse_hadamard(g, hm, err)) return false;
-    const GgufTensor* emb = need(g, "token_embd.weight", 143, 2, err);
+    const GgufTensor* emb = need_any(g, "token_embd.weight", {143, 0, 1, 12, 14}, 2, err);
     if (!emb) return false;
+    // token_embd у обоих форматов: [hidden, vocab]
     d.hidden = static_cast<uint32_t>(emb->dims[0]);
     d.vocab = static_cast<uint32_t>(emb->dims[1]);
     if (const GgufKv* e = g.find_kv("qwen35.block_count")) d.n_layer = static_cast<uint32_t>(e->u);
+    if (const GgufKv* e = g.find_kv("qwen3.block_count")) d.n_layer = static_cast<uint32_t>(e->u);
+    if (!d.n_layer) {
+        for (uint32_t l = 0;; ++l) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "blk.%d.", l);
+            if (!g.find(std::string(buf) + "attn_q.weight")) break;
+            d.n_layer = l + 1;
+        }
+    }
+    if (!d.n_layer) {
+        err = "no layer count (no block_count kv, no blk.N tensors)";
+        return false;
+    }
     if (const GgufKv* e = g.find_kv("qwen35.attention.layer_norm_rms_epsilon")) {
         if (e->kind == GgufKv::Kind::Float) d.eps = static_cast<float>(e->f);
     }
@@ -382,7 +435,15 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
             return 1;
         }
         float* x = xs.data() + t * hidden;
-        ptq1_dequant(g.data(*emb) + static_cast<uint64_t>(token) * emb_row, hidden / kPtq1Group, x);
+        if (emb->type == 143) {
+            ptq1_dequant(g.data(*emb) + static_cast<uint64_t>(token) * emb_row,
+                         hidden / kPtq1Group, x);
+        } else {
+            // ne0 (hidden) контигуален: токен-вектор = непрерывный прогон
+            for (uint32_t off = 0; off < hidden; off += 256) {
+                dequant_row_segment(emb->type, g.data(*emb), hidden, token, off, x + off);
+            }
+        }
         hadamard_unfold(x, hidden, hm);
     }
 
@@ -614,13 +675,13 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
 
         // Full attention: fused QG 5120->12288 (256 q + 256 gate на голову), K/V 5120->1024.
         const GgufTensor* an = need(g, tensor_name(il, "attn_norm.weight"), 0, 1, err);
-        const GgufTensor* wq = need(g, tensor_name(il, "attn_q.weight"), 143, 2, err);
-        const GgufTensor* wk = need(g, tensor_name(il, "attn_k.weight"), 143, 2, err);
-        const GgufTensor* wv = need(g, tensor_name(il, "attn_v.weight"), 143, 2, err);
+        const GgufTensor* wq = need_any(g, tensor_name(il, "attn_q.weight"), {143, 12, 14}, 2, err);
+        const GgufTensor* wk = need_any(g, tensor_name(il, "attn_k.weight"), {143, 12, 14}, 2, err);
+        const GgufTensor* wv = need_any(g, tensor_name(il, "attn_v.weight"), {143, 12, 14}, 2, err);
         const GgufTensor* qn = need(g, tensor_name(il, "attn_q_norm.weight"), 0, 1, err);
         const GgufTensor* kn = need(g, tensor_name(il, "attn_k_norm.weight"), 0, 1, err);
-        const GgufTensor* wo = need(g, tensor_name(il, "attn_output.weight"), 143, 2, err);
-        const GgufTensor* fg = need(g, tensor_name(il, "ffn_gate.weight"), 143, 2, err);
+        const GgufTensor* wo = need_any(g, tensor_name(il, "attn_output.weight"), {143, 12, 14}, 2, err);
+        const GgufTensor* fg = need_any(g, tensor_name(il, "ffn_gate.weight"), {143, 12, 14}, 2, err);
         if (!an || !wq || !wk || !wv || !qn || !kn || !wo || !fg) {
             std::fprintf(stderr, "velart: layer %d: %s\n", il, err.c_str());
             return 1;
@@ -629,27 +690,45 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
         const uint32_t q_out = static_cast<uint32_t>(wq->dims[1]);
         const uint32_t kv_out = static_cast<uint32_t>(wk->dims[1]);
         const uint32_t ffn = static_cast<uint32_t>(fg->dims[1]);
-        if (q_out % (2 * head) != 0 || kv_out % head != 0) {
-            std::fprintf(stderr, "velart: layer %d: bad head split\n", il);
-            return 1;
-        }
-        const uint32_t n_head = q_out / (2 * head);
+        // Qwen3 (plain): полный head, гейта нет; Qwen3.5: fused [q][gate] на голову.
+        const bool fused_qg = g.find_kv("qwen3.attention.head_count") == nullptr;
         const uint32_t n_kv = kv_out / head;
+        uint32_t n_head = 0;
+        if (fused_qg) {
+            if (q_out % (2 * head) != 0 || kv_out % head != 0) {
+                std::fprintf(stderr, "velart: layer %d: bad head split\n", il);
+                return 1;
+            }
+            n_head = q_out / (2 * head);
+        } else {
+            n_head = static_cast<uint32_t>(g.find_kv("qwen3.attention.head_count")->u);
+            if (q_out != n_head * head || kv_out % head != 0) {
+                std::fprintf(stderr, "velart: layer %d: bad head split\n", il);
+                return 1;
+            }
+        }
         if (n_head % n_kv != 0) {
             std::fprintf(stderr, "velart: layer %d: n_head %u not divisible by n_kv %u\n", il, n_head,
                          n_kv);
             return 1;
         }
         uint32_t n_rot = 64;
-        if (const GgufKv* e = g.find_kv("qwen35.rope.dimension_count"))
+        float rope_base = 1e7f;
+        if (!fused_qg) {
+            n_rot = head;  // полный head, без частичного RoPE
+            if (const GgufKv* e = g.find_kv("qwen3.rope.dimension_count"))
+                n_rot = static_cast<uint32_t>(e->u);
+            if (const GgufKv* e = g.find_kv("qwen3.rope.freq_base"))
+                rope_base = static_cast<float>(e->f);
+        } else if (const GgufKv* e = g.find_kv("qwen35.rope.dimension_count")) {
             n_rot = static_cast<uint32_t>(e->u);
-        else if (const GgufKv* e = g.find_kv("qwen35.rope.dimension_sections")) {
+        } else if (const GgufKv* e = g.find_kv("qwen35.rope.dimension_sections")) {
             uint32_t sum = 0;
             for (uint64_t v : e->ints) sum += static_cast<uint32_t>(v);
             if (sum > 0) n_rot = sum;
+        } else if (const GgufKv* e = g.find_kv("qwen35.rope.freq_base")) {
+            rope_base = static_cast<float>(e->f);
         }
-        float rope_base = 1e7f;
-        if (const GgufKv* e = g.find_kv("qwen35.rope.freq_base")) rope_base = static_cast<float>(e->f);
         if (n_rot > head) n_rot = head;
         if (verbose)
             std::printf("layer %d attn heads %u kv %u head %u n_rot %u base %.0e\n", il, n_head,
@@ -761,24 +840,30 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
             a = attn;
             hadamard_fold(a.data(), hidden, hm);
 
-            matvec_q8(g, *wq, hidden, q_out, a.data(), qg.data(), row, aq, ad);
-            matvec_q8(g, *wk, hidden, kv_out, a.data(), kbuf.data(), row, aq, ad);
-            matvec_q8(g, *wv, hidden, kv_out, a.data(), vbuf.data(), row, aq, ad);
+            proj_matvec(g, *wq, hidden, q_out, a.data(), qg.data(), row, aq, ad);
+            proj_matvec(g, *wk, hidden, kv_out, a.data(), kbuf.data(), row, aq, ad);
+            proj_matvec(g, *wv, hidden, kv_out, a.data(), vbuf.data(), row, aq, ad);
             add(node_name("qg", il), qg.data(), q_out, t);
             add(node_name("k_proj", il), kbuf.data(), kv_out, t);
             add(node_name("v_proj", il), vbuf.data(), kv_out, t);
 
-            // q и гейт чередуются по головам: [q 256][gate 256] на голову.
-            for (uint32_t h = 0; h < n_head; ++h) {
-                std::memcpy(qh.data() + static_cast<size_t>(h) * head,
-                            qg.data() + static_cast<size_t>(h) * 2 * head, head * sizeof(float));
+            if (fused_qg) {
+                // q и гейт чередуются по головам: [q 256][gate 256] на голову.
+                for (uint32_t h = 0; h < n_head; ++h) {
+                    std::memcpy(qh.data() + static_cast<size_t>(h) * head,
+                                qg.data() + static_cast<size_t>(h) * 2 * head,
+                                head * sizeof(float));
+                }
+            } else {
+                std::memcpy(qh.data(), qg.data(),
+                            static_cast<size_t>(n_head) * head * sizeof(float));
             }
             for (uint32_t h = 0; h < n_head; ++h) {
                 float* p = qh.data() + static_cast<size_t>(h) * head;
                 const float r = rms_scale(p, head, eps);
                 for (uint32_t i = 0; i < head; ++i) p[i] *= r * qnw[i];
             }
-            add(node_name("q_normed", il), qh.data(), q_out / 2, t);
+            add(node_name("q_normed", il), qh.data(), static_cast<size_t>(n_head) * head, t);
             for (uint32_t h = 0; h < n_kv; ++h) {
                 float* p = kbuf.data() + static_cast<size_t>(h) * head;
                 const float r = rms_scale(p, head, eps);
@@ -792,7 +877,7 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
             for (uint32_t h = 0; h < n_kv; ++h)
                 apply_rope(kbuf.data() + static_cast<size_t>(h) * head, n_rot,
                            static_cast<uint32_t>(p), rope_base);
-            add(node_name("q_rope", il), qh.data(), q_out / 2, t);
+            add(node_name("q_rope", il), qh.data(), static_cast<size_t>(n_head) * head, t);
             add(node_name("k_rope", il), kbuf.data(), kv_out, t);
 
             // KV-кэш движка f16: паритет считает по округлённым k/v.
@@ -810,13 +895,12 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
                 const uint32_t kh = h / group;
                 const float* qp = qh.data() + static_cast<size_t>(h) * head;
                 float maxs = -INFINITY;
-                // Ядро flash-attention движка берёт q и k в f16 (классический путь CUDA и CPU),
-                // v — из f16-кэша. Это свойство их ядра, а не модели: без округления q
-                // суммы расходятся на 0.1% (проверено, layer 7).
+                // Оракул llama.cpp: Q — f32, k/v — f16-кэш. Округление q в счёте
+                // давало дрейф ~0.4 в logprob-хвосте (срез 2b), убрано.
                 for (size_t j = 0; j <= p; ++j) {
                     const float* kp = kv_ptr(kh, j, false);
                     float s = 0.0f;
-                    for (uint32_t i = 0; i < head; ++i) s += round_f16(qp[i]) * kp[i];
+                    for (uint32_t i = 0; i < head; ++i) s += qp[i] * kp[i];
                     s *= scale;
                     scores[j] = s;
                     maxs = std::max(maxs, s);
@@ -836,17 +920,19 @@ static int stack_forward(GgufFile& g, const HadamardMeta& hm, const ModelDims& d
             }
             add(node_name("attn_pregate", il), obuf.data(), static_cast<size_t>(n_head) * head, t);
 
-            // Гейт выхода — sigmoid (в SSM-слоях SiLU).
-            for (uint32_t h = 0; h < n_head; ++h) {
-                float* op = obuf.data() + static_cast<size_t>(h) * head;
-                const float* gp = qg.data() + static_cast<size_t>(h) * 2 * head + head;
-                for (uint32_t i = 0; i < head; ++i) op[i] *= sigmoid(gp[i]);
+            // Гейт выхода — sigmoid (в SSM-слоях SiLU); у Qwen3 гейта нет.
+            if (fused_qg) {
+                for (uint32_t h = 0; h < n_head; ++h) {
+                    float* op = obuf.data() + static_cast<size_t>(h) * head;
+                    const float* gp = qg.data() + static_cast<size_t>(h) * 2 * head + head;
+                    for (uint32_t i = 0; i < head; ++i) op[i] *= sigmoid(gp[i]);
+                }
             }
             add(node_name("attn_gated", il), obuf.data(), static_cast<size_t>(n_head) * head, t);
 
             hadamard_fold(obuf.data(), n_head * head, hm);
             std::vector<float> lin(hidden);
-            matvec_q8(g, *wo, n_head * head, hidden, obuf.data(), lin.data(), row, aq, ad);
+            proj_matvec(g, *wo, n_head * head, hidden, obuf.data(), lin.data(), row, aq, ad);
             for (uint32_t i = 0; i < hidden; ++i) res[i] = x[i] + lin[i];
             add(node_name("attn_output", il), lin.data(), hidden, t);
 
@@ -896,7 +982,8 @@ static bool head_logits(GgufFile& g, const HadamardMeta& hm, const ModelDims& d,
                         const std::vector<float>& xs, size_t t, std::vector<float>& logits,
                         std::vector<float>* norm_out, std::string& err) {
     const GgufTensor* on = need(g, "output_norm.weight", 0, 1, err);
-    const GgufTensor* ow = need(g, "output.weight", 143, 2, err);
+    const GgufTensor* ow = need_any(g, "output.weight", {143, 12, 14}, 2, err);
+    if (!ow) ow = need_any(g, "token_embd.weight", {143, 12, 14}, 2, err);  // tied head
     if (!on || !ow) return false;
     const uint32_t vocab = static_cast<uint32_t>(ow->dims[1]);
     if (vocab != d.vocab || static_cast<uint32_t>(ow->dims[0]) != d.hidden) {
@@ -914,12 +1001,12 @@ static bool head_logits(GgufFile& g, const HadamardMeta& hm, const ModelDims& d,
     logits.assign(vocab, 0.0f);
     std::vector<float> row, ad;
     std::vector<int8_t> aq;
-    matvec_q8(g, *ow, d.hidden, vocab, a.data(), logits.data(), row, aq, ad);
+    proj_matvec(g, *ow, d.hidden, vocab, a.data(), logits.data(), row, aq, ad);
     return true;
 }
 
 int logits_forward(const char* path, const std::vector<int>& tokens, int last_layer,
-                   bool use_arena) {
+                   bool use_arena, const char* dump_logits, const char* dump_hidden) {
     GgufFile g;
     HadamardMeta hm;
     ModelDims d;
@@ -930,6 +1017,16 @@ int logits_forward(const char* path, const std::vector<int>& tokens, int last_la
     }
     std::vector<float> xs;
     if (stack_forward(g, hm, d, tokens, last_layer, xs, nullptr, use_arena, true, nullptr) != 0) return 1;
+    if (dump_hidden) {
+        if (std::FILE* f = std::fopen(dump_hidden, "wb")) {
+            const float* last = xs.data() + (tokens.size() - 1) * d.hidden;
+            std::fwrite(last, sizeof(float), d.hidden, f);
+            std::fclose(f);
+        } else {
+            std::fprintf(stderr, "velart: cannot write %s\n", dump_hidden);
+            return 1;
+        }
+    }
 
     const GgufKv* tk = g.find_kv("tokenizer.ggml.tokens");
     std::vector<float> logits;
@@ -941,6 +1038,15 @@ int logits_forward(const char* path, const std::vector<int>& tokens, int last_la
             return 1;
         }
         const uint32_t vocab = static_cast<uint32_t>(logits.size());
+        if (dump_logits && t + 1 == tokens.size()) {
+            if (std::FILE* f = std::fopen(dump_logits, "wb")) {
+                std::fwrite(logits.data(), sizeof(float), vocab, f);
+                std::fclose(f);
+            } else {
+                std::fprintf(stderr, "velart: cannot write %s\n", dump_logits);
+                return 1;
+            }
+        }
         double ns = 0.0, na = 0.0;
         for (uint32_t i = 0; i < d.hidden; ++i) {
             ns += norm[i];
@@ -1043,6 +1149,20 @@ int generate_forward(const char* path, const GenerateParams& p, std::FILE* out) 
         e && e->kind == GgufKv::Kind::Int) {
         eos = static_cast<int>(e->u);
     }
+    // Стоп-множество: eos плюс control-токены, закрывающие ответ
+    std::vector<int> stop_ids;
+    if (eos >= 0) stop_ids.push_back(eos);
+    if (tk) {
+        for (const char* name : {"<|im_end|>", "<|endoftext|>"}) {
+            for (size_t i = 0; i < tk->strs.size(); ++i) {
+                if (tk->strs[i] == name) {
+                    stop_ids.push_back(static_cast<int>(i));
+                    break;
+                }
+            }
+        }
+    }
+    stop_ids.erase(std::unique(stop_ids.begin(), stop_ids.end()), stop_ids.end());
     Session session;
     session.max_ctx = p.prompt.size() + static_cast<size_t>(p.max_new) + 1;
     std::vector<int> tokens = p.prompt;
@@ -1060,7 +1180,9 @@ int generate_forward(const char* path, const GenerateParams& p, std::FILE* out) 
         if (tk && id < tk->strs.size()) text = tk->strs[id];
         std::fprintf(out, "token %u \"%s\"\n", id, text.c_str());
         std::fflush(out);
-        if (eos >= 0 && static_cast<int>(id) == eos) break;
+        if (std::find(stop_ids.begin(), stop_ids.end(), static_cast<int>(id))
+            != stop_ids.end())
+            break;
         tokens.assign(1, static_cast<int>(id));
         if (stack_forward(g, hm, d, tokens, p.last_layer, xs, nullptr, false, false, &session) != 0)
             return 1;

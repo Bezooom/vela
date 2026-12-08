@@ -139,6 +139,7 @@ MXFP8 слой 20 даёт 0,140625 / 0,375.
 | S2. safetensors + NVFP4/MXFP8 | `src/rt/safetensors.*`, `src/rt/dequant.hpp`, `velart inspect/verify` | `ctest -R 'rt_json\|rt_st\|rt_dequant\|rt_cli'` | 0 |
 | S3. CUDA PTQ1_0 | `src/rt/ptq1.cu`, паритет с хостом бит-в-бит | `ctest -R rt_ptq1_gpu` | 0 |
 | S4. Hadamard + знаки | `src/rt/hadamard.*`, `src/rt/fwht.cu`; FWHT 1024, знаки по ширине, fold/unfold | `ctest -R 'rt_hadamard\|rt_hadamard_gpu'` | 0 |
+| S6. GGUF K-quant деквант | `src/rt/gguf_dequant.hpp`, `tests/test_dequant_q4k.cpp`, золото через `scripts/vela_dequant_golden.py` (NeuroControl) | `ctest -R rt_dequant_q4k` с `VELA_GGUF_GOLDEN` | 0 |
 | S5. Forward Bonsai | qwen35: 64 слоя (48 Gated DeltaNet + 16 attention) и голова `output_norm`+`output.weight`, `velart logits` | суммы узлов и логитов ≤ 2% от max(\|Σ\|,L1), значения – `1% + max(0.02, 2·\|cpu−gpu\|)`; 1e-3 на значение против ядер движка недостижим (раздел головы) | 0 |
 | S6. KV-арена | страницы KV/SSM на агента, откат реплеем входов вместо снимков состояния, вытеснение | `ctest -R kv_arena`, TSan 0 | 0 |
 | S7. Inkling | CUDA NVFP4/MXFP8, forward 24 слоёв, loop 6–17 ×3 | паритет логитов с эталоном | 0 |

@@ -2,6 +2,7 @@
 #include <rt/dequant.hpp>
 #include <rt/gguf.hpp>
 #include <rt/hadamard.hpp>
+#include <rt/gguf_dequant.hpp>
 #include <rt/layer.hpp>
 #include <rt/ptq1.hpp>
 #include <rt/safetensors.hpp>
@@ -514,10 +515,12 @@ int cmd_embd(const char* path, int token, const char* out_path) {
         return 1;
     }
     const GgufTensor* t = g.find("token_embd.weight");
-    if (!t || t->type != 143 || t->dims.size() != 2) {
-        std::fprintf(stderr, "velart: token_embd.weight is not PTQ1_0 [hidden, vocab]\n");
+    if (!t || t->dims.size() != 2 || (t->type != 143 && !type_supported(t->type))) {
+        std::fprintf(stderr, "velart: token_embd.weight is not PTQ1_0/Q4_K/Q6_K [rows, cols]\n");
         return 1;
     }
+    const bool ptq1 = t->type == 143;
+    // token_embd у обоих форматов: [hidden, vocab]
     const uint32_t hidden = static_cast<uint32_t>(t->dims[0]);
     const uint64_t vocab = t->dims[1];
     if (token < 0 || static_cast<uint64_t>(token) >= vocab) {
@@ -530,27 +533,34 @@ int cmd_embd(const char* path, int token, const char* out_path) {
         return 1;
     }
     const std::vector<float>* signs = m.signs_for(hidden);
-    if (!signs) {
-        std::fprintf(stderr, "velart: no sign vector for width %u\n", hidden);
-        return 1;
-    }
-    const uint64_t row_bytes = static_cast<uint64_t>(hidden) / kPtq1Group * kPtq1BlockBytes;
     std::vector<float> z(hidden), hz(hidden), hs(hidden);
-    ptq1_dequant(g.data(*t) + static_cast<uint64_t>(token) * row_bytes, hidden / kPtq1Group, z.data());
+    if (ptq1) {
+        const uint64_t row_bytes = static_cast<uint64_t>(hidden) / kPtq1Group * kPtq1BlockBytes;
+        ptq1_dequant(g.data(*t) + static_cast<uint64_t>(token) * row_bytes,
+                     hidden / kPtq1Group, z.data());
+    } else {
+        for (uint32_t off = 0; off < hidden; off += 256) {
+            dequant_row_segment(t->type, g.data(*t), hidden, token, off, z.data() + off);
+        }
+    }
     hz = z;
-    fwht_blocks_inplace(hz.data(), hidden, m.block_size);
-    hs = hz;
-    for (uint32_t i = 0; i < hidden; ++i) hs[i] *= (*signs)[i];
+    hs = z;
+    if (signs && m.block_size) {
+        fwht_blocks_inplace(hz.data(), hidden, m.block_size);
+        hs = hz;
+        for (uint32_t i = 0; i < hidden; ++i) hs[i] *= (*signs)[i];
+    }
 
     auto flat = [&](const char* name, const std::vector<float>& v) {
         std::printf("%s flat %.4f %.4f %.4f %.4f %.4f %.4f\n", name, v[0], v[1], v[2], v[hidden - 3],
                     v[hidden - 2], v[hidden - 1]);
     };
     auto blocks = [&](const char* name, const std::vector<float>& v) {
-        const uint32_t b = m.block_size;
+        // Hadamard выключен (обычный GGUF): одна «блок-полоса» на всю ширину
+        const uint32_t b = m.block_size ? m.block_size : hidden;
         for (uint32_t off = 0, i = 0; off + b <= hidden; off += b, ++i) {
             std::printf("%s b%u %.4f %.4f %.4f %.4f %.4f %.4f\n", name, i, v[off], v[off + 1],
-                        v[off + 2], v[off + b - 3], v[off + b - 2], v[off + b - 1]);
+                        v[off + 2], v[off + 3], v[off + 4], v[off + 5]);
         }
     };
     auto sums = [&](const char* name, const std::vector<float>& v) {
@@ -605,6 +615,8 @@ int main(int argc, char** argv) {
         const char* file = nullptr;
         int last = want_logits ? -1 : 0;  // logits по умолчанию — весь стек
         bool use_arena = false;
+        const char* dump = nullptr;
+        const char* dump_hidden = nullptr;
         std::vector<int> tokens;
         for (int k = 2; k < argc; ++k) {
             const std::string f = argv[k];
@@ -624,6 +636,10 @@ int main(int argc, char** argv) {
                 }
             } else if (f == "--arena") {
                 use_arena = true;
+            } else if (f == "--dump-logits" && k + 1 < argc) {
+                dump = argv[++k];
+            } else if (f == "--dump-hidden" && k + 1 < argc) {
+                dump_hidden = argv[++k];
             } else if (!file) {
                 file = argv[k];
             } else {
@@ -635,7 +651,7 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
-        return want_logits ? logits_forward(file, tokens, last, use_arena)
+        return want_logits ? logits_forward(file, tokens, last, use_arena, dump, dump_hidden)
                            : layers_forward(file, tokens, last, use_arena);
     }
     if (cmd == "generate") {
