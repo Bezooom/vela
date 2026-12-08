@@ -140,7 +140,7 @@ __global__ void matvec_ptq1_dp4a_kernel(const uint8_t* blocks, uint32_t cols, ui
         int32_t p[4] = {0, 0, 0, 0};
         uint32_t bw[4][4];
         for (uint32_t i = 0; i < 4; ++i) {
-            const uint32_t x = w[i];
+            const uint32_t x = __ldg(&w[i]);
             bw[i][0] = x & 0xFF;
             bw[i][1] = (x >> 8) & 0xFF;
             bw[i][2] = (x >> 16) & 0xFF;
@@ -200,12 +200,13 @@ __global__ void matvec_ptq1_dp4a_kernel(const uint8_t* blocks, uint32_t cols, ui
 // Чанк из N токенов (N = 1, 2, 4, 8): блок PTQ1 декодируется один раз и переиспользуется
 // во всех N dp4a; порядок сложения тот же, что у split4, поэтому результат с ним совпадает.
 // Раскладка: aq/ad token-major (aq + t*cols, ad + t*cols/32), out + t*rows.
-template <uint32_t N>
-__global__ void matvec_ptq1_gemm_kernel(const uint8_t* blocks, uint32_t cols, uint32_t rows,
-                                        const int8_t* aq, const float* ad, float* out) {
+template <uint32_t N, uint32_t RB = 32>
+__global__ void matvec_ptq1_gemm_kernel(const uint8_t* __restrict__ blocks, uint32_t cols,
+                                        uint32_t rows, const int8_t* __restrict__ aq,
+                                        const float* __restrict__ ad, float* __restrict__ out) {
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 3u;
-    const uint32_t r = blockIdx.x * 32u + (tid >> 2);
+    const uint32_t r = blockIdx.x * RB + (tid >> 2);
     const uint32_t nblk = cols / kPtq1Group;
     const uint32_t ng = cols / 32u;
     const bool active = r < rows;
@@ -252,7 +253,7 @@ __global__ void matvec_ptq1_gemm_kernel(const uint8_t* blocks, uint32_t cols, ui
         int32_t p[N][4] = {};
         uint32_t bw[4][4];
         for (uint32_t i = 0; i < 4; ++i) {
-            const uint32_t x = w[i];
+            const uint32_t x = __ldg(&w[i]);
             bw[i][0] = x & 0xFF;
             bw[i][1] = (x >> 8) & 0xFF;
             bw[i][2] = (x >> 16) & 0xFF;
@@ -316,7 +317,7 @@ __global__ void matvec_ptq1_gemm_kernel(const uint8_t* blocks, uint32_t cols, ui
         }
         __syncthreads();
     }
-    __shared__ float sm[32][4][N];
+    __shared__ float sm[RB][4][N];
     for (uint32_t t = 0; t < N; ++t) sm[threadIdx.x >> 2][lane][t] = acc[t];
     __syncthreads();
     if (active && lane == 0) {
@@ -387,6 +388,7 @@ bool matvec_ptq1_gemm8_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t row
     return cudaGetLastError() == cudaSuccess;
 }
 
+
 bool matvec_ptq1_gemm_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
                            const int8_t* d_aq, const float* d_ad, float* d_out, uint32_t n) {
     if (!d_blocks || !d_aq || !d_ad || !d_out || rows == 0 || cols == 0 ||
@@ -404,11 +406,13 @@ bool matvec_ptq1_gemm_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows
         matvec_ptq1_gemm_kernel<4><<<threads, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
                                                                     d_ad, d_out);
     } else {
-        matvec_ptq1_gemm_kernel<8><<<threads, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
-                                                                    d_ad, d_out);
+        // 64 строки/блок: та же математика, но вдвое больше строк на блок, меньше блоков.
+        matvec_ptq1_gemm_kernel<8, 64><<<(rows + 63) / 64, 256, 0, rt_stream()>>>(
+            d_blocks, cols, rows, d_aq, d_ad, d_out);
     }
     return cudaGetLastError() == cudaSuccess;
 }
+
 
 bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols) {
     if (!d_x || !d_q || !d_scale || cols == 0 || cols % 32 != 0) return false;

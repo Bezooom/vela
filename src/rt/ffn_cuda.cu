@@ -97,6 +97,14 @@ bool hadamard_fold_q8_batch_cuda(float* d_x, uint32_t width, const float* d_sign
     return fwht_fold_q8_batch_cuda(d_x, width, d_signs, block_size, d_q, d_scale, n_batch);
 }
 
+bool hadamard_fold_q8_scaled_batch_cuda(float* d_x, uint32_t width, const float* d_signs,
+                                        const float* d_w, const float* d_inv,
+                                        uint32_t block_size, int8_t* d_q, float* d_scale,
+                                        uint32_t n_batch) {
+    return fwht_fold_q8_scaled_batch_cuda(d_x, width, d_signs, d_w, d_inv, block_size, d_q,
+                                          d_scale, n_batch);
+}
+
 bool swiglu_batch_cuda(const float* d_gate, const float* d_up, float* d_sw, uint32_t n,
                        uint32_t n_batch) {
     if (!d_gate || !d_up || !d_sw || n == 0 || n_batch == 0) return false;

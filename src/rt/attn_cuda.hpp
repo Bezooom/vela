@@ -41,6 +41,9 @@ bool attention_q_batch_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n
 // выбираются на устройстве, раскладка q/gate/out/scores token-major.
 bool rms_norm_heads_batch_cuda(float* d_x, uint32_t heads, uint32_t s, const float* d_weight,
                                float eps, uint32_t n_batch, size_t x_stride);
+// Срез 5: обратная RMS на токен для fused norm+fold (heads=1, порядок как у rms_heads).
+bool rms_inv_batch_cuda(const float* d_x, uint32_t width, float eps, float* d_inv,
+                        uint32_t n_batch, size_t x_stride);
 bool rope_batch_cuda(float* d_x, uint32_t heads, uint32_t head_dim, uint32_t n_rot,
                      const uint32_t* d_pos, float base, uint32_t n_batch, size_t x_stride);
 bool split_qgate_batch_cuda(const float* d_qg, uint32_t n_head, uint32_t head, float* d_q,

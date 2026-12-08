@@ -561,6 +561,26 @@ __global__ void attention_q_seq_kernel(const float* q, const uint8_t* cache, uin
     }
 }
 
+// Срез 5: обратная RMS для fused norm+fold. Один блок на токен, порядок суммы
+// как у rms_heads_kernel (grid=1): float, шаг blockDim, дерево 256.
+__global__ void rms_inv_batch_kernel(const float* x, uint32_t width, float eps, float* inv,
+                                     size_t stride) {
+    const uint32_t b = blockIdx.x;
+    const float* p = x + static_cast<size_t>(b) * stride;
+    const uint32_t t = threadIdx.x;
+    const uint32_t T = blockDim.x;
+    float ss = 0.0f;
+    for (uint32_t i = t; i < width; i += T) ss += p[i] * p[i];
+    __shared__ float red[256];
+    red[t] = ss;
+    __syncthreads();
+    for (uint32_t off = T / 2; off > 0; off >>= 1) {
+        if (t < off) red[t] += red[t + off];
+        __syncthreads();
+    }
+    if (t == 0) inv[b] = 1.0f / sqrtf(red[0] / static_cast<float>(width) + eps);
+}
+
 }  // namespace
 
 bool rms_norm_heads_cuda(float* d_x, uint32_t heads, uint32_t s, const float* d_weight,
@@ -660,6 +680,13 @@ bool attention_q_batch_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n
     attention_q_kernel<<<dim3(n_head, n_q), 256, 0, rt_stream()>>>(
         d_q, d_cache, n_head, n_kv, head, stride, nullptr, pos0, cap, ctx, d_gate, d_out,
         d_scores);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool rms_inv_batch_cuda(const float* d_x, uint32_t width, float eps, float* d_inv,
+                        uint32_t n_batch, size_t x_stride) {
+    if (!d_x || !d_inv || width == 0 || n_batch == 0 || x_stride < width) return false;
+    rms_inv_batch_kernel<<<n_batch, 256, 0, rt_stream()>>>(d_x, width, eps, d_inv, x_stride);
     return cudaGetLastError() == cudaSuccess;
 }
 

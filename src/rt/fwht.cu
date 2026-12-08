@@ -70,6 +70,36 @@ __global__ void fwht_fold_q8_kernel(float* x, const float* signs, uint32_t block
 }
 
 // Срез 5: токен-мажорный батч. blockIdx.y = b; x/q/scale сдвигаются на b*width.
+// Срез 5: fold+Q8 с масштабом RMS на входе: x не нормализуется отдельным проходом.
+// Произведение то же, что у scalar-пути: x[i] * (inv[b] * w[i]).
+__global__ void fwht_fold_q8_scaled_batch_kernel(float* x, const float* signs, const float* w,
+                                                 const float* inv, uint32_t block, int8_t* q,
+                                                 float* d, uint32_t width) {
+    extern __shared__ float s[];
+    const uint32_t b = blockIdx.y;
+    const uint32_t base = b * width + blockIdx.x * block;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t si = blockIdx.x * block + tid;
+    const float v0 = x[base + tid] * (inv[b] * w[si]);
+    s[tid] = v0 * signs[si];
+    __syncthreads();
+    fwht_butterflies(s, block, tid);
+    const float v = s[tid] * rsqrtf(static_cast<float>(block));
+    x[base + tid] = v;
+
+    const uint32_t lane = tid & 31u;
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float scale = amax / 127.0f;
+    const float r = v / (scale != 0.0f ? scale : 1.0f);
+    int val = static_cast<int>(r >= 0.0f ? floorf(r + 0.5f) : ceilf(r - 0.5f));
+    val = max(-127, min(127, val));
+    q[base + tid] = static_cast<int8_t>(val);
+    if (lane == 0) d[(base >> 5) + (tid >> 5)] = scale;
+}
+
 __global__ void fwht_fold_q8_batch_kernel(float* x, const float* signs, uint32_t block,
                                           int8_t* q, float* d, uint32_t width) {
     extern __shared__ float s[];
@@ -128,6 +158,21 @@ bool fwht_fold_q8_cuda(float* d_x, uint32_t width, const float* d_signs, uint32_
     fwht_fold_q8_kernel<<<width / block_size, block_size,
                           static_cast<size_t>(block_size) * sizeof(float), rt_stream()>>>(
         d_x, d_signs, block_size, d_q, d_scale);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool fwht_fold_q8_scaled_batch_cuda(float* d_x, uint32_t width, const float* d_signs,
+                                    const float* d_w, const float* d_inv, uint32_t block_size,
+                                    int8_t* d_q, float* d_scale, uint32_t n_batch) {
+    if (!d_x || !d_signs || !d_w || !d_inv || !d_q || !d_scale || width == 0 || block_size == 0 ||
+        width % block_size != 0 || n_batch == 0) {
+        return false;
+    }
+    if (block_size > 1024 || block_size % 32 != 0) return false;
+    fwht_fold_q8_scaled_batch_kernel<<<dim3(width / block_size, n_batch), block_size,
+                                       static_cast<size_t>(block_size) * sizeof(float),
+                                       rt_stream()>>>(d_x, d_signs, d_w, d_inv, block_size, d_q,
+                                                      d_scale, width);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -122,6 +122,9 @@ struct Session {
     ~Session() {
         if (graph) cudaGraphExecDestroy(graph);
         if (batch_graph) cudaGraphExecDestroy(batch_graph);
+        if (ev_ready) cudaEventDestroy(ev_ready);
+        if (ev_done) cudaEventDestroy(ev_done);
+        if (aux) cudaStreamDestroy(aux);
         if (stream) cudaStreamDestroy(stream);
         if (arena_host) cudaFreeHost(arena_host);
     }
@@ -132,6 +135,9 @@ struct Session {
 
     // Единый поток шага: ядра, копии и захваченный граф живут в нём.
     cudaStream_t stream = nullptr;
+    cudaStream_t aux = nullptr;      // Срез 5: независимые GEMM слоя параллельно
+    cudaEvent_t ev_ready = nullptr;  // main -> aux
+    cudaEvent_t ev_done = nullptr;   // aux -> main
     uint32_t* d_pos = nullptr;
     cudaGraphExec_t graph = nullptr;
     cudaGraphExec_t batch_graph = nullptr;  // Срез 5: слой-стек батча, replay на шаг
@@ -185,6 +191,7 @@ struct Session {
     float* d_x8 = nullptr;
     float* d_o8 = nullptr;
     float* d_post8 = nullptr;  // нормализованные активации токенов батча
+    float* d_inv8 = nullptr;   // инverse RMS на токен для fused norm+fold
     float* d_p8 = nullptr;
     float* d_r8 = nullptr;
     float* d_s8 = nullptr;
@@ -635,6 +642,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_x8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.hidden);
     s.d_o8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.hidden);
     s.d_post8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.hidden);
+    s.d_inv8 = s.dev.alloc<float>(kChunk);
     s.d_p8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.act_pad);
     s.d_r8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.act_pad);
     s.d_s8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.act_pad);
@@ -657,7 +665,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
         s.err = "scratch allocation failed";
         return false;
     }
-    if (!s.d_x8 || !s.d_o8 || !s.d_post8 || !s.d_p8 || !s.d_r8 || !s.d_s8 || !s.d_g8 || !s.d_u8 ||
+    if (!s.d_x8 || !s.d_o8 || !s.d_post8 || !s.d_inv8 || !s.d_p8 || !s.d_r8 || !s.d_s8 || !s.d_g8 || !s.d_u8 ||
         !s.d_dn8 || !s.d_dec8 || !s.d_bet8 || !s.d_aq8 || !s.d_ad8 || !s.d_q8 ||
         !s.d_gate8 || !s.d_obuf8 || !s.d_scores8) {
         s.err = "chunk scratch allocation failed";
@@ -666,6 +674,11 @@ bool alloc_state(Session& s, uint32_t ctx) {
     if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
         s.err = "stream creation failed";
         return false;
+    }
+    if (cudaStreamCreateWithFlags(&s.aux, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&s.ev_ready, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&s.ev_done, cudaEventDisableTiming) != cudaSuccess) {
+        s.aux = nullptr;  // без второго потока батч работает, просто медленнее
     }
     rt_set_stream(s.stream);
     if (s.arena) s.arena->set_stream(s.stream);
@@ -1066,16 +1079,45 @@ bool set_pos_batch(Session& s, const uint32_t* poss, uint32_t n) {
     return true;
 }
 
-bool batch_ffn(Session& s, Layer& L, float* x, uint32_t n) {
-    if (!copy_dev(s.d_post8, x, static_cast<size_t>(n) * s.hidden)) return false;
-    if (!rms_norm_heads_batch_cuda(s.d_post8, 1, s.hidden, L.pn, s.eps, n, s.hidden))
-        return false;
-    if (!hadamard_fold_q8_batch_cuda(s.d_post8, s.hidden, L.sh, s.hm.block_size, s.d_aq8,
-                                     s.d_ad8, n)) {
+
+// Параллельные ветки шага: main и aux стартуют после общей точки fork и
+// сходятся в join. Значения не меняются, меняется только порядок исполнения.
+bool aux_fork(Session& s) {
+    if (!s.aux) return true;
+    if (cudaEventRecord(s.ev_ready, s.stream) != cudaSuccess ||
+        cudaStreamWaitEvent(s.aux, s.ev_ready, 0) != cudaSuccess) {
+        s.err = "aux fork failed";
         return false;
     }
+    return true;
+}
+
+bool aux_join(Session& s) {
+    rt_set_stream(s.stream);
+    if (!s.aux) return true;
+    if (cudaEventRecord(s.ev_done, s.aux) != cudaSuccess ||
+        cudaStreamWaitEvent(s.stream, s.ev_done, 0) != cudaSuccess) {
+        s.err = "aux join failed";
+        return false;
+    }
+    return true;
+}
+
+bool batch_ffn(Session& s, Layer& L, float* x, uint32_t n) {
+    if (!copy_dev(s.d_post8, x, static_cast<size_t>(n) * s.hidden)) return false;
+    if (!rms_inv_batch_cuda(s.d_post8, s.hidden, s.eps, s.d_inv8, n, s.hidden)) return false;
+    if (!hadamard_fold_q8_scaled_batch_cuda(s.d_post8, s.hidden, L.sh, L.pn, s.d_inv8,
+                                            s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
+        return false;
+    }
+    if (!aux_fork(s)) return false;
+    rt_set_stream(s.aux);
+    const bool up_ok =
+        matvec_ptq1_gemm_cuda(L.fup, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_u8, n);
+    rt_set_stream(s.stream);
+    if (!up_ok) return false;
     if (!matvec_ptq1_gemm_cuda(L.fgt, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_g8, n)) return false;
-    if (!matvec_ptq1_gemm_cuda(L.fup, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_u8, n)) return false;
+    if (!aux_join(s)) return false;
     if (!swiglu_batch_cuda(s.d_g8, s.d_u8, s.d_s8, L.ffn, n)) return false;
     if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.ffn, L.sf, s.hm.block_size, s.d_aq8, s.d_ad8, n))
         return false;
@@ -1095,9 +1137,14 @@ bool batch_ssm(Session& s, Layer& L, float* x, uint32_t n) {
                                      s.d_ad8, n)) {
         return false;
     }
+    if (!aux_fork(s)) return false;
+    rt_set_stream(s.aux);
+    const bool wg_ok = matvec_ptq1_gemm_cuda(L.wg, s.hidden, L.inner, s.d_aq8, s.d_ad8, s.d_r8, n);
+    rt_set_stream(s.stream);
+    if (!wg_ok) return false;
     if (!matvec_ptq1_gemm_cuda(L.wqkv, s.hidden, L.conv_out, s.d_aq8, s.d_ad8, s.d_p8, n))
         return false;
-    if (!matvec_ptq1_gemm_cuda(L.wg, s.hidden, L.inner, s.d_aq8, s.d_ad8, s.d_r8, n)) return false;
+    if (!aux_join(s)) return false;
     if (!conv_silu_batch_cuda(s.d_p8, L.cw, hist_of(L, 0), s.d_pos_b, s.d_s8, L.conv_out, n,
                               L.state_floats + L.hist_floats)) {
         return false;
@@ -1122,15 +1169,19 @@ bool batch_ssm(Session& s, Layer& L, float* x, uint32_t n) {
 bool batch_attn(Session& s, Layer& L, float* x, uint32_t n) {
     const uint32_t heads = L.n_head * L.head;
     if (!copy_dev(s.d_post8, x, static_cast<size_t>(n) * s.hidden)) return false;
-    if (!rms_norm_heads_batch_cuda(s.d_post8, 1, s.hidden, L.an, s.eps, n, s.hidden))
-        return false;
-    if (!hadamard_fold_q8_batch_cuda(s.d_post8, s.hidden, L.sh, s.hm.block_size, s.d_aq8,
-                                     s.d_ad8, n)) {
+    if (!rms_inv_batch_cuda(s.d_post8, s.hidden, s.eps, s.d_inv8, n, s.hidden)) return false;
+    if (!hadamard_fold_q8_scaled_batch_cuda(s.d_post8, s.hidden, L.sh, L.an, s.d_inv8,
+                                            s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
         return false;
     }
+    if (!aux_fork(s)) return false;
+    rt_set_stream(s.aux);
+    const bool k_ok = matvec_ptq1_gemm_cuda(L.wk, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_r8, n);
+    const bool v_ok = matvec_ptq1_gemm_cuda(L.wv, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_s8, n);
+    rt_set_stream(s.stream);
+    if (!k_ok || !v_ok) return false;
     if (!matvec_ptq1_gemm_cuda(L.wq, s.hidden, L.q_out, s.d_aq8, s.d_ad8, s.d_p8, n)) return false;
-    if (!matvec_ptq1_gemm_cuda(L.wk, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_r8, n)) return false;
-    if (!matvec_ptq1_gemm_cuda(L.wv, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_s8, n)) return false;
+    if (!aux_join(s)) return false;
     if (!split_qgate_batch_cuda(s.d_p8, L.n_head, L.head, s.d_q8, s.d_gate8, n)) return false;
     if (!rms_norm_heads_batch_cuda(s.d_q8, L.n_head, L.head, L.qn, s.eps, n, heads)) return false;
     if (!rope_batch_cuda(s.d_q8, L.n_head, L.head, L.n_rot, s.d_pos_b, s.rope_base, n, heads))

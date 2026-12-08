@@ -94,7 +94,7 @@ int main() {
 
     // Бакеты N=1/2/4 обязаны давать тот же результат по своим токенам, что split4
     // (порядок сложения у шаблона общий), и не читать хвостовые слоты в ответ.
-    for (uint32_t nb : {1u, 2u, 4u}) {
+    for (uint32_t nb : {1u, 2u, 4u, 8u}) {
         CHECK(matvec_ptq1_gemm_cuda(d_w, cols, rows, d_aq, d_ad, d_chunk, nb));
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
         CHECK(cudaMemcpy(chunk.data(), d_chunk, chunk.size() * sizeof(float),
@@ -114,7 +114,7 @@ int main() {
                     static_cast<size_t>(nb) * rows);
         CHECK(bad == 0);
     }
-    std::printf("gemm buckets N=1/2/4 match split4 bitwise\n");
+    std::printf("gemm buckets N=1/2/4/8 match split4 bitwise\n");
 
     // Скорость на реальной форме FFN: один токен против восьми.
     const uint32_t C = 5120, R = 17408;
