@@ -75,6 +75,20 @@ case "$line2" in
     *) echo "FAIL: trace line: [$line2] want records=$want"; printf '%s\n' "$trace_out"; exit 1 ;;
 esac
 
+
+# Срез 3: офлайн-план ёмкости считает по страницам 4 МиБ и не требует демона.
+plan_out="$("$VELA" plan --vram 24G --ctx 4096)"
+printf '%s\n' "$plan_out" | grep -qx "per_agent_mib=704" || {
+    echo "FAIL: plan per_agent_mib"; printf '%s\n' "$plan_out"; exit 1;
+}
+printf '%s\n' "$plan_out" | grep -qx "max_agents=25" || {
+    echo "FAIL: plan max_agents"; printf '%s\n' "$plan_out"; exit 1;
+}
+if "$VELA" plan --vram 12G --ctx 4096 --agents 100 >/dev/null 2>&1; then
+    echo "FAIL: plan accepted 100 agents on 12G"; exit 1
+fi
+echo "OK: plan"
+
 echo "OK: cli slices 6-7"
 
 

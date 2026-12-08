@@ -106,6 +106,93 @@ int run_pack(int argc, char** argv, int i) {
 
 }  // namespace
 
+// Срез 3: офлайн-план ёмкости без старта демона. Считает по страницам 4 МиБ,
+// поэтому цифры сходятся с тем, что реально выделит арена.
+int run_plan(int argc, char** argv, int i) {
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kGiB = 1ull << 30;
+    constexpr uint64_t kPage = 4ull * kMiB;
+    constexpr uint64_t kWeights = 5993834848ull;  // Ternary Bonsai 2.5 27B PTQ1_0
+    constexpr uint64_t kSafety = 1ull * kGiB;     // активации, голова, запас
+    constexpr uint64_t kSsmPerAgent = 192ull * kMiB;  // 48 страниц по 4 МиБ
+    constexpr uint32_t kAttentionLayers = 16;
+    constexpr uint64_t kKvF16 = 4096;  // 4 КиБ на токен на attention-слой
+    constexpr uint64_t kKvF32 = 8192;
+
+    uint64_t vram = 0, ctx = 4096, want_agents = 0;
+    uint64_t kv_layer = kKvF32;  // сейчас рантайм держит KV во float; f16 - после Среза 4
+    for (int k = i + 1; k < argc; ++k) {
+        const char* a = argv[k];
+        if (std::strcmp(a, "--vram") == 0 && k + 1 < argc) {
+            char* endp = nullptr;
+            const double v = std::strtod(argv[++k], &endp);
+            if (!(v > 0.0) || (*endp != '\0' && *endp != 'G' && *endp != 'g')) {
+                std::fprintf(stderr, "plan: bad --vram\n");
+                return 2;
+            }
+            vram = static_cast<uint64_t>(v * static_cast<double>(kGiB));
+        } else if (std::strcmp(a, "--ctx") == 0 && k + 1 < argc) {
+            ctx = std::strtoull(argv[++k], nullptr, 10);
+        } else if (std::strcmp(a, "--agents") == 0 && k + 1 < argc) {
+            want_agents = std::strtoull(argv[++k], nullptr, 10);
+        } else if (std::strcmp(a, "--kv") == 0 && k + 1 < argc) {
+            const char* v = argv[++k];
+            if (std::strcmp(v, "f16") == 0) {
+                kv_layer = kKvF16;
+            } else if (std::strcmp(v, "f32") == 0) {
+                kv_layer = kKvF32;
+            } else {
+                std::fprintf(stderr, "plan: --kv expects f16|f32\n");
+                return 2;
+            }
+        } else {
+            std::fprintf(stderr,
+                         "usage: vela plan --vram 12G|24G|48G [--ctx TOKENS] [--kv f16|f32] "
+                         "[--agents N]\n");
+            return 2;
+        }
+    }
+    if (vram == 0 || ctx == 0) {
+        std::fprintf(stderr, "plan: --vram is required\n");
+        return 2;
+    }
+    if (vram <= kWeights + kSafety) {
+        std::printf("fits=no reason=weights+safety\n");
+        return 1;
+    }
+    const uint64_t arena = vram - kWeights - kSafety;
+    const uint64_t kv_per_layer = (ctx * kv_layer + kPage - 1) / kPage * kPage;
+    const uint64_t kv_agent = kv_per_layer * kAttentionLayers;
+    const uint64_t per_agent = kSsmPerAgent + kv_agent;
+    const uint64_t max_agents = arena / per_agent;
+
+    std::printf("vram_mib=%llu\n", static_cast<unsigned long long>(vram >> 20));
+    std::printf("weights_mib=%llu\n", static_cast<unsigned long long>(kWeights >> 20));
+    std::printf("safety_mib=%llu\n", static_cast<unsigned long long>(kSafety >> 20));
+    std::printf("arena_mib=%llu\n", static_cast<unsigned long long>(arena >> 20));
+    std::printf("ctx=%llu\n", static_cast<unsigned long long>(ctx));
+    std::printf("kv=%s\n", kv_layer == kKvF16 ? "f16" : "f32");
+    std::printf("ssm_mib=%llu\n", static_cast<unsigned long long>(kSsmPerAgent >> 20));
+    std::printf("kv_mib=%llu\n", static_cast<unsigned long long>(kv_agent >> 20));
+    std::printf("per_agent_mib=%llu\n", static_cast<unsigned long long>(per_agent >> 20));
+    std::printf("max_agents=%llu\n", static_cast<unsigned long long>(max_agents));
+    if (want_agents) {
+        if (want_agents <= max_agents) {
+            const uint64_t slack = arena - want_agents * per_agent;
+            std::printf("agents=%llu fits=yes slack_mib=%llu\n",
+                        static_cast<unsigned long long>(want_agents),
+                        static_cast<unsigned long long>(slack >> 20));
+        } else {
+            const uint64_t missing = want_agents * per_agent - arena;
+            std::printf("agents=%llu fits=no missing_mib=%llu\n",
+                        static_cast<unsigned long long>(want_agents),
+                        static_cast<unsigned long long>(missing >> 20));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const char* path = nullptr;
     int first = 1;
@@ -120,6 +207,7 @@ int main(int argc, char** argv) {
     // map и pack сокет не открывают: это файловые операции.
     if (first < argc && std::strcmp(argv[first], "map") == 0) return run_map(argc, argv, first);
     if (first < argc && std::strcmp(argv[first], "pack") == 0) return run_pack(argc, argv, first);
+    if (first < argc && std::strcmp(argv[first], "plan") == 0) return run_plan(argc, argv, first);
 
     char def[512];
     if (path == nullptr && (path = default_socket(def, sizeof(def))) == nullptr) {
@@ -127,7 +215,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (first >= argc) {
-        std::printf("usage: vela [--socket PATH] hello|stat|alloc [gpu0|gpu1|host]|free PAGE_ID|trace|sum PAGE|fill PAGE SHARD|hint SHARD|map PREFIX FILE|pack IN OUT [NAME]\n");
+        std::printf("usage: vela [--socket PATH] hello|stat|alloc [gpu0|gpu1|host]|free PAGE_ID|trace|sum PAGE|fill PAGE SHARD|hint SHARD|map PREFIX FILE|pack IN OUT [NAME]|plan --vram 12G|24G|48G [--ctx T] [--kv f16|f32] [--agents N]\n");
         return 2;
     }
 
