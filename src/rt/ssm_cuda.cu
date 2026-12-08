@@ -129,15 +129,13 @@ __global__ void gdn_gate_kernel(const float* y, const float* z, const float* w, 
     }
 }
 
-// Один блок на голову значения; потоки покрывают s. Порядок сложения как у host.
+// Один блок на голову значения; потоки покрывают s. Обновление и выход – один проход:
+// каждая нить владеет столбцом j, соседние нити читают соседние j (coalesced 128 B на i).
 __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, const float* q,
                            const float* k, const float* v, const float* decay, const float* beta,
                            float* out) {
     const uint32_t h = blockIdx.x;
     if (h >= hv) return;
-    extern __shared__ float sh[];
-    float* kv = sh;
-    float* delta = sh + s;
     const uint32_t t = threadIdx.x;
     const uint32_t kh = h % hk;
     const float* qh = q + static_cast<size_t>(kh) * s;
@@ -146,7 +144,7 @@ __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, c
     float* S = state + static_cast<size_t>(h) * s * s;
     const float g = decay[h];
     const float b = beta[h];
-    // Четыре независимых аккумулятора: цепочка из 128 зависимых FMA давала 47-55 мкс.
+    const float inv = 1.0f / sqrtf(static_cast<float>(s));
     for (uint32_t j = t; j < s; j += blockDim.x) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         uint32_t i = 0;
@@ -158,48 +156,31 @@ __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, c
             a3 += r[3 * s] * kk[i + 3];
         }
         for (; i < s; ++i) a0 += S[static_cast<size_t>(i) * s + j] * kk[i];
-        const float acc = (a0 + a1) + (a2 + a3);
-        kv[j] = acc;
-        delta[j] = (vh[j] - g * acc) * b;
-    }
-    __syncthreads();
-    if ((s & 3u) == 0) {
-        const uint32_t n4 = s / 4;
-        const float4* d4 = reinterpret_cast<const float4*>(delta);
-        for (uint32_t i = t; i < s; i += blockDim.x) {
-            const float ki = kk[i];
-            float4* row = reinterpret_cast<float4*>(S + static_cast<size_t>(i) * s);
-            for (uint32_t c = 0; c < n4; ++c) {
-                const float4 dv = d4[c];
-                float4 x = row[c];
-                x.x = fmaf(ki, dv.x, g * x.x);
-                x.y = fmaf(ki, dv.y, g * x.y);
-                x.z = fmaf(ki, dv.z, g * x.z);
-                x.w = fmaf(ki, dv.w, g * x.w);
-                row[c] = x;
-            }
-        }
-    } else {
-        for (uint32_t i = t; i < s; i += blockDim.x) {
-            const float ki = kk[i];
-            float* row = S + static_cast<size_t>(i) * s;
-            for (uint32_t j = 0; j < s; ++j) row[j] = g * row[j] + ki * delta[j];
-        }
-    }
-    __syncthreads();
-    const float inv = 1.0f / sqrtf(static_cast<float>(s));
-    for (uint32_t j = t; j < s; j += blockDim.x) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        uint32_t i = 0;
+        const float delta = (vh[j] - g * ((a0 + a1) + (a2 + a3))) * b;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        i = 0;
         for (; i + 3 < s; i += 4) {
-            const float* r = S + static_cast<size_t>(i) * s + j;
-            a0 += r[0] * qh[i];
-            a1 += r[s] * qh[i + 1];
-            a2 += r[2 * s] * qh[i + 2];
-            a3 += r[3 * s] * qh[i + 3];
+            float* r = S + static_cast<size_t>(i) * s + j;
+            const float x0 = fmaf(kk[i], delta, g * r[0]);
+            const float x1 = fmaf(kk[i + 1], delta, g * r[s]);
+            const float x2 = fmaf(kk[i + 2], delta, g * r[2 * s]);
+            const float x3 = fmaf(kk[i + 3], delta, g * r[3 * s]);
+            r[0] = x0;
+            r[s] = x1;
+            r[2 * s] = x2;
+            r[3 * s] = x3;
+            b0 += x0 * qh[i];
+            b1 += x1 * qh[i + 1];
+            b2 += x2 * qh[i + 2];
+            b3 += x3 * qh[i + 3];
         }
-        for (; i < s; ++i) a0 += S[static_cast<size_t>(i) * s + j] * qh[i];
-        out[static_cast<size_t>(h) * s + j] = ((a0 + a1) + (a2 + a3)) * inv;
+        for (; i < s; ++i) {
+            float* r = S + static_cast<size_t>(i) * s + j;
+            const float x = fmaf(kk[i], delta, g * *r);
+            *r = x;
+            b0 += x * qh[i];
+        }
+        out[static_cast<size_t>(h) * s + j] = ((b0 + b1) + (b2 + b3)) * inv;
     }
 }
 
@@ -300,9 +281,6 @@ __global__ void gdn_batch_kernel(float* state, uint32_t s, uint32_t hk, uint32_t
     const uint32_t h = blockIdx.x;
     if (h >= hv) return;
     const uint32_t b = blockIdx.y;
-    extern __shared__ float sh[];
-    float* kv = sh;
-    float* delta = sh + s;
     const uint32_t t = threadIdx.x;
     const uint32_t kh = h % hk;
     const float* qb = qkv + static_cast<size_t>(b) * qkv_stride;
@@ -317,6 +295,7 @@ __global__ void gdn_batch_kernel(float* state, uint32_t s, uint32_t hk, uint32_t
     float* S = state + static_cast<size_t>(b) * state_stride + static_cast<size_t>(h) * s * s;
     const float g = db[h];
     const float bt = bb[h];
+    const float inv = 1.0f / sqrtf(static_cast<float>(s));
     for (uint32_t j = t; j < s; j += blockDim.x) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         uint32_t i = 0;
@@ -328,48 +307,31 @@ __global__ void gdn_batch_kernel(float* state, uint32_t s, uint32_t hk, uint32_t
             a3 += r[3 * s] * kk[i + 3];
         }
         for (; i < s; ++i) a0 += S[static_cast<size_t>(i) * s + j] * kk[i];
-        const float acc = (a0 + a1) + (a2 + a3);
-        kv[j] = acc;
-        delta[j] = (vh[j] - g * acc) * bt;
-    }
-    __syncthreads();
-    if ((s & 3u) == 0) {
-        const uint32_t n4 = s / 4;
-        const float4* d4 = reinterpret_cast<const float4*>(delta);
-        for (uint32_t i = t; i < s; i += blockDim.x) {
-            const float ki = kk[i];
-            float4* row = reinterpret_cast<float4*>(S + static_cast<size_t>(i) * s);
-            for (uint32_t c = 0; c < n4; ++c) {
-                const float4 dv = d4[c];
-                float4 x = row[c];
-                x.x = fmaf(ki, dv.x, g * x.x);
-                x.y = fmaf(ki, dv.y, g * x.y);
-                x.z = fmaf(ki, dv.z, g * x.z);
-                x.w = fmaf(ki, dv.w, g * x.w);
-                row[c] = x;
-            }
-        }
-    } else {
-        for (uint32_t i = t; i < s; i += blockDim.x) {
-            const float ki = kk[i];
-            float* row = S + static_cast<size_t>(i) * s;
-            for (uint32_t j = 0; j < s; ++j) row[j] = g * row[j] + ki * delta[j];
-        }
-    }
-    __syncthreads();
-    const float inv = 1.0f / sqrtf(static_cast<float>(s));
-    for (uint32_t j = t; j < s; j += blockDim.x) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        uint32_t i = 0;
+        const float delta = (vh[j] - g * ((a0 + a1) + (a2 + a3))) * bt;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        i = 0;
         for (; i + 3 < s; i += 4) {
-            const float* r = S + static_cast<size_t>(i) * s + j;
-            a0 += r[0] * qh[i];
-            a1 += r[s] * qh[i + 1];
-            a2 += r[2 * s] * qh[i + 2];
-            a3 += r[3 * s] * qh[i + 3];
+            float* r = S + static_cast<size_t>(i) * s + j;
+            const float x0 = fmaf(kk[i], delta, g * r[0]);
+            const float x1 = fmaf(kk[i + 1], delta, g * r[s]);
+            const float x2 = fmaf(kk[i + 2], delta, g * r[2 * s]);
+            const float x3 = fmaf(kk[i + 3], delta, g * r[3 * s]);
+            r[0] = x0;
+            r[s] = x1;
+            r[2 * s] = x2;
+            r[3 * s] = x3;
+            b0 += x0 * qh[i];
+            b1 += x1 * qh[i + 1];
+            b2 += x2 * qh[i + 2];
+            b3 += x3 * qh[i + 3];
         }
-        for (; i < s; ++i) a0 += S[static_cast<size_t>(i) * s + j] * qh[i];
-        ob[static_cast<size_t>(h) * s + j] = ((a0 + a1) + (a2 + a3)) * inv;
+        for (; i < s; ++i) {
+            float* r = S + static_cast<size_t>(i) * s + j;
+            const float x = fmaf(kk[i], delta, g * *r);
+            *r = x;
+            b0 += x * qh[i];
+        }
+        ob[static_cast<size_t>(h) * s + j] = ((b0 + b1) + (b2 + b3)) * inv;
     }
 }
 
@@ -435,8 +397,7 @@ bool gdn_step_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const f
         hk == 0) {
         return false;
     }
-    const size_t shared = 2ull * s * sizeof(float);
-    gdn_kernel<<<hv, 128, shared, rt_stream()>>>(d_state, s, hk, hv, d_q, d_k, d_v, d_decay, d_beta, d_out);
+    gdn_kernel<<<hv, 128, 0, rt_stream()>>>(d_state, s, hk, hv, d_q, d_k, d_v, d_decay, d_beta, d_out);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -497,8 +458,7 @@ bool gdn_step_batch_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv,
         qkv_stride < 3ull * hk * s) {
         return false;
     }
-    const size_t shared = 2ull * s * sizeof(float);
-    gdn_batch_kernel<<<dim3(hv, n_batch), 128, shared, rt_stream()>>>(
+    gdn_batch_kernel<<<dim3(hv, n_batch), 128, 0, rt_stream()>>>(
         d_state, s, hk, hv, d_qkv, d_decay, d_beta, d_out, state_stride, qkv_stride);
     return cudaGetLastError() == cudaSuccess;
 }
