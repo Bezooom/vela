@@ -130,7 +130,9 @@ int run_plan(int argc, char** argv, int i) {
                 std::fprintf(stderr, "plan: bad --vram\n");
                 return 2;
             }
-            vram = static_cast<uint64_t>(v * static_cast<double>(kGiB));
+            // Без суффикса — МиБ, с G — ГиБ: 24576 и 24G дают одно и то же.
+            const bool gib = (*endp == 'G' || *endp == 'g');
+            vram = static_cast<uint64_t>(v * static_cast<double>(gib ? kGiB : kMiB));
         } else if (std::strcmp(a, "--ctx") == 0 && k + 1 < argc) {
             ctx = std::strtoull(argv[++k], nullptr, 10);
         } else if (std::strcmp(a, "--agents") == 0 && k + 1 < argc) {

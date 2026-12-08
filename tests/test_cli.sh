@@ -84,6 +84,9 @@ printf '%s\n' "$plan_out" | grep -qx "per_agent_mib=704" || {
 printf '%s\n' "$plan_out" | grep -qx "max_agents=25" || {
     echo "FAIL: plan max_agents"; printf '%s\n' "$plan_out"; exit 1;
 }
+printf '%s\n' "$("$VELA" plan --vram 24576 --ctx 4096)" | grep -qx "max_agents=25" || {
+    echo "FAIL: plan bare --vram must mean MiB"; exit 1;
+}
 if "$VELA" plan --vram 12G --ctx 4096 --agents 100 >/dev/null 2>&1; then
     echo "FAIL: plan accepted 100 agents on 12G"; exit 1
 fi
