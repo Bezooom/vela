@@ -180,6 +180,28 @@ int main() {
                 t8, t8 / n, tg, tg / n, t8 / tg);
     CHECK(tg < t8);
 
+    // 2 строки x 4 токена с шарингом декода через shfl: бит-в-бит и замер.
+    for (uint32_t rb : {32u, 64u}) {
+        CHECK(matvec_ptq1_gemm8_row2_cuda(d_w, cols, rows, d_aq, d_ad, d_chunk, rb));
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(cudaMemcpy(chunk.data(), d_chunk, chunk.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost) == cudaSuccess);
+        size_t bad = 0;
+        for (size_t i = 0; i < ref.size(); ++i) bad += (chunk[i] != ref[i]) ? 1u : 0u;
+        std::printf("gemm8 row2 shfl rb%u bad %zu/%zu\n", rb, bad, ref.size());
+        CHECK(bad == 0);
+        for (int i = 0; i < 3; ++i) matvec_ptq1_gemm8_row2_cuda(dw, C, R, dq, dsc, dout, rb);
+        cudaStreamSynchronize(s);
+        cudaEventRecord(e0, s);
+        for (int i = 0; i < iters; ++i)
+            matvec_ptq1_gemm8_row2_cuda(dw, C, R, dq, dsc, dout, rb);
+        cudaEventRecord(e1, s);
+        cudaEventSynchronize(e1);
+        float ms_r = 0.0f;
+        cudaEventElapsedTime(&ms_r, e0, e1);
+        std::printf("ffn gemm8 row2 shfl rb%u %.3f ms (gemm8 был %.3f)\n", rb, ms_r / iters, tg);
+    }
+
     // B=2: два вызова split4 против одного gemm2 на той же форме.
     for (int i = 0; i < 3; ++i) {
         for (uint32_t t = 0; t < 2; ++t) {

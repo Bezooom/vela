@@ -329,6 +329,165 @@ __global__ void matvec_ptq1_gemm_kernel(const uint8_t* __restrict__ blocks, uint
     }
 }
 
+// Срез 5: 2 строки x 4 токена на поток. Декод PTQ1-весов делает только sub=0,
+// sub=1 получает те же слова через __shfl_sync (width=8 = rp-группа), поэтому
+// shared-активации читаются вдвое реже без дублирования декода.
+__device__ __forceinline__ uint32_t trit_word(uint32_t word, uint32_t stage) {
+    return pack4(trit(word & 0xFF, stage), trit((word >> 8) & 0xFF, stage),
+                 trit((word >> 16) & 0xFF, stage), trit(word >> 24, stage));
+}
+
+template <uint32_t RB>
+__global__ void matvec_ptq1_gemm8_row2_kernel(const uint8_t* __restrict__ blocks, uint32_t cols,
+                                              uint32_t rows, const int8_t* __restrict__ aq,
+                                              const float* __restrict__ ad,
+                                              float* __restrict__ out) {
+    constexpr uint32_t N = 8;
+    constexpr uint32_t mask = 0xffffffffu;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 3u;
+    const uint32_t sub = (tid >> 2) & 1u;
+    const uint32_t rp = tid >> 3;
+    const uint32_t r0 = blockIdx.x * RB + rp * 2u;
+    const uint32_t r1 = r0 + 1u;
+    const uint32_t nblk = cols / kPtq1Group;
+    const uint32_t ng = cols / 32u;
+    // rows кратен RB, cols кратен 512 (проверка в обёртке): все 4 блока группы валидны.
+    const uint8_t* row0 = blocks + static_cast<uint64_t>(r0) * nblk * kPtq1BlockBytes;
+    const uint8_t* row1 = blocks + static_cast<uint64_t>(r1) * nblk * kPtq1BlockBytes;
+    __shared__ __align__(16) int8_t saq[4][N][kPtq1Group + 4];
+    __shared__ float sad[4][N][5];
+    float acc[2][4] = {};
+    const uint32_t groups = nblk / 4u;
+    for (uint32_t k = 0; k < groups; ++k) {
+        const uint32_t pbase = k * 4u;
+        for (uint32_t u = tid; u < 4u * N * (kPtq1Group / 4u); u += blockDim.x) {
+            const uint32_t b = u / (N * (kPtq1Group / 4u));
+            const uint32_t rem = u % (N * (kPtq1Group / 4u));
+            const uint32_t t = rem / (kPtq1Group / 4u);
+            const uint32_t j = rem % (kPtq1Group / 4u);
+            const uint32_t pb = pbase + b;
+            const int8_t* ap =
+                aq + static_cast<uint64_t>(t) * cols + static_cast<uint64_t>(pb) * kPtq1Group;
+            const int32_t v = *reinterpret_cast<const int32_t*>(ap + 4u * j);
+            *reinterpret_cast<int32_t*>(&saq[b][t][4u * j]) = v;
+        }
+        for (uint32_t u = tid; u < 4u * N * 4u; u += blockDim.x) {
+            const uint32_t b = (u >> 2) / N;
+            const uint32_t t = (u >> 2) % N;
+            const uint32_t g = u & 3u;
+            const uint32_t pb = pbase + b;
+            sad[b][t][g] = ad[static_cast<uint64_t>(t) * ng + static_cast<uint64_t>(pb) * 4u + g];
+        }
+        __syncthreads();
+        const uint32_t pb = pbase + lane;
+        const uint32_t* w0 =
+            reinterpret_cast<const uint32_t*>(row0 + static_cast<uint64_t>(pb) * kPtq1BlockBytes);
+        const uint32_t* w1 =
+            reinterpret_cast<const uint32_t*>(row1 + static_cast<uint64_t>(pb) * kPtq1BlockBytes);
+        int32_t p[2][4][4] = {};
+#pragma unroll
+        for (uint32_t n = 0; n < 5; ++n) {
+#pragma unroll
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t o = 16 * n + 4 * i;
+                const uint32_t g = o >> 5;
+                const uint32_t* ws = sub ? w1 : w0;
+                const uint32_t xo = trit_word(__ldg(&ws[i]), n);
+                const uint32_t xm = __shfl_xor_sync(mask, xo, 4);
+                const uint32_t x0 = sub == 0 ? xo : xm;
+                const uint32_t x1 = sub == 0 ? xm : xo;
+#pragma unroll
+                for (uint32_t u = 0; u < 4; ++u) {
+                    const int32_t av =
+                        *reinterpret_cast<const int32_t*>(&saq[lane][sub * 4u + u][o]);
+                    p[0][u][g] = __dp4a(static_cast<int32_t>(x0), av, p[0][u][g]);
+                    p[1][u][g] = __dp4a(static_cast<int32_t>(x1), av, p[1][u][g]);
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t n = 0; n < 5; ++n) {
+#pragma unroll
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t o = 80 + 8 * n + 4 * i;
+                const uint32_t g = o >> 5;
+                const uint32_t* ws = sub ? w1 : w0;
+                const uint32_t xo = trit_word(__ldg(&ws[4 + i]), n);
+                const uint32_t xm = __shfl_xor_sync(mask, xo, 4);
+                const uint32_t x0 = sub == 0 ? xo : xm;
+                const uint32_t x1 = sub == 0 ? xm : xo;
+#pragma unroll
+                for (uint32_t u = 0; u < 4; ++u) {
+                    const int32_t av =
+                        *reinterpret_cast<const int32_t*>(&saq[lane][sub * 4u + u][o]);
+                    p[0][u][g] = __dp4a(static_cast<int32_t>(x0), av, p[0][u][g]);
+                    p[1][u][g] = __dp4a(static_cast<int32_t>(x1), av, p[1][u][g]);
+                }
+            }
+        }
+        {
+            const uint32_t* ws = sub ? w1 : w0;
+            const uint32_t w6 = __ldg(&ws[6]);
+            const uint32_t qh0 = w6 & 0xFF, qh1 = (w6 >> 8) & 0xFF;
+            const uint32_t a0 = pack4(trit(qh0, 0), trit(qh1, 0), trit(qh0, 1), trit(qh1, 1));
+            const uint32_t a1 = pack4(trit(qh0, 2), trit(qh1, 2), trit(qh0, 3), trit(qh1, 3));
+            const uint16_t hb = static_cast<uint16_t>(w6 >> 16);
+            const float ds = __half2float(*reinterpret_cast<const __half*>(&hb));
+            const uint32_t m0 = __shfl_xor_sync(mask, a0, 4);
+            const uint32_t m1 = __shfl_xor_sync(mask, a1, 4);
+            const float dm = __shfl_xor_sync(mask, ds, 4);
+            const uint32_t x00 = sub == 0 ? a0 : m0;
+            const uint32_t x01 = sub == 0 ? a1 : m1;
+            const uint32_t x10 = sub == 0 ? m0 : a0;
+            const uint32_t x11 = sub == 0 ? m1 : a1;
+            const float d0 = sub == 0 ? ds : dm;
+            const float d1 = sub == 0 ? dm : ds;
+            const uint32_t g = 120u >> 5;
+#pragma unroll
+            for (uint32_t u = 0; u < 4; ++u) {
+                const int32_t av0 =
+                    *reinterpret_cast<const int32_t*>(&saq[lane][sub * 4u + u][120u]);
+                const int32_t av1 =
+                    *reinterpret_cast<const int32_t*>(&saq[lane][sub * 4u + u][124u]);
+                p[0][u][g] = __dp4a(static_cast<int32_t>(x00), av0, p[0][u][g]);
+                p[0][u][g] = __dp4a(static_cast<int32_t>(x01), av1, p[0][u][g]);
+                p[1][u][g] = __dp4a(static_cast<int32_t>(x10), av0, p[1][u][g]);
+                p[1][u][g] = __dp4a(static_cast<int32_t>(x11), av1, p[1][u][g]);
+            }
+#pragma unroll
+            for (uint32_t u = 0; u < 4; ++u) {
+                const float* db = &sad[lane][sub * 4u + u][0];
+                float v = static_cast<float>(p[0][u][0]) * db[0];
+                v += static_cast<float>(p[0][u][1]) * db[1];
+                v += static_cast<float>(p[0][u][2]) * db[2];
+                v += static_cast<float>(p[0][u][3]) * db[3];
+                acc[0][u] += v * d0;
+                float w = static_cast<float>(p[1][u][0]) * db[0];
+                w += static_cast<float>(p[1][u][1]) * db[1];
+                w += static_cast<float>(p[1][u][2]) * db[2];
+                w += static_cast<float>(p[1][u][3]) * db[3];
+                acc[1][u] += w * d1;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (uint32_t rr = 0; rr < 2; ++rr) {
+        const uint32_t row = rr == 0 ? r0 : r1;
+#pragma unroll
+        for (uint32_t u = 0; u < 4; ++u) {
+            const float v = acc[rr][u];
+            const float b1 = __shfl_down_sync(mask, v, 1);
+            const float b2 = __shfl_down_sync(mask, v, 2);
+            const float b3 = __shfl_down_sync(mask, v, 3);
+            if (lane == 0) {
+                out[static_cast<uint64_t>(sub * 4u + u) * rows + row] = ((v + b1) + b2) + b3;
+            }
+        }
+    }
+}
+
 // Q8_0-квантование активации на GPU: блок 32, тот же порядок, что host quantize_q8.
 __global__ void quantize_q8_kernel(const float* x, int8_t* q, float* d, uint32_t cols) {
     const uint32_t b = blockIdx.x;
@@ -405,14 +564,35 @@ bool matvec_ptq1_gemm_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows
     } else if (n <= 4) {
         matvec_ptq1_gemm_kernel<4><<<threads, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
                                                                     d_ad, d_out);
+    } else if (rows % 64 == 0 && cols % 512 == 0) {
+        // 2 строки x 4 токена, декод шарится между sub-потоками: 0,089 против 0,108 мс.
+        matvec_ptq1_gemm8_row2_kernel<64><<<rows / 64, 256, 0, rt_stream()>>>(
+            d_blocks, cols, rows, d_aq, d_ad, d_out);
     } else {
-        // 64 строки/блок: та же математика, но вдвое больше строк на блок, меньше блоков.
         matvec_ptq1_gemm_kernel<8, 64><<<(rows + 63) / 64, 256, 0, rt_stream()>>>(
             d_blocks, cols, rows, d_aq, d_ad, d_out);
     }
     return cudaGetLastError() == cudaSuccess;
 }
 
+
+bool matvec_ptq1_gemm8_row2_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                 const int8_t* d_aq, const float* d_ad, float* d_out,
+                                 uint32_t rb) {
+    if (!d_blocks || !d_aq || !d_ad || !d_out || rows == 0 || cols == 0 ||
+        cols % kPtq1Group != 0 || (rb != 32 && rb != 64) || rows % rb != 0 || cols % 512 != 0) {
+        return false;
+    }
+    const uint32_t blocks = rows / rb;
+    if (rb == 32) {
+        matvec_ptq1_gemm8_row2_kernel<32><<<blocks, 128, 0, rt_stream()>>>(d_blocks, cols, rows,
+                                                                           d_aq, d_ad, d_out);
+    } else {
+        matvec_ptq1_gemm8_row2_kernel<64><<<blocks, 256, 0, rt_stream()>>>(d_blocks, cols, rows,
+                                                                           d_aq, d_ad, d_out);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
 
 bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols) {
     if (!d_x || !d_q || !d_scale || cols == 0 || cols % 32 != 0) return false;

@@ -26,6 +26,9 @@ bool matvec_ptq1_gemm8_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t row
 // сложения, что у split4; хвостовые слоты читаются, но не используются.
 bool matvec_ptq1_gemm_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
                            const int8_t* d_aq, const float* d_ad, float* d_out, uint32_t n);
+// Срез 5: 8 токенов, 2 строки x 4 токена на поток, декод шарится между sub-потоками.
+bool matvec_ptq1_gemm8_row2_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                 const int8_t* d_aq, const float* d_ad, float* d_out, uint32_t rb);
 
 // Q8_0-квантование активации на GPU: d_q – cols байт, d_scale – cols/32 float.
 bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols);
