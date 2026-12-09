@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Срез 5: soak батча B=8 под принудительными вытеснениями арены.
+# Фазы выбираются через VELA_PHASES (например, "budget44").
 # Фазы 10 и 20 ГБ общего бюджета VRAM задают арену через --arena-mib
 # (10 ГБ: 6 ГБ весов + 4 ГиБ арены -> streaming с вытеснением каждый слой;
 # 20 ГБ: 6 + 14 ГиБ -> сразу resident, проверяется 0 OOM). Бюджет 44 ГБ - сумма
@@ -67,9 +68,14 @@ phase() {
     grep -E '^(gpu_batch batch=|gpu_batch steps=)' "$log" | tail -6
 }
 
-phase budget10 4096 2100 900
-phase budget20 14336 450 12000
-phase budget44 17408 450 12000
+for ph in ${VELA_PHASES:-budget10 budget20 budget44}; do
+    case "$ph" in
+        budget10) phase budget10 4096 2100 900 ;;
+        budget20) phase budget20 14336 330 4000 ;;
+        budget44) phase budget44 17408 330 4000 ;;
+        *) echo "unknown phase $ph"; fail=1 ;;
+    esac
+done
 
 echo "== soak rc=$fail card=$CARD total=${TOTAL}MiB"
 exit "$fail"
