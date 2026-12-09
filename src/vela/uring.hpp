@@ -25,6 +25,10 @@ public:
     // Завершение забирает poll_read() в том же потоке.
     bool submit_read(int fd, void* buf, size_t len, uint64_t off, char* err, size_t err_len);
 
+    // То же для записи: завершение также забирает poll_read().
+    bool submit_write(int fd, const void* buf, size_t len, uint64_t off, char* err,
+                      size_t err_len);
+
     // Неблокирующая проверка: 1 — готово (res в *result, 0 = ok), 0 — ещё нет,
     // -1 — ошибка кольца. Syscall не делает: читает CQ в общей памяти.
     int poll_read(int* result);
@@ -34,6 +38,9 @@ public:
     bool ready() const { return ring_fd_ >= 0; }
 
 private:
+    bool submit_op(uint8_t opcode, int fd, void* buf, size_t len, uint64_t off, char* err,
+                   size_t err_len);
+
     int ring_fd_ = -1;
     void* sq_mem_ = nullptr;
     void* sqes_ = nullptr;        // отдельный mmap массива SQE, без liburing

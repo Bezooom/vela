@@ -140,8 +140,8 @@ bool UringReader::read(int fd, void* buf, size_t len, uint64_t off, char* err, s
     return true;
 }
 
-bool UringReader::submit_read(int fd, void* buf, size_t len, uint64_t off, char* err,
-                              size_t err_len) {
+bool UringReader::submit_op(uint8_t opcode, int fd, void* buf, size_t len, uint64_t off,
+                            char* err, size_t err_len) {
     if (ring_fd_ < 0 || in_flight_) {
         seterr(err, err_len, "ring busy");
         return false;
@@ -154,7 +154,7 @@ bool UringReader::submit_read(int fd, void* buf, size_t len, uint64_t off, char*
     const uint32_t index = tail & sq_mask_;
     io_uring_sqe& sqe = sqes[index];
     std::memset(&sqe, 0, sizeof(sqe));
-    sqe.opcode = IORING_OP_READ;
+    sqe.opcode = opcode;
     sqe.flags = 0;
     sqe.fd = fd;
     sqe.off = off;
@@ -172,6 +172,16 @@ bool UringReader::submit_read(int fd, void* buf, size_t len, uint64_t off, char*
     }
     in_flight_ = true;
     return true;
+}
+
+bool UringReader::submit_read(int fd, void* buf, size_t len, uint64_t off, char* err,
+                              size_t err_len) {
+    return submit_op(IORING_OP_READ, fd, buf, len, off, err, err_len);
+}
+
+bool UringReader::submit_write(int fd, const void* buf, size_t len, uint64_t off, char* err,
+                               size_t err_len) {
+    return submit_op(IORING_OP_WRITE, fd, const_cast<void*>(buf), len, off, err, err_len);
 }
 
 int UringReader::poll_read(int* result) {

@@ -141,7 +141,7 @@ if(VELA_CUDA)
   add_test(NAME rt_gpu_arena COMMAND test_gpu_arena)
 
   # M4c: резидентная GPU-сессия – веса в VRAM один раз, состояние между токенами.
-  add_executable(velart_gpu src/rt/gpu_main.cpp src/rt/gpu_session.cpp
+  add_executable(velart_gpu src/rt/gpu_main.cpp src/rt/gpu_session.cpp src/vela/uring.cpp
                  src/rt/matvec_ptq1.cu src/rt/ssm_cuda.cu src/rt/attn_cuda.cu
                  src/rt/ffn_cuda.cu src/rt/fwht.cu)
   target_link_libraries(velart_gpu PRIVATE vela_rt cuda)

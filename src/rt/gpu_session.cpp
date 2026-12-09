@@ -11,6 +11,7 @@
 #include <rt/ptq1.hpp>
 #include <rt/ssm_cuda.hpp>
 #include <rt/stream.hpp>
+#include <vela/uring.hpp>
 
 #include <cuda.h>
 #include <fcntl.h>
@@ -19,6 +20,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -1343,6 +1347,16 @@ class PrefixCache {
 public:
     static constexpr size_t kCapBytes = 4ull << 30;  // потолок логического объёма
 
+    // Двухфазный контракт L3: submit не ждёт диск, завершение забирает poll;
+    // счётчики pinned-запросов - под alignas(64), чтобы не делить кэш-линии.
+    struct alignas(64) IoStatus {
+        std::atomic<uint64_t> submitted{0};
+        std::atomic<uint64_t> completed{0};
+        std::atomic<uint64_t> bytes{0};
+        std::atomic<uint64_t> errors{0};
+        std::atomic<uint32_t> inflight{0};
+    };
+
     PrefixCache() {
         if (const char* d = std::getenv("VELA_CACHE_DIR")) dir_ = d;
         else dir_ = "/tmp/vela-prefix-cache";
@@ -1352,14 +1366,38 @@ public:
             if (v > 0) mib = static_cast<size_t>(v);
         }
         ram_cap_ = mib << 20;
+        const char* sync = std::getenv("VELA_IO_SYNC");
+        io_sync_ = sync && *sync == '1';
     }
+
+    ~PrefixCache() { drain(true); }
 
     // Перед восстановлением блоб должен быть в pinned RAM: иначе pread с NVMe.
     bool ensure(PrefixCkpt& c) {
         if (c.data.pinned()) return true;
         if (c.data.file.empty()) return false;
+        (void)drain(true);  // файл должен быть дописан до конца
         uint8_t* p = nullptr;
         if (cudaMallocHost(reinterpret_cast<void**>(&p), c.data.size()) != cudaSuccess) return false;
+        if (!io_sync_ && ring_ready()) {
+            const int rfd = ::open(c.data.file.c_str(), O_RDONLY);
+            char err[128] = {0};
+            const bool ok = rfd >= 0 && ring_.read(rfd, p, c.data.size(), 0, err, sizeof err);
+            if (rfd >= 0) ::close(rfd);
+            if (ok) {
+                io_.submitted.fetch_add(1);
+                io_.completed.fetch_add(1);
+                io_.bytes.fetch_add(c.data.size());
+                ::unlink(c.data.file.c_str());
+                c.data.file.clear();
+                c.data.p = p;
+                ram_bytes_ += c.data.size();
+                l3_bytes_ -= c.data.size();
+                ++loads_;
+                return true;
+            }
+            std::fprintf(stderr, "prefix_cache L3 read failed (%s), fallback pread\n", err);
+        }
         const int fd = ::open(c.data.file.c_str(), O_RDONLY);
         if (fd < 0) {
             cudaFreeHost(p);
@@ -1445,13 +1483,94 @@ public:
     size_t spills() const { return spills_; }
     size_t loads() const { return loads_; }
     size_t ram_cap() const { return ram_cap_; }
+    bool ring_ok() const { return ring_ok_; }
+    bool io_sync() const { return io_sync_; }
+    uint64_t io_submitted() const { return io_.submitted.load(); }
+    uint64_t io_completed() const { return io_.completed.load(); }
+    uint64_t io_bytes() const { return io_.bytes.load(); }
+    uint64_t io_errors() const { return io_.errors.load(); }
+    size_t io_inflight() const { return pending_.size(); }
 
 private:
+    struct PendingWrite {
+        int fd = -1;
+        uint8_t* p = nullptr;
+        size_t n = 0;
+    };
+
+    bool ring_ready() {
+        if (ring_tried_) return ring_ok_;
+        ring_tried_ = true;
+        char err[128] = {0};
+        ring_ok_ = ring_.init(8, err, sizeof err);
+        if (!ring_ok_) {
+            std::fprintf(stderr, "prefix_cache L3: io_uring init failed (%s), pread/pwrite\n", err);
+        }
+        return ring_ok_;
+    }
+
+    bool drain(bool wait) {
+        if (pending_.empty()) return true;
+        while (!pending_.empty()) {
+            int res = 0;
+            const int r = ring_.poll_read(&res);
+            if (r == 1) {
+                PendingWrite w = pending_.front();
+                pending_.erase(pending_.begin());
+                if (w.fd >= 0) ::close(w.fd);
+                if (w.p) cudaFreeHost(w.p);
+                io_.inflight.fetch_sub(1);
+                if (res < 0) {
+                    io_.errors.fetch_add(1);
+                } else {
+                    io_.completed.fetch_add(1);
+                    io_.bytes.fetch_add(w.n);
+                }
+                continue;
+            }
+            if (r < 0) {
+                for (const PendingWrite& w : pending_) {
+                    if (w.fd >= 0) ::close(w.fd);
+                    if (w.p) cudaFreeHost(w.p);
+                    io_.inflight.fetch_sub(1);
+                    io_.errors.fetch_add(1);
+                }
+                pending_.clear();
+                return false;
+            }
+            if (!wait) return false;
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        return true;
+    }
+
     bool spill(PrefixCkpt& c) {
         if (!c.data.pinned()) return true;
         const size_t n = c.data.size();
         ::mkdir(dir_.c_str(), 0770);
         std::string path = dir_ + "/ckpt-" + std::to_string(++file_seq_) + ".bin";
+        if (!io_sync_ && ring_ready()) {
+            (void)drain(true);  // кольцо держит один запрос
+            const int afd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0660);
+            char err[128] = {0};
+            if (afd >= 0 && ring_.submit_write(afd, c.data.p, n, 0, err, sizeof err)) {
+                io_.submitted.fetch_add(1);
+                io_.inflight.fetch_add(1);
+                pending_.push_back(PendingWrite{afd, c.data.p, n});
+                c.data.p = nullptr;
+                c.data.file = path;
+                ram_bytes_ -= n;
+                l3_bytes_ += n;
+                ++spills_;
+                std::fprintf(stderr, "prefix_cache L3 submit %s bytes=%zu\n", path.c_str(), n);
+                return true;
+            }
+            if (afd >= 0) {
+                ::close(afd);
+                ::unlink(path.c_str());
+            }
+            std::fprintf(stderr, "prefix_cache L3 submit failed (%s), fallback pwrite\n", err);
+        }
         const int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0660);
         if (fd < 0) return false;
         size_t off = 0;
@@ -1520,6 +1639,12 @@ private:
 
     PrefixNode root_;
     std::string dir_;
+    vela::UringReader ring_;
+    bool ring_tried_ = false;
+    bool ring_ok_ = false;
+    bool io_sync_ = false;
+    IoStatus io_;
+    std::vector<PendingWrite> pending_;
     size_t ram_cap_ = 512ull << 20;
     size_t ram_bytes_ = 0;
     size_t l3_bytes_ = 0;
@@ -2820,7 +2945,8 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         std::fprintf(stderr,
                      "prefix_cache ckpts=%zu bytes_mib=%.1f hits=%zu hit_tokens=%zu "
                      "overflow=%zu shared_kv=%d cap_gran=%u mapped_mib=%.1f "
-                     "ram_mib=%.1f ram_cap_mib=%.1f l3_mib=%.1f spills=%zu loads=%zu\n",
+                     "ram_mib=%.1f ram_cap_mib=%.1f l3_mib=%.1f spills=%zu loads=%zu "
+                     "io_uring=%d io_submit=%llu io_done=%llu io_err=%llu io_inflight=%zu\n",
                      cache->count(), static_cast<double>(cache->bytes()) / 1048576.0,
                      cache->hits(), cache->hit_tokens(), cache->overflowed(),
                      s.shared_kv ? 1 : 0, s.kv_cap_gran,
@@ -2828,7 +2954,10 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                      static_cast<double>(cache->ram_bytes()) / 1048576.0,
                      static_cast<double>(cache->ram_cap()) / 1048576.0,
                      static_cast<double>(cache->l3_bytes()) / 1048576.0, cache->spills(),
-                     cache->loads());
+                     cache->loads(), cache->ring_ok() ? 1 : 0,
+                     static_cast<unsigned long long>(cache->io_submitted()),
+                     static_cast<unsigned long long>(cache->io_completed()),
+                     static_cast<unsigned long long>(cache->io_errors()), cache->io_inflight());
     }
     const size_t shown = tail ? s.layers.size() + s2.layers.size() : s.layers.size();
     std::fprintf(stderr,

@@ -75,6 +75,10 @@ grep -q 'cache_hit=2048' "$TMP/branch.err" || { echo "FAIL: no hit at 2048"; exi
 grep -q 'ckpts=2' "$TMP/branch.err" || { echo "FAIL: expected two checkpoints"; exit 1; }
 grep -Eq 'spills=[1-9]' "$TMP/branch.err" || { echo "FAIL: no L3 spill"; exit 1; }
 grep -Eq 'loads=[1-9]' "$TMP/branch.err" || { echo "FAIL: no L3 load"; exit 1; }
+grep -q 'io_uring=1' "$TMP/branch.err" || { echo "FAIL: io_uring L3 not active"; exit 1; }
+grep -Eq 'io_submit=[4-9]' "$TMP/branch.err" || { echo "FAIL: queued I/O missing"; exit 1; }
+grep -Eq 'io_done=[4-9]' "$TMP/branch.err" || { echo "FAIL: queued I/O not completed"; exit 1; }
+grep -q 'io_err=0' "$TMP/branch.err" || { echo "FAIL: queued I/O errors"; exit 1; }
 if ! "$BIN" batch "$MODEL" --prompts "$LP" --max-new 4 --ctx 3072 \
         > "$TMP/branch_cold.out" 2> /dev/null; then
     echo "FAIL: branching cold run failed"
