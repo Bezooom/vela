@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1379,6 +1380,17 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
 }
 
+// p95/p99 шага декода: сортировка только после петли, на горячем пути нет аллокаций.
+double step_percentile(const std::vector<double>& v, double p) {
+    if (v.empty()) return 0.0;
+    std::vector<double> t(v);
+    std::sort(t.begin(), t.end());
+    size_t i = static_cast<size_t>(std::ceil(p / 100.0 * static_cast<double>(t.size())));
+    if (i == 0) i = 1;
+    if (i > t.size()) i = t.size();
+    return t[i - 1];
+}
+
 }  // namespace
 
 int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
@@ -1565,12 +1577,18 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
             --active;
         }
     }
+    const char* trace_env = std::getenv("VELA_TRACE_STEPS");
+    const bool trace_steps = trace_env && *trace_env && std::strcmp(trace_env, "0") != 0;
+    std::vector<double> step_ms;
+    if (trace_steps) step_ms.reserve(p.max_new);
     int steps = 0;
     while (active > 0 && steps < p.max_new) {
+        const double st0 = now_ms();
         if (!decode_batch(s, ids.data(), pos.data(), B)) {
             std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
             return 1;
         }
+        if (trace_steps) step_ms.push_back(now_ms() - st0);
         for (uint32_t b = 0; b < B; ++b) {
             if (done[b]) continue;
             ids[b] = static_cast<int>(s.host_arg[b]);
@@ -1600,6 +1618,14 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                  B, ctx, s.layers.size() - 1, load_ms, ttft, decode, decoded, tps,
                  static_cast<unsigned long long>(s.arena ? s.arena->faults() : 0),
                  static_cast<unsigned long long>(s.arena ? s.arena->evictions() : 0));
+    if (trace_steps && !step_ms.empty()) {
+        std::fprintf(stderr,
+                     "gpu_batch steps=%zu step_p50_ms=%.2f step_p95_ms=%.2f "
+                     "step_p99_ms=%.2f step_max_ms=%.2f\n",
+                     step_ms.size(), step_percentile(step_ms, 50.0),
+                     step_percentile(step_ms, 95.0), step_percentile(step_ms, 99.0),
+                     *std::max_element(step_ms.begin(), step_ms.end()));
+    }
     s.g.close();
     return 0;
 }
