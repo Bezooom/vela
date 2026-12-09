@@ -14,6 +14,7 @@
 #include <vela/uring.hpp>
 
 #include <cuda.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1147,7 +1148,8 @@ bool copy_to_dev(void* dst, const void* src, size_t bytes) {
 // последовательности - непрерывный префикс, пригодный и для плоской копии,
 // и для страничного шаринга через CUDA VMM.
 
-bool checkpoint_state(Session& s, uint32_t b, uint32_t pos, PrefixCkpt& c, std::string& err) {
+bool capture_state_bytes(Session& s, uint32_t b, uint32_t pos, PrefixCkpt& c,
+                         std::string& err) {
     if (!activate(s)) {
         err = s.err;
         return false;
@@ -1160,46 +1162,9 @@ bool checkpoint_state(Session& s, uint32_t b, uint32_t pos, PrefixCkpt& c, std::
     c.hidden = s.hidden;
     c.kv_q = s.kv_q;
     c.layers = s.layers.size();
-    c.shares = s.shared_kv && s.kv_cap_gran != 0 && pos > 0 && pos < s.context &&
-               pos % s.kv_cap_gran == 0;
-    if (c.shares) {
-        size_t ssm_bytes = 0;
-        for (const Layer& L : s.layers) {
-            if (!L.attn) ssm_bytes += (L.state_floats + L.hist_floats) * sizeof(float);
-        }
-        if (!c.data.pinned() || c.data.size() != ssm_bytes) {
-            c.data.drop();
-            if (ssm_bytes && cudaMallocHost(reinterpret_cast<void**>(&c.data.p), ssm_bytes) !=
-                                 cudaSuccess) {
-                c.data.p = nullptr;
-                err = "ckpt: ssm pinned allocation failed";
-                return false;
-            }
-            c.data.n = ssm_bytes;
-        }
-        size_t off = 0;
-        for (size_t i = 0; i < s.layers.size(); ++i) {
-            Layer& L = s.layers[i];
-            if (L.attn) {
-                KvShare sk, sv;
-                if (!export_prefix(s, i, b, pos, &sk, &sv)) {
-                    err = s.err;
-                    return false;
-                }
-                c.kv_k.push_back(sk);
-                c.kv_v.push_back(sv);
-                continue;
-            }
-            const size_t n = (L.state_floats + L.hist_floats) * sizeof(float);
-            if (!copy_to_host(c.data.data() + off, state_of(L, b), n)) {
-                err = std::string("ckpt: ssm download failed: ") +
-                      cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-            off += n;
-        }
-        return true;
-    }
+    c.shares = false;
+    c.kv_k.clear();
+    c.kv_v.clear();
     const size_t total = ckpt_bytes(s, pos);
     if (!c.data.pinned() || c.data.size() != total) {
         c.data.drop();
@@ -1229,7 +1194,63 @@ bool checkpoint_state(Session& s, uint32_t b, uint32_t pos, PrefixCkpt& c, std::
                 }
             }
         } else if (!copy_to_host(c.data.data() + off, state_of(L, b), n)) {
-            err = "ckpt: ssm download failed";
+            err = std::string("ckpt: ssm download failed: ") +
+                  cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        off += n;
+    }
+    return true;
+}
+
+bool checkpoint_state(Session& s, uint32_t b, uint32_t pos, PrefixCkpt& c, std::string& err) {
+    const bool share = s.shared_kv && s.kv_cap_gran != 0 && pos > 0 && pos < s.context &&
+                       pos % s.kv_cap_gran == 0;
+    if (!share) return capture_state_bytes(s, b, pos, c, err);
+    if (!activate(s)) {
+        err = s.err;
+        return false;
+    }
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
+        err = "ckpt: stream sync failed";
+        return false;
+    }
+    c.pos = pos;
+    c.hidden = s.hidden;
+    c.kv_q = s.kv_q;
+    c.layers = s.layers.size();
+    c.shares = true;
+    size_t ssm_bytes = 0;
+    for (const Layer& L : s.layers) {
+        if (!L.attn) ssm_bytes += (L.state_floats + L.hist_floats) * sizeof(float);
+    }
+    if (!c.data.pinned() || c.data.size() != ssm_bytes) {
+        c.data.drop();
+        if (ssm_bytes && cudaMallocHost(reinterpret_cast<void**>(&c.data.p), ssm_bytes) !=
+                             cudaSuccess) {
+            c.data.p = nullptr;
+            err = "ckpt: ssm pinned allocation failed";
+            return false;
+        }
+        c.data.n = ssm_bytes;
+    }
+    size_t off = 0;
+    for (size_t i = 0; i < s.layers.size(); ++i) {
+        Layer& L = s.layers[i];
+        if (L.attn) {
+            KvShare sk, sv;
+            if (!export_prefix(s, i, b, pos, &sk, &sv)) {
+                err = s.err;
+                return false;
+            }
+            c.kv_k.push_back(sk);
+            c.kv_v.push_back(sv);
+            continue;
+        }
+        const size_t n = (L.state_floats + L.hist_floats) * sizeof(float);
+        if (!copy_to_host(c.data.data() + off, state_of(L, b), n)) {
+            err = std::string("ckpt: ssm download failed: ") +
+                  cudaGetErrorString(cudaGetLastError());
             return false;
         }
         off += n;
@@ -1360,6 +1381,7 @@ public:
     PrefixCache() {
         if (const char* d = std::getenv("VELA_CACHE_DIR")) dir_ = d;
         else dir_ = "/tmp/vela-prefix-cache";
+        ::mkdir(dir_.c_str(), 0770);  // родитель для L3 и xproc
         size_t mib = 512;  // L2 по умолчанию
         if (const char* m = std::getenv("VELA_CACHE_RAM_MIB")) {
             const long v = std::atol(m);
@@ -1368,6 +1390,8 @@ public:
         ram_cap_ = mib << 20;
         const char* sync = std::getenv("VELA_IO_SYNC");
         io_sync_ = sync && *sync == '1';
+        const char* xp = std::getenv("VELA_XPROC");
+        xproc_ = !(xp && *xp == '0');
     }
 
     ~PrefixCache() { drain(true); }
@@ -1484,6 +1508,12 @@ public:
     size_t loads() const { return loads_; }
     size_t ram_cap() const { return ram_cap_; }
     bool ring_ok() const { return ring_ok_; }
+    bool xproc_enabled() const { return xproc_; }
+    const std::string& dir() const { return dir_; }
+    size_t xproc_hits() const { return xproc_hits_; }
+    size_t xproc_pubs() const { return xproc_pubs_; }
+    void note_xproc_hit() { ++xproc_hits_; }
+    void note_xproc_pub() { ++xproc_pubs_; }
     bool io_sync() const { return io_sync_; }
     uint64_t io_submitted() const { return io_.submitted.load(); }
     uint64_t io_completed() const { return io_.completed.load(); }
@@ -1643,6 +1673,9 @@ private:
     bool ring_tried_ = false;
     bool ring_ok_ = false;
     bool io_sync_ = false;
+    bool xproc_ = true;
+    size_t xproc_hits_ = 0;
+    size_t xproc_pubs_ = 0;
     IoStatus io_;
     std::vector<PendingWrite> pending_;
     size_t ram_cap_ = 512ull << 20;
@@ -1657,6 +1690,205 @@ private:
     size_t hit_tokens_ = 0;
     size_t overflowed_ = 0;
 };
+
+// --- Срез 6: межпроцессный кэш. ----------------------------------------
+// Физика VMM другому процессу не видна, поэтому на диск кладутся байты KV
+// префикса и SSM в том же порядке, что и байтовый снапшот. Каталог:
+// <dir>/xproc/<geom>-<pos>-<pid>-<seq>/{meta,payload}; публикация через rename.
+struct XMeta {
+    char magic[8];
+    uint32_t version;
+    uint32_t hidden;
+    uint32_t pos;
+    uint32_t kv_q;
+    uint32_t layers;
+    uint32_t tokens;
+    uint64_t geom;
+    uint64_t payload;
+};
+static_assert(sizeof(XMeta) == 48, "XMeta layout");
+
+uint64_t xproc_geom(const Session& s) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(s.hidden);
+    mix(s.kv_q ? 1 : 0);
+    mix(s.layers.size());
+    for (const Layer& L : s.layers) {
+        mix(L.attn ? 1 : 0);
+        if (L.attn) {
+            mix(L.n_kv);
+            mix(L.head);
+            mix(L.kv_stride);
+        } else {
+            mix(L.state_floats);
+            mix(L.hist_floats);
+        }
+    }
+    return h;
+}
+
+bool io_write_all(int fd, const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t w = ::write(fd, b + off, n - off);
+        if (w <= 0) return false;
+        off += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+bool io_read_all(int fd, void* p, size_t n) {
+    uint8_t* b = static_cast<uint8_t*>(p);
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t r = ::read(fd, b + off, n - off);
+        if (r <= 0) return false;
+        off += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+std::string xproc_root(const PrefixCache& cache) { return cache.dir() + "/xproc"; }
+
+bool xproc_read_meta(const std::string& dir, XMeta* m, std::vector<int>* tokens) {
+    const int fd = ::open((dir + "/meta").c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = io_read_all(fd, m, sizeof *m);
+    if (ok && (m->tokens > (1u << 20) || m->payload > (8ull << 30))) ok = false;  // чужой каталог
+    if (ok && std::memcmp(m->magic, "VELAXC01", 8) == 0 && m->version == 1 && tokens) {
+        tokens->assign(m->tokens, 0);
+        ok = io_read_all(fd, tokens->data(), tokens->size() * sizeof(int));
+    }
+    ::close(fd);
+    return ok;
+}
+
+bool xproc_publish(PrefixCache& cache, Session& s, uint32_t b, uint32_t pos,
+                   const std::vector<int>& tokens, std::string& err) {
+    if (!cache.xproc_enabled() || pos == 0 || tokens.size() != pos || pos > s.context) return true;
+    PrefixCkpt ck;
+    if (!capture_state_bytes(s, b, pos, ck, err)) return false;
+
+    const std::string root = xproc_root(cache);
+    ::mkdir(root.c_str(), 0770);
+    const uint64_t geom = xproc_geom(s);
+    // дубль того же префикса не пишем
+    if (DIR* d = ::opendir(root.c_str())) {
+        while (const dirent* e = ::readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            XMeta m{};
+            std::vector<int> toks;
+            if (xproc_read_meta(root + "/" + e->d_name, &m, &toks) && m.geom == geom &&
+                m.pos == pos && toks == tokens) {
+                ::closedir(d);
+                return true;
+            }
+        }
+        ::closedir(d);
+    }
+
+    XMeta m{};
+    std::memcpy(m.magic, "VELAXC01", 8);
+    m.version = 1;
+    m.hidden = s.hidden;
+    m.pos = pos;
+    m.kv_q = s.kv_q ? 1 : 0;
+    m.layers = static_cast<uint32_t>(s.layers.size());
+    m.tokens = pos;
+    m.geom = geom;
+    m.payload = ck.data.size();
+
+    static std::atomic<uint32_t> seq{0};
+    const std::string stem = std::to_string(geom) + "-" + std::to_string(pos) + "-" +
+                             std::to_string(::getpid()) + "-" + std::to_string(seq.fetch_add(1));
+    const std::string tmp = root + "/tmp-" + stem;
+    const std::string dst = root + "/" + stem;
+    ::mkdir(tmp.c_str(), 0770);
+    bool ok = true;
+    const int mfd = ::open((tmp + "/meta").c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0660);
+    ok = mfd >= 0 && io_write_all(mfd, &m, sizeof m) &&
+         io_write_all(mfd, tokens.data(), tokens.size() * sizeof(int));
+    if (mfd >= 0) ::close(mfd);
+    if (ok) {
+        const int pfd = ::open((tmp + "/payload").c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0660);
+        ok = pfd >= 0 && io_write_all(pfd, ck.data.data(), ck.data.size());
+        if (pfd >= 0) ::close(pfd);
+    }
+    if (ok) ok = ::rename(tmp.c_str(), dst.c_str()) == 0;
+    if (!ok) {
+        ::unlink((tmp + "/meta").c_str());
+        ::unlink((tmp + "/payload").c_str());
+        ::rmdir(tmp.c_str());
+        err = "xproc: publish failed";
+        return false;
+    }
+    cache.note_xproc_pub();
+    return true;
+}
+
+bool xproc_find(PrefixCache& cache, Session& s, const std::vector<int>& prompt, PrefixCkpt& out,
+                uint32_t* matched, std::string& err) {
+    if (!cache.xproc_enabled()) return false;
+    const std::string root = xproc_root(cache);
+    const uint64_t geom = xproc_geom(s);
+    uint32_t best_pos = 0;
+    std::string best_dir;
+    if (DIR* d = ::opendir(root.c_str())) {
+        while (const dirent* e = ::readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            const std::string dir = root + "/" + e->d_name;
+            XMeta m{};
+            std::vector<int> toks;
+            if (!xproc_read_meta(dir, &m, &toks)) continue;
+            if (m.geom != geom || m.pos == 0 || m.pos > prompt.size() || m.pos > s.context ||
+                static_cast<uint32_t>(m.hidden) != s.hidden ||
+                (m.kv_q != 0) != s.kv_q ||
+                m.layers != s.layers.size() || toks.size() != m.pos ||
+                m.payload != ckpt_bytes(s, m.pos)) {
+                continue;
+            }
+            if (!std::equal(toks.begin(), toks.end(), prompt.begin())) continue;
+            if (m.pos > best_pos) {
+                best_pos = m.pos;
+                best_dir = dir;
+            }
+        }
+        ::closedir(d);
+    }
+    if (best_pos == 0) return false;
+
+    XMeta m{};
+    std::vector<int> toks;
+    if (!xproc_read_meta(best_dir, &m, &toks)) return false;
+    out = PrefixCkpt{};
+    out.pos = m.pos;
+    out.hidden = m.hidden;
+    out.kv_q = m.kv_q != 0;
+    out.layers = m.layers;
+    out.shares = false;
+    const size_t total = ckpt_bytes(s, m.pos);
+    if (total && cudaMallocHost(reinterpret_cast<void**>(&out.data.p), total) != cudaSuccess) {
+        out.data.p = nullptr;
+        err = "xproc: pinned allocation failed";
+        return false;
+    }
+    out.data.n = total;
+    const int fd = ::open((best_dir + "/payload").c_str(), O_RDONLY);
+    const bool ok = fd >= 0 && io_read_all(fd, out.data.data(), total);
+    if (fd >= 0) ::close(fd);
+    if (!ok) {
+        err = "xproc: payload read failed";
+        return false;
+    }
+    cache.note_xproc_hit();
+    *matched = m.pos;
+    return true;
+}
 
 
 
@@ -2679,7 +2911,23 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         const double pb_t0 = now_ms();
         if (cache) {
             PrefixCkpt* ck = cache->get(pr, &cache_hit);
-            if (ck && cache_hit > 0 && cache_hit < pr.size()) {
+            bool restored = false;
+            // Межпроцессный кэш может знать более длинный префикс, чем локальный:
+            // выбираем самое длинное совпадение, при равенстве - локальное (дешевле).
+            PrefixCkpt remote;
+            uint32_t rpos = 0;
+            const bool have_remote = cache->xproc_enabled() && cache_hit < pr.size() &&
+                                     xproc_find(*cache, s, pr, remote, &rpos, s.err);
+            if (have_remote && (cache_hit == 0 || rpos > cache_hit)) {
+                if (!restore_state(s, b, remote, s.err)) {
+                    std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                    return 1;
+                }
+                std::vector<int> pre(pr.begin(), pr.begin() + static_cast<std::ptrdiff_t>(rpos));
+                cache->put(pre, std::move(remote));  // далее агенты берут из RAM
+                cache_hit = rpos;
+                restored = true;
+            } else if (ck && cache_hit > 0 && cache_hit < pr.size()) {
                 if (!cache->ensure(*ck)) {
                     std::fprintf(stderr, "velart_gpu: ckpt: L3 prefetch failed\n");
                     return 1;
@@ -2688,15 +2936,16 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                     std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                     return 1;
                 }
-                at = cache_hit;
+                restored = true;
             } else {
                 cache_hit = 0;
-                if (s.shared_kv) {
-                    for (size_t li = 0; li < s.layers.size(); ++li) {
-                        if (s.layers[li].attn && !kv_layout_own(s, li, b)) {
-                            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
-                            return 1;
-                        }
+            }
+            if (restored && cache_hit > 0) at = cache_hit;
+            if (!restored && s.shared_kv) {
+                for (size_t li = 0; li < s.layers.size(); ++li) {
+                    if (s.layers[li].attn && !kv_layout_own(s, li, b)) {
+                        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                        return 1;
                     }
                 }
             }
@@ -2723,6 +2972,10 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                     std::vector<int> pre(pr.begin(),
                                          pr.begin() + static_cast<std::ptrdiff_t>(at));
                     cache->put(pre, std::move(c));
+                    if (cache->xproc_enabled() &&
+                        !xproc_publish(*cache, s, b, at, pre, s.err)) {
+                        std::fprintf(stderr, "velart_gpu: xproc publish: %s\n", s.err.c_str());
+                    }
                 }
             } else {
                 Session* halves[2] = {&s, &s2};
@@ -2946,7 +3199,8 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                      "prefix_cache ckpts=%zu bytes_mib=%.1f hits=%zu hit_tokens=%zu "
                      "overflow=%zu shared_kv=%d cap_gran=%u mapped_mib=%.1f "
                      "ram_mib=%.1f ram_cap_mib=%.1f l3_mib=%.1f spills=%zu loads=%zu "
-                     "io_uring=%d io_submit=%llu io_done=%llu io_err=%llu io_inflight=%zu\n",
+                     "io_uring=%d io_submit=%llu io_done=%llu io_err=%llu io_inflight=%zu "
+                     "xproc=%d xproc_hits=%zu xproc_pub=%zu\n",
                      cache->count(), static_cast<double>(cache->bytes()) / 1048576.0,
                      cache->hits(), cache->hit_tokens(), cache->overflowed(),
                      s.shared_kv ? 1 : 0, s.kv_cap_gran,
@@ -2957,7 +3211,8 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                      cache->loads(), cache->ring_ok() ? 1 : 0,
                      static_cast<unsigned long long>(cache->io_submitted()),
                      static_cast<unsigned long long>(cache->io_completed()),
-                     static_cast<unsigned long long>(cache->io_errors()), cache->io_inflight());
+                     static_cast<unsigned long long>(cache->io_errors()), cache->io_inflight(),
+                     cache->xproc_enabled() ? 1 : 0, cache->xproc_hits(), cache->xproc_pubs());
     }
     const size_t shown = tail ? s.layers.size() + s2.layers.size() : s.layers.size();
     std::fprintf(stderr,

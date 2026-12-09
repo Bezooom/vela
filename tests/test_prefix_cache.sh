@@ -19,7 +19,8 @@ trap 'rm -rf "$TMP"' EXIT
 run_case() {
     local kv=$1
     local tag="cached.$kv"
-    if ! "$BIN" batch "$MODEL" --prompts "$PROMPTS" --max-new 6 --ctx 512 \
+    if ! VELA_XPROC=0 VELA_CACHE_DIR="$TMP/cache-$kv" "$BIN" batch "$MODEL" \
+            --prompts "$PROMPTS" --max-new 6 --ctx 512 \
             --prefix-cache --ckpt-stride 128 --kv "$kv" > "$TMP/$tag.out" \
             2> "$TMP/$tag.err"; then
         echo "FAIL: cached run ($kv) failed"
@@ -35,7 +36,8 @@ run_case() {
         echo "FAIL: cache stats missing ($kv)"
         exit 1
     }
-    if ! "$BIN" batch "$MODEL" --prompts "$PROMPTS" --max-new 6 --ctx 512 \
+    if ! VELA_XPROC=0 VELA_CACHE_DIR="$TMP/cold-$kv" "$BIN" batch "$MODEL" \
+            --prompts "$PROMPTS" --max-new 6 --ctx 512 \
             --kv "$kv" > "$TMP/cold.$kv.out" 2> /dev/null; then
         echo "FAIL: cold run ($kv) failed"
         exit 1
@@ -63,8 +65,9 @@ SB=$(seq 7100 7107 | paste -sd,)
 SC=$(seq 7200 7207 | paste -sd,)
 SD=$(seq 7300 7307 | paste -sd,)
 LP="$PREFIX_A,$SA|$PREFIX_A,$SB|$PREFIX_B,$SC|$PREFIX_B,$SD"
-if ! VELA_CACHE_RAM_MIB=32 "$BIN" batch "$MODEL" --prompts "$LP" --max-new 4 --ctx 3072 \
-        --prefix-cache --ckpt-stride 1024 > "$TMP/branch.out" 2> "$TMP/branch.err"; then
+if ! VELA_XPROC=0 VELA_CACHE_RAM_MIB=32 VELA_CACHE_DIR="$TMP/branch-cache" "$BIN" batch "$MODEL" \
+        --prompts "$LP" --max-new 4 --ctx 3072 --prefix-cache --ckpt-stride 1024 \
+        > "$TMP/branch.out" 2> "$TMP/branch.err"; then
     echo "FAIL: branching run failed"
     tail -3 "$TMP/branch.err"
     exit 1
@@ -79,7 +82,8 @@ grep -q 'io_uring=1' "$TMP/branch.err" || { echo "FAIL: io_uring L3 not active";
 grep -Eq 'io_submit=[4-9]' "$TMP/branch.err" || { echo "FAIL: queued I/O missing"; exit 1; }
 grep -Eq 'io_done=[4-9]' "$TMP/branch.err" || { echo "FAIL: queued I/O not completed"; exit 1; }
 grep -q 'io_err=0' "$TMP/branch.err" || { echo "FAIL: queued I/O errors"; exit 1; }
-if ! "$BIN" batch "$MODEL" --prompts "$LP" --max-new 4 --ctx 3072 \
+if ! VELA_XPROC=0 VELA_CACHE_DIR="$TMP/branch-cold" "$BIN" batch "$MODEL" \
+        --prompts "$LP" --max-new 4 --ctx 3072 \
         > "$TMP/branch_cold.out" 2> /dev/null; then
     echo "FAIL: branching cold run failed"
     exit 1
@@ -92,3 +96,39 @@ if ! diff -q "$TMP/branch.tok" "$TMP/branch_cold.tok" > /dev/null; then
     exit 1
 fi
 echo "OK: shared prefixes 1024 and 2048 (branch checkpoint from a consumer), L3, tokens match cold prefill"
+
+# Межпроцессный кэш: первый процесс публикует снапшот на диск, второй
+# (новый процесс, пустая RAM-история) поднимает его оттуда.
+XP_PREFIX=$(seq 1000 2023 | paste -sd,)
+XP_A=$(seq 9000 9007 | paste -sd,)
+XP_B=$(seq 9100 9107 | paste -sd,)
+XP="$XP_PREFIX,$XP_A|$XP_PREFIX,$XP_B"
+XPD="$TMP/xproc"
+if ! VELA_CACHE_DIR="$XPD" "$BIN" batch "$MODEL" --prompts "$XP" --max-new 4 --ctx 2048 \
+        --prefix-cache --ckpt-stride 1024 > "$TMP/xw.out" 2> "$TMP/xw.err"; then
+    echo "FAIL: xproc writer failed"
+    tail -3 "$TMP/xw.err"
+    exit 1
+fi
+grep -Eq 'xproc_pub=[1-9]' "$TMP/xw.err" || { echo "FAIL: xproc published nothing"; exit 1; }
+if ! VELA_CACHE_DIR="$XPD" "$BIN" batch "$MODEL" --prompts "$XP" --max-new 4 --ctx 2048 \
+        --prefix-cache --ckpt-stride 1024 > "$TMP/xr.out" 2> "$TMP/xr.err"; then
+    echo "FAIL: xproc reader failed"
+    tail -3 "$TMP/xr.err"
+    exit 1
+fi
+grep -Eq 'xproc_hits=[1-9]' "$TMP/xr.err" || { echo "FAIL: reader used no disk entry"; exit 1; }
+grep -q 'cache_hit=1024' "$TMP/xr.err" || { echo "FAIL: reader did not restore the shared prefix"; exit 1; }
+if ! VELA_XPROC=0 VELA_CACHE_DIR="$TMP/xproc-cold" "$BIN" batch "$MODEL" --prompts "$XP" \
+        --max-new 4 --ctx 2048 > "$TMP/xc.out" 2> /dev/null; then
+    echo "FAIL: xproc cold run failed"
+    exit 1
+fi
+awk '{print $1, $3}' "$TMP/xr.out" | sort > "$TMP/xr.tok"
+awk '{print $1, $3}' "$TMP/xc.out" | sort > "$TMP/xc.tok"
+if ! diff -q "$TMP/xr.tok" "$TMP/xc.tok" > /dev/null; then
+    echo "FAIL: cross-process tokens differ from cold prefill"
+    diff "$TMP/xr.tok" "$TMP/xc.tok" | head
+    exit 1
+fi
+echo "OK: cross-process cache published and reused by a new process, tokens match cold prefill"
