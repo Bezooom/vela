@@ -97,6 +97,57 @@ if ! diff -q "$TMP/branch.tok" "$TMP/branch_cold.tok" > /dev/null; then
 fi
 echo "OK: shared prefixes 1024 and 2048 (branch checkpoint from a consumer), L3, tokens match cold prefill"
 
+# K8/V4 с общими страницами: stride упаковки дополнен до 256 байт, гранула 1024.
+KV_PREFIX=$(seq 1000 2023 | paste -sd,)
+KVA=$(seq 7700 7707 | paste -sd,)
+KVB=$(seq 7800 7807 | paste -sd,)
+KP="$KV_PREFIX,$KVA|$KV_PREFIX,$KVB"
+if ! VELA_XPROC=0 VELA_CACHE_DIR="$TMP/kvq-cache" "$BIN" batch "$MODEL" --prompts "$KP" \
+        --max-new 4 --ctx 2048 --prefix-cache --ckpt-stride 1024 --kv k8v4 \
+        > "$TMP/kvq.out" 2> "$TMP/kvq.err"; then
+    echo "FAIL: kvq shared run failed"
+    tail -3 "$TMP/kvq.err"
+    exit 1
+fi
+grep -q 'shared_kv=1' "$TMP/kvq.err" || { echo "FAIL: kvq sharing disabled"; exit 1; }
+grep -q 'cache_hit=1024' "$TMP/kvq.err" || { echo "FAIL: no kvq hit at 1024"; exit 1; }
+if ! VELA_XPROC=0 VELA_CACHE_DIR="$TMP/kvq-cold" "$BIN" batch "$MODEL" --prompts "$KP" \
+        --max-new 4 --ctx 2048 --kv k8v4 > "$TMP/kvq_cold.out" 2> /dev/null; then
+    echo "FAIL: kvq cold run failed"
+    exit 1
+fi
+awk '{print $1, $3}' "$TMP/kvq.out" | sort > "$TMP/kvq.tok"
+awk '{print $1, $3}' "$TMP/kvq_cold.out" | sort > "$TMP/kvq_cold.tok"
+diff -q "$TMP/kvq.tok" "$TMP/kvq_cold.tok" > /dev/null || {
+    echo "FAIL: kvq shared tokens differ"; diff "$TMP/kvq.tok" "$TMP/kvq_cold.tok" | head; exit 1; }
+echo "OK: K8/V4 shared prefix pages, tokens match cold prefill"
+
+# Квота диска: две публикации 32/64 при квоте 200 МиБ вытесняют старейшую.
+LRU_P=$(seq 100 163 | paste -sd,)
+LRU_A=$(seq 200 207 | paste -sd,)
+LRU_B=$(seq 300 307 | paste -sd,)
+LRU="$LRU_P,$LRU_A|$LRU_P,$LRU_B"
+LRUD="$TMP/lru"
+if ! VELA_XPROC_MIB=200 VELA_CACHE_DIR="$LRUD" "$BIN" batch "$MODEL" --prompts "$LRU" \
+        --max-new 4 --ctx 80 --prefix-cache --ckpt-stride 32 > "$TMP/lru_w.out" 2> "$TMP/lru_w.err"; then
+    echo "FAIL: LRU writer failed"
+    exit 1
+fi
+grep -q 'xproc evict' "$TMP/lru_w.err" || { echo "FAIL: quota did not evict"; exit 1; }
+N=$(find "$LRUD/xproc" -maxdepth 2 -name meta | wc -l)
+[ "$N" -eq 1 ] || { echo "FAIL: expected one entry after eviction, got $N"; exit 1; }
+if ! VELA_XPROC_MIB=200 VELA_CACHE_DIR="$LRUD" "$BIN" batch "$MODEL" --prompts "$LRU" \
+        --max-new 4 --ctx 80 --prefix-cache --ckpt-stride 32 > "$TMP/lru_r.out" 2> "$TMP/lru_r.err"; then
+    echo "FAIL: LRU reader failed"
+    exit 1
+fi
+grep -q 'cache_hit=64' "$TMP/lru_r.err" || { echo "FAIL: reader did not hit surviving entry"; exit 1; }
+awk '{print $1, $3}' "$TMP/lru_r.out" | sort > "$TMP/lru_r.tok"
+awk '{print $1, $3}' "$TMP/lru_w.out" | sort > "$TMP/lru_w.tok"
+diff -q "$TMP/lru_r.tok" "$TMP/lru_w.tok" > /dev/null || {
+    echo "FAIL: LRU reader tokens differ"; exit 1; }
+echo "OK: disk quota evicted the oldest entry, survivor reused, tokens match"
+
 # Межпроцессный кэш: первый процесс публикует снапшот на диск, второй
 # (новый процесс, пустая RAM-история) поднимает его оттуда.
 XP_PREFIX=$(seq 1000 2023 | paste -sd,)

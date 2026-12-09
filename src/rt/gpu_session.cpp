@@ -164,21 +164,22 @@ struct Session {
         for (KvVmm& m : kv_vmm) {
             const uint32_t n = static_cast<uint32_t>(m.post.size());
             for (uint32_t b = 0; b < n; ++b) {
+                const bool two = m.va_v != 0;
                 const CUdeviceptr b_k = m.va_k + static_cast<size_t>(b) * m.stride;
                 const CUdeviceptr b_v = m.va_v + static_cast<size_t>(b) * m.stride;
                 if (m.pre[b].mapped) {
                     cuMemUnmap(b_k, m.pre[b].bytes);
-                    cuMemUnmap(b_v, m.pre[b].bytes);
+                    if (two) cuMemUnmap(b_v, m.pre[b].bytes);
                     if (!m.pre[b].foreign) {
                         if (m.pre[b].hk) cuMemRelease(m.pre[b].hk);
-                        if (m.pre[b].hv) cuMemRelease(m.pre[b].hv);
+                        if (two && m.pre[b].hv) cuMemRelease(m.pre[b].hv);
                     }
                 }
                 if (m.post[b].mapped) {
                     cuMemUnmap(b_k + m.pre[b].bytes, m.post[b].bytes);
-                    cuMemUnmap(b_v + m.pre[b].bytes, m.post[b].bytes);
+                    if (two) cuMemUnmap(b_v + m.pre[b].bytes, m.post[b].bytes);
                     if (m.post[b].hk) cuMemRelease(m.post[b].hk);
-                    if (m.post[b].hv) cuMemRelease(m.post[b].hv);
+                    if (two && m.post[b].hv) cuMemRelease(m.post[b].hv);
                 }
             }
             if (m.va_k) cuMemAddressFree(m.va_k, m.stride * n);
@@ -556,6 +557,22 @@ bool vmm_map_new(CUdeviceptr at, size_t bytes, CUmemGenericAllocationHandle* h, 
     return true;
 }
 
+// K8/V4 упаковка на токен 8 + head + (head+1)/2 байт; чтобы префикс страницы был
+// непрерывен, stride округляется вверх до степени двойки, делящей гранулу.
+bool kvq_pad_stride(const Layer& L, size_t gran, uint32_t* out) {
+    const uint32_t need = 8u + L.head + (L.head + 1u) / 2u;
+    uint32_t st = 1u;
+    while (st < need) st <<= 1;
+    while (st <= 4096u) {
+        if (gran % (static_cast<size_t>(L.n_kv) * st) == 0) {
+            *out = st;
+            return true;
+        }
+        st <<= 1;
+    }
+    return false;
+}
+
 bool vmm_map_handle(CUdeviceptr at, size_t bytes, CUmemGenericAllocationHandle h, int device) {
     if (cuMemMap(at, bytes, 0, h, 0) != CUDA_SUCCESS) return false;
     vmm_access(at, bytes, device);
@@ -677,11 +694,27 @@ bool alloc_state(Session& s, uint32_t ctx) {
         Layer& L = s.layers[i];
         if (L.attn) {
             if (s.shared_kv) {
-                const size_t row = static_cast<size_t>(L.n_kv) * L.head * sizeof(uint16_t);
+                size_t gran = 0;
+                if (!vmm_probe(&gran)) {
+                    s.err = "shared kv: vmm probe failed";
+                    return false;
+                }
+                if (s.kv_q) {
+                    uint32_t st = 0;
+                    if (!kvq_pad_stride(L, gran, &st)) {
+                        s.err = "shared kv: kvq stride is not granule-friendly";
+                        return false;
+                    }
+                    L.kv_stride = st;
+                    L.kvq_bytes = static_cast<size_t>(ctx) * L.n_kv * st;
+                }
+                const size_t row = s.kv_q ? static_cast<size_t>(L.n_kv) * L.kv_stride
+                                          : static_cast<size_t>(L.n_kv) * L.head * sizeof(uint16_t);
                 KvVmm m;
                 m.stride = static_cast<size_t>(ctx) * row;
                 const size_t va_bytes = static_cast<size_t>(B) * m.stride;
-                if (!vmm_reserve(va_bytes, &m.va_k) || !vmm_reserve(va_bytes, &m.va_v)) {
+                if (!vmm_reserve(va_bytes, &m.va_k) ||
+                    (!s.kv_q && !vmm_reserve(va_bytes, &m.va_v))) {
                     s.err = "shared kv: vmm reserve failed";
                     return false;
                 }
@@ -689,9 +722,13 @@ bool alloc_state(Session& s, uint32_t ctx) {
                 // попадание - чужой префикс и маленький суффикс.
                 m.pre.resize(B);
                 m.post.resize(B);
-                L.kc = reinterpret_cast<uint16_t*>(m.va_k);
-                L.vc = reinterpret_cast<uint16_t*>(m.va_v);
-                L.kv_elems = static_cast<size_t>(ctx) * L.n_kv * L.head;
+                if (s.kv_q) {
+                    L.kvq = reinterpret_cast<uint8_t*>(m.va_k);
+                } else {
+                    L.kc = reinterpret_cast<uint16_t*>(m.va_k);
+                    L.vc = reinterpret_cast<uint16_t*>(m.va_v);
+                    L.kv_elems = static_cast<size_t>(ctx) * L.n_kv * L.head;
+                }
                 s.kv_vmm[i] = m;
                 continue;
             }
@@ -931,24 +968,25 @@ bool layer_acquire(Session& s, size_t i) {
 // префикс - чужая физика длины чекпойнта, суффикс - своя ровно с этой длины.
 void kv_unmap_seq(Session& s, size_t i, uint32_t b) {
     KvVmm& m = s.kv_vmm[i];
+    const bool two = m.va_v != 0;
     const CUdeviceptr b_k = m.va_k + static_cast<size_t>(b) * m.stride;
     const CUdeviceptr b_v = m.va_v + static_cast<size_t>(b) * m.stride;
     KvSeg& pr = m.pre[b];
     if (pr.mapped) {
         cuMemUnmap(b_k, pr.bytes);
-        cuMemUnmap(b_v, pr.bytes);
+        if (two) cuMemUnmap(b_v, pr.bytes);
         if (!pr.foreign) {
             if (pr.hk) cuMemRelease(pr.hk);
-            if (pr.hv) cuMemRelease(pr.hv);
+            if (two && pr.hv) cuMemRelease(pr.hv);
         }
         pr = KvSeg{};
     }
     KvSeg& po = m.post[b];
     if (po.mapped) {
         cuMemUnmap(b_k + pr.bytes, po.bytes);
-        cuMemUnmap(b_v + pr.bytes, po.bytes);
+        if (two) cuMemUnmap(b_v + pr.bytes, po.bytes);
         if (po.hk) cuMemRelease(po.hk);
-        if (po.hv) cuMemRelease(po.hv);
+        if (two && po.hv) cuMemRelease(po.hv);
         po = KvSeg{};
     }
 }
@@ -957,10 +995,11 @@ void kv_unmap_seq(Session& s, size_t i, uint32_t b) {
 bool kv_layout_own(Session& s, size_t i, uint32_t b) {
     KvVmm& m = s.kv_vmm[i];
     kv_unmap_seq(s, i, b);
+    const bool two = m.va_v != 0;
     const CUdeviceptr b_k = m.va_k + static_cast<size_t>(b) * m.stride;
     const CUdeviceptr b_v = m.va_v + static_cast<size_t>(b) * m.stride;
     if (!vmm_map_new(b_k, m.stride, &m.post[b].hk, s.device) ||
-        !vmm_map_new(b_v, m.stride, &m.post[b].hv, s.device)) {
+        (two && !vmm_map_new(b_v, m.stride, &m.post[b].hv, s.device))) {
         s.err = "shared kv: own mapping failed";
         return false;
     }
@@ -976,10 +1015,11 @@ bool kv_layout_shared(Session& s, size_t i, uint32_t b, const KvShare& sk, const
     kv_unmap_seq(s, i, b);
     const size_t post_bytes = m.stride - prefix_bytes;
     if (post_bytes == 0) return false;
+    const bool two = m.va_v != 0;
     const CUdeviceptr b_k = m.va_k + static_cast<size_t>(b) * m.stride;
     const CUdeviceptr b_v = m.va_v + static_cast<size_t>(b) * m.stride;
     if (!vmm_map_handle(b_k, prefix_bytes, sk.handle, s.device) ||
-        !vmm_map_handle(b_v, prefix_bytes, sv.handle, s.device)) {
+        (two && !vmm_map_handle(b_v, prefix_bytes, sv.handle, s.device))) {
         s.err = "shared kv: prefix mapping failed";
         return false;
     }
@@ -987,7 +1027,7 @@ bool kv_layout_shared(Session& s, size_t i, uint32_t b, const KvShare& sk, const
     m.pre[b].mapped = true;
     m.pre[b].foreign = true;
     if (!vmm_map_new(b_k + prefix_bytes, post_bytes, &m.post[b].hk, s.device) ||
-        !vmm_map_new(b_v + prefix_bytes, post_bytes, &m.post[b].hv, s.device)) {
+        (two && !vmm_map_new(b_v + prefix_bytes, post_bytes, &m.post[b].hv, s.device))) {
         s.err = "shared kv: suffix mapping failed";
         return false;
     }
@@ -1001,31 +1041,36 @@ bool kv_layout_shared(Session& s, size_t i, uint32_t b, const KvShare& sk, const
 bool export_prefix(Session& s, size_t i, uint32_t b, uint32_t pos, KvShare* sk, KvShare* sv) {
     Layer& L = s.layers[i];
     KvVmm& m = s.kv_vmm[i];
-    const size_t bytes = static_cast<size_t>(pos) * L.n_kv * L.head * sizeof(uint16_t);
+    const bool two = !s.kv_q;
+    const size_t bytes = two
+                             ? static_cast<size_t>(pos) * L.n_kv * L.head * sizeof(uint16_t)
+                             : static_cast<size_t>(pos) * L.n_kv * L.kv_stride;
     CUdeviceptr scratch_k = 0, scratch_v = 0;
-    if (!vmm_reserve(bytes, &scratch_k) || !vmm_reserve(bytes, &scratch_v)) {
+    if (!vmm_reserve(bytes, &scratch_k) || (two && !vmm_reserve(bytes, &scratch_v))) {
         s.err = "ckpt: prefix scratch reserve failed";
         return false;
     }
     CUmemGenericAllocationHandle hk{}, hv{};
     bool ok = vmm_map_new(scratch_k, bytes, &hk, s.device) &&
-              vmm_map_new(scratch_v, bytes, &hv, s.device);
+              (!two || vmm_map_new(scratch_v, bytes, &hv, s.device));
     if (ok) {
         const CUdeviceptr src_k = m.va_k + static_cast<size_t>(b) * m.stride;
-        const CUdeviceptr src_v = m.va_v + static_cast<size_t>(b) * m.stride;
         ok = cudaMemcpyAsync(reinterpret_cast<void*>(scratch_k),
-                             reinterpret_cast<const void*>(src_k), bytes, cudaMemcpyDeviceToDevice,
-                             s.stream) == cudaSuccess &&
-             cudaMemcpyAsync(reinterpret_cast<void*>(scratch_v),
-                             reinterpret_cast<const void*>(src_v), bytes, cudaMemcpyDeviceToDevice,
-                             s.stream) == cudaSuccess;
+                             reinterpret_cast<const void*>(src_k), bytes,
+                             cudaMemcpyDeviceToDevice, s.stream) == cudaSuccess;
+        if (ok && two) {
+            const CUdeviceptr src_v = m.va_v + static_cast<size_t>(b) * m.stride;
+            ok = cudaMemcpyAsync(reinterpret_cast<void*>(scratch_v),
+                                 reinterpret_cast<const void*>(src_v), bytes,
+                                 cudaMemcpyDeviceToDevice, s.stream) == cudaSuccess;
+        }
         if (ok && cudaStreamSynchronize(s.stream) != cudaSuccess) ok = false;
         if (!ok) s.err = std::string("ckpt: prefix copy: ") + cudaGetErrorString(cudaGetLastError());
     }
     cuMemUnmap(scratch_k, bytes);
-    cuMemUnmap(scratch_v, bytes);
+    if (two) cuMemUnmap(scratch_v, bytes);
     cuMemAddressFree(scratch_k, bytes);
-    cuMemAddressFree(scratch_v, bytes);
+    if (two) cuMemAddressFree(scratch_v, bytes);
     if (!ok) {
         if (hk) cuMemRelease(hk);
         if (hv) cuMemRelease(hv);
@@ -1033,7 +1078,7 @@ bool export_prefix(Session& s, size_t i, uint32_t b, uint32_t pos, KvShare* sk, 
         return false;
     }
     *sk = KvShare{hk, 0, bytes};
-    *sv = KvShare{hv, 0, bytes};
+    *sv = two ? KvShare{hv, 0, bytes} : *sk;
     return true;
 }
 
@@ -1305,7 +1350,9 @@ bool restore_state(Session& s, uint32_t b, const PrefixCkpt& c, std::string& err
                 const KvShare& sk = c.kv_k[j];
                 const KvShare& sv = c.kv_v[j];
                 size_t gran = 0;
-                const size_t prefix_bytes = static_cast<size_t>(c.pos) * L.n_kv * L.head * 2;
+                const size_t prefix_bytes =
+                    s.kv_q ? static_cast<size_t>(c.pos) * L.n_kv * L.kv_stride
+                           : static_cast<size_t>(c.pos) * L.n_kv * L.head * 2;
                 if (sk.bytes != sv.bytes || sk.bytes != prefix_bytes || !vmm_probe(&gran) ||
                     sk.bytes % gran != 0 || sk.offset % gran != 0) {
                     err = "ckpt: shared kv misaligned";
@@ -1315,7 +1362,7 @@ bool restore_state(Session& s, uint32_t b, const PrefixCkpt& c, std::string& err
                     err = s.err;
                     return false;
                 }
-                s.kv_shared_bytes += 2 * prefix_bytes;
+                s.kv_shared_bytes += (s.kv_q ? 1u : 2u) * prefix_bytes;
                 ++j;
                 continue;
             }
@@ -1392,6 +1439,10 @@ public:
         io_sync_ = sync && *sync == '1';
         const char* xp = std::getenv("VELA_XPROC");
         xproc_ = !(xp && *xp == '0');
+        if (const char* q = std::getenv("VELA_XPROC_MIB")) {
+            const long v = std::atol(q);
+            if (v >= 0) xproc_quota_ = static_cast<size_t>(v) << 20;
+        }
     }
 
     ~PrefixCache() { drain(true); }
@@ -1512,6 +1563,8 @@ public:
     const std::string& dir() const { return dir_; }
     size_t xproc_hits() const { return xproc_hits_; }
     size_t xproc_pubs() const { return xproc_pubs_; }
+    size_t xproc_quota() const { return xproc_quota_; }
+    void trim_disk(const std::string& keep) { enforce_xproc_quota(keep); }
     void note_xproc_hit() { ++xproc_hits_; }
     void note_xproc_pub() { ++xproc_pubs_; }
     bool io_sync() const { return io_sync_; }
@@ -1572,6 +1625,44 @@ private:
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
         return true;
+    }
+
+    // Квота диска: держим не больше xproc_quota_, вытесняем самые старые записи;
+    // только что опубликованную не трогаем, пока она не единственная.
+    void enforce_xproc_quota(const std::string& keep) {
+        const std::string root = dir_ + "/xproc";
+        struct Ent {
+            std::string path;
+            time_t mtime = 0;
+            size_t bytes = 0;
+        };
+        std::vector<Ent> ents;
+        if (DIR* d = ::opendir(root.c_str())) {
+            while (const dirent* e = ::readdir(d)) {
+                if (e->d_name[0] == '.') continue;
+                const std::string dir = root + "/" + e->d_name;
+                struct stat st {};
+                if (::stat((dir + "/payload").c_str(), &st) != 0) continue;
+                ents.push_back(Ent{dir, st.st_mtime, static_cast<size_t>(st.st_size)});
+            }
+            ::closedir(d);
+        }
+        size_t total = 0;
+        for (const Ent& e : ents) total += e.bytes;
+        std::sort(ents.begin(), ents.end(),
+                  [](const Ent& a, const Ent& b) { return a.mtime < b.mtime; });
+        size_t count = ents.size();
+        for (const Ent& e : ents) {
+            if (total <= xproc_quota_ || count <= 1) break;
+            if (e.path == keep) continue;
+            ::unlink((e.path + "/meta").c_str());
+            ::unlink((e.path + "/payload").c_str());
+            ::rmdir(e.path.c_str());
+            std::fprintf(stderr, "prefix_cache xproc evict %s bytes=%zu\n", e.path.c_str(),
+                         e.bytes);
+            total -= e.bytes;
+            --count;
+        }
     }
 
     bool spill(PrefixCkpt& c) {
@@ -1674,6 +1765,7 @@ private:
     bool ring_ok_ = false;
     bool io_sync_ = false;
     bool xproc_ = true;
+    size_t xproc_quota_ = 4096ull << 20;
     size_t xproc_hits_ = 0;
     size_t xproc_pubs_ = 0;
     IoStatus io_;
@@ -1828,6 +1920,7 @@ bool xproc_publish(PrefixCache& cache, Session& s, uint32_t b, uint32_t pos,
         return false;
     }
     cache.note_xproc_pub();
+    cache.trim_disk(dst);
     return true;
 }
 
@@ -2779,14 +2872,24 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     }
     const char* shared_env = std::getenv("VELA_SHARED_KV");
     const bool allow_shared = !(shared_env && *shared_env == '0');
-    if (p.prefix_cache && !p.kv_q && allow_shared) {
+    if (p.prefix_cache && allow_shared) {
         size_t gran = 0;
         bool ok = vmm_probe(&gran);
         uint32_t lcm = 1;
         if (ok) {
             for (const Layer& L : s.layers) {
                 if (!L.attn) continue;
-                const size_t row = static_cast<size_t>(L.n_kv) * L.head * sizeof(uint16_t);
+                size_t row = 0;
+                if (p.kv_q) {
+                    uint32_t st = 0;
+                    if (!kvq_pad_stride(L, gran, &st)) {
+                        ok = false;
+                        break;
+                    }
+                    row = static_cast<size_t>(L.n_kv) * st;
+                } else {
+                    row = static_cast<size_t>(L.n_kv) * L.head * sizeof(uint16_t);
+                }
                 if (row == 0 || gran % row != 0) {
                     ok = false;
                     break;
@@ -2826,8 +2929,6 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
             std::fprintf(stderr,
                          "prefix_cache shared kv disabled: layout not page-aligned\n");
         }
-    } else if (p.prefix_cache) {
-        std::fprintf(stderr, "prefix_cache shared kv disabled: K8/V4 stride\n");
     }
     if (!alloc_state(s, ctx)) {
         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
