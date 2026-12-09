@@ -18,6 +18,7 @@ void usage() {
                  "                    [--chunk N] [--arena] [--arena-mib M] [--kv f16|k8v4]\n"
                  "  velart_gpu batch FILE --prompts \"N,M|N,M\" --max-new K [--last L] [--ctx C]\n"
                  "                    [--arena] [--arena-mib M] [--kv f16|k8v4] [--pp2]\n"
+                 "                    [--prefix-cache [--ckpt-stride N]] [--prompts-file PATH]\n"
                  "  tokens: prompt token ids; sampling: argmax (temp=0)\n");
 }
 
@@ -96,6 +97,44 @@ int main(int argc, char** argv) {
             gp.arena_mib = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
             bp.arena = true;
             bp.arena_mib = gp.arena_mib;
+        } else if (f == "--prompts-file" && k + 1 < argc) {
+            if (!batch) {
+                usage();
+                return 2;
+            }
+            const char* path = argv[++k];
+            std::FILE* pf = std::fopen(path, "rb");
+            if (!pf) {
+                std::fprintf(stderr, "velart_gpu: cannot read prompts file %s\n", path);
+                return 2;
+            }
+            std::string text;
+            char buf[1 << 16];
+            size_t got = 0;
+            while ((got = std::fread(buf, 1, sizeof buf, pf)) > 0) text.append(buf, got);
+            std::fclose(pf);
+            for (char& c : text) {
+                if (c == '\n' || c == '\r') c = '|';
+            }
+            while (!text.empty() && text.back() == '|') text.pop_back();
+            if (!parse_prompts(text.c_str(), bp.prompts)) {
+                std::fprintf(stderr, "velart_gpu: bad prompts file %s\n", path);
+                return 2;
+            }
+        } else if (f == "--prefix-cache") {
+            if (!batch) {
+                usage();
+                return 2;
+            }
+            bp.prefix_cache = true;
+            if (bp.ckpt_stride == 0) bp.ckpt_stride = 1024;
+        } else if (f == "--ckpt-stride" && k + 1 < argc) {
+            if (!batch) {
+                usage();
+                return 2;
+            }
+            bp.prefix_cache = true;
+            bp.ckpt_stride = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
         } else if (f == "--pp2") {
             if (!batch) {
                 usage();

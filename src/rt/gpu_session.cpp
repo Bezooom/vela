@@ -804,6 +804,267 @@ uint16_t* vc_of(Layer& L, uint32_t b) {
 uint8_t* kvq_of(Layer& L, uint32_t b) {
     return L.kvq + static_cast<size_t>(b) * L.kvq_bytes;
 }
+// --- Срез 6: prefix cache и чекпойнты GDN-состояния. -------------------------
+// Снапшот - точные байты состояния последовательности на границе страйда:
+// KV used-позиций на слой внимания + state/hist на SSM-слой. Восстановление
+// копирует их в слот агента, поэтому арифметика продолжения совпадает с
+// холодным prefill бит-в-бит.
+struct PrefixCkpt {
+    uint32_t pos = 0;
+    uint32_t hidden = 0;
+    bool kv_q = false;
+    size_t layers = 0;
+    std::vector<uint8_t> data;
+};
+
+bool ckpt_layer_bytes(const Layer& L, uint32_t pos, bool kv_q, size_t* out) {
+    if (L.attn) {
+        *out = kv_q ? static_cast<size_t>(pos) * L.n_kv * L.kv_stride
+                    : 2ull * static_cast<size_t>(pos) * L.n_kv * L.head * sizeof(uint16_t);
+    } else {
+        *out = (L.state_floats + L.hist_floats) * sizeof(float);
+    }
+    return true;
+}
+
+size_t ckpt_bytes(const Session& s, uint32_t pos) {
+    size_t n = 0;
+    for (const Layer& L : s.layers) {
+        size_t b = 0;
+        ckpt_layer_bytes(L, pos, s.kv_q, &b);
+        n += b;
+    }
+    return n;
+}
+
+bool copy_to_host(void* dst, const void* src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+bool copy_to_dev(void* dst, const void* src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+// KV лежит head-major: (h * cap + pos) * head. Плоская копия теряет старшие
+// головы, когда pos < cap, поэтому копируем n_kv полос по pos элементов.
+bool copy2d_to_host(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width,
+                    size_t height) {
+    return cudaMemcpy2D(dst, dst_pitch, src, src_pitch, width, height,
+                        cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+bool copy2d_to_dev(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width,
+                   size_t height) {
+    return cudaMemcpy2D(dst, dst_pitch, src, src_pitch, width, height,
+                        cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+bool checkpoint_state(Session& s, uint32_t b, uint32_t pos, PrefixCkpt& c, std::string& err) {
+    if (!activate(s)) {
+        err = s.err;
+        return false;
+    }
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
+        err = "ckpt: stream sync failed";
+        return false;
+    }
+    c.pos = pos;
+    c.hidden = s.hidden;
+    c.kv_q = s.kv_q;
+    c.layers = s.layers.size();
+    c.data.resize(ckpt_bytes(s, pos));
+    size_t off = 0;
+    for (Layer& L : s.layers) {
+        size_t n = 0;
+        ckpt_layer_bytes(L, pos, s.kv_q, &n);
+        if (L.attn) {
+            if (s.kv_q) {
+                const size_t row = static_cast<size_t>(pos) * L.kv_stride;
+                if (!copy2d_to_host(c.data.data() + off, row, kvq_of(L, b),
+                                    static_cast<size_t>(s.context) * L.kv_stride, row,
+                                    L.n_kv)) {
+                    err = "ckpt: kvq download failed";
+                    return false;
+                }
+            } else {
+                const size_t row = static_cast<size_t>(pos) * L.head * sizeof(uint16_t);
+                const size_t pitch = static_cast<size_t>(s.context) * L.head * sizeof(uint16_t);
+                if (!copy2d_to_host(c.data.data() + off, row, kc_of(L, b), pitch, row, L.n_kv) ||
+                    !copy2d_to_host(c.data.data() + off + L.n_kv * row, row, vc_of(L, b), pitch,
+                                    row, L.n_kv)) {
+                    err = "ckpt: kv download failed";
+                    return false;
+                }
+            }
+        } else if (!copy_to_host(c.data.data() + off, state_of(L, b), n)) {
+            err = "ckpt: ssm download failed";
+            return false;
+        }
+        off += n;
+    }
+    return true;
+}
+
+bool restore_state(Session& s, uint32_t b, const PrefixCkpt& c, std::string& err) {
+    if (!activate(s)) {
+        err = s.err;
+        return false;
+    }
+    if (c.hidden != s.hidden || c.kv_q != s.kv_q || c.layers != s.layers.size() ||
+        c.data.size() != ckpt_bytes(s, c.pos)) {
+        err = "ckpt: geometry mismatch";
+        return false;
+    }
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
+        err = "ckpt: stream sync failed";
+        return false;
+    }
+    size_t off = 0;
+    for (Layer& L : s.layers) {
+        size_t n = 0;
+        ckpt_layer_bytes(L, c.pos, s.kv_q, &n);
+        if (L.attn) {
+            if (s.kv_q) {
+                const size_t row = static_cast<size_t>(c.pos) * L.kv_stride;
+                if (!copy2d_to_dev(kvq_of(L, b), static_cast<size_t>(s.context) * L.kv_stride,
+                                   c.data.data() + off, row, row, L.n_kv)) {
+                    err = "ckpt: kvq upload failed";
+                    return false;
+                }
+            } else {
+                const size_t row = static_cast<size_t>(c.pos) * L.head * sizeof(uint16_t);
+                const size_t pitch = static_cast<size_t>(s.context) * L.head * sizeof(uint16_t);
+                if (!copy2d_to_dev(kc_of(L, b), pitch, c.data.data() + off, row, row, L.n_kv) ||
+                    !copy2d_to_dev(vc_of(L, b), pitch, c.data.data() + off + L.n_kv * row, row, row,
+                                   L.n_kv)) {
+                    err = "ckpt: kv upload failed";
+                    return false;
+                }
+            }
+        } else if (!copy_to_dev(state_of(L, b), c.data.data() + off, n)) {
+            err = "ckpt: ssm upload failed";
+            return false;
+        }
+        off += n;
+    }
+    return true;
+}
+
+// Сжатое префиксное дерево: узел хранит сегмент токенов, чекпойнт - в конце
+// сегмента. Расхождение внутри узла делит его, чекпойнт остаётся на длинном пути.
+struct PrefixNode {
+    std::vector<int> tok;
+    std::vector<std::unique_ptr<PrefixNode>> kids;
+    std::unique_ptr<PrefixCkpt> ck;
+};
+
+class PrefixCache {
+public:
+    static constexpr size_t kCapBytes = 4ull << 30;  // потолок L1/L2 на процесс
+
+    PrefixCkpt* get(const std::vector<int>& prompt, uint32_t* matched) {
+        PrefixNode* node = &root_;
+        size_t i = 0;
+        PrefixCkpt* best = nullptr;
+        uint32_t best_len = 0;
+        while (i < prompt.size()) {
+            PrefixNode* next = nullptr;
+            for (auto& k : node->kids) {
+                if (!k->tok.empty() && k->tok[0] == prompt[i]) {
+                    next = k.get();
+                    break;
+                }
+            }
+            if (!next) break;
+            const size_t n = std::min(next->tok.size(), prompt.size() - i);
+            if (!std::equal(next->tok.begin(), next->tok.begin() + static_cast<std::ptrdiff_t>(n),
+                            prompt.begin() + static_cast<std::ptrdiff_t>(i))) {
+                break;
+            }
+            node = next;
+            i += n;
+            if (n < next->tok.size()) break;  // промпт кончился внутри узла
+            if (node->ck) {
+                best = node->ck.get();
+                best_len = static_cast<uint32_t>(i);
+            }
+        }
+        if (best) {
+            if (hits_ == SIZE_MAX) hits_ = 0;
+            ++hits_;
+            hit_tokens_ += best_len;
+        }
+        *matched = best_len;
+        return best;
+    }
+
+    bool put(const std::vector<int>& tokens, PrefixCkpt&& ck) {
+        if (bytes_ + ck.data.size() > kCapBytes) {
+            ++overflowed_;
+            return false;
+        }
+        insert(&root_, tokens.data(), tokens.size(), std::move(ck));
+        if (++count_ == 1) hits_ = 0;  // счётчик попаданий оживает после первого входа
+        return true;
+    }
+
+    size_t bytes() const { return bytes_; }
+    size_t count() const { return count_; }
+    size_t hits() const { return hits_ == SIZE_MAX ? 0 : hits_; }
+    size_t hit_tokens() const { return hit_tokens_; }
+    size_t overflowed() const { return overflowed_; }
+
+private:
+    void insert(PrefixNode* node, const int* tok, size_t n, PrefixCkpt&& ck) {
+        if (n == 0) {
+            node->ck = std::make_unique<PrefixCkpt>(std::move(ck));
+            bytes_ += node->ck->data.size();
+            return;
+        }
+        for (auto& k : node->kids) {
+            if (k->tok[0] != tok[0]) continue;
+            size_t common = 0;
+            const size_t cap = std::min(k->tok.size(), n);
+            while (common < cap && k->tok[common] == tok[common]) ++common;
+            if (common == k->tok.size()) {
+                insert(k.get(), tok + common, n - common, std::move(ck));
+                return;
+            }
+            // расхождение внутри ребра: делим узел
+            auto mid = std::make_unique<PrefixNode>();
+            mid->tok.assign(k->tok.begin() + static_cast<std::ptrdiff_t>(common), k->tok.end());
+            mid->kids = std::move(k->kids);
+            mid->ck = std::move(k->ck);
+            k->tok.resize(common);
+            k->ck.reset();
+            k->kids.clear();
+            k->kids.push_back(std::move(mid));
+            if (n > common) {
+                auto leaf = std::make_unique<PrefixNode>();
+                leaf->tok.assign(tok + common, tok + n);
+                leaf->ck = std::make_unique<PrefixCkpt>(std::move(ck));
+                bytes_ += leaf->ck->data.size();
+                k->kids.push_back(std::move(leaf));
+            } else {
+                k->ck = std::make_unique<PrefixCkpt>(std::move(ck));
+                bytes_ += k->ck->data.size();
+            }
+            return;
+        }
+        auto leaf = std::make_unique<PrefixNode>();
+        leaf->tok.assign(tok, tok + n);
+        leaf->ck = std::make_unique<PrefixCkpt>(std::move(ck));
+        bytes_ += leaf->ck->data.size();
+        node->kids.push_back(std::move(leaf));
+    }
+
+    PrefixNode root_;
+    size_t bytes_ = 0;
+    size_t count_ = 0;
+    size_t hits_ = SIZE_MAX;  // до первого входа попаданий ещё нет
+    size_t hit_tokens_ = 0;
+    size_t overflowed_ = 0;
+};
+
+
+
 
 bool run_ffn(Session& s, Layer& L, const float* in, float* out) {
     if (!copy_dev(s.d_post, in, s.hidden)) return false;
@@ -1628,6 +1889,10 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         max_prompt = std::max(max_prompt, static_cast<uint32_t>(pr.size()));
     }
 
+    if (p.prefix_cache && p.pp2) {
+        std::fprintf(stderr, "velart_gpu: prefix cache is single-device (no --pp2)\n");
+        return 2;
+    }
     Session s;
     Session s2;
     Session* tail = nullptr;  // PP=2: вторая половина стека на второй карте
@@ -1706,6 +1971,21 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     }
     const double load_ms = now_ms() - t_load0;
 
+    std::unique_ptr<PrefixCache> cache;
+    if (p.prefix_cache) {
+        if (s.streaming) {
+            std::fprintf(stderr, "velart_gpu: prefix cache needs a resident arena\n");
+            return 1;
+        }
+        if (p.ckpt_stride == 0 || p.ckpt_stride % kChunk != 0) {
+            std::fprintf(stderr, "velart_gpu: ckpt-stride must be a multiple of %u\n", kChunk);
+            return 2;
+        }
+        cache = std::make_unique<PrefixCache>();
+        std::fprintf(stderr, "prefix_cache stride=%u\n", p.ckpt_stride);
+    }
+
+
     int eos = -1;
     if (const GgufKv* e = s.g.find_kv("tokenizer.ggml.eos_token_id");
         e && e->kind == GgufKv::Kind::Int) {
@@ -1748,6 +2028,20 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     for (uint32_t b = 0; b < B; ++b) {
         const auto& pr = p.prompts[b];
         uint32_t at = 0;
+        uint32_t cache_hit = 0;
+        const double pb_t0 = now_ms();
+        if (cache) {
+            PrefixCkpt* ck = cache->get(pr, &cache_hit);
+            if (ck && cache_hit > 0 && cache_hit < pr.size()) {
+                if (!restore_state(s, b, *ck, s.err)) {
+                    std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                    return 1;
+                }
+                at = cache_hit;
+            } else {
+                cache_hit = 0;
+            }
+        }
         while (at < pr.size()) {
             const size_t take = std::min<size_t>(kChunk, pr.size() - at);
             const bool last = at + take == pr.size();
@@ -1761,6 +2055,16 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                     return 1;
                 }
                 at = next;
+                if (cache && at > 0 && at < pr.size() && at % p.ckpt_stride == 0) {
+                    PrefixCkpt c;
+                    if (!checkpoint_state(s, b, at, c, s.err)) {
+                        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                        return 1;
+                    }
+                    std::vector<int> pre(pr.begin(),
+                                         pr.begin() + static_cast<std::ptrdiff_t>(at));
+                    cache->put(pre, std::move(c));
+                }
             } else {
                 Session* halves[2] = {&s, &s2};
                 for (int h = 0; h < 2; ++h) {
@@ -1809,6 +2113,10 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                 }
                 at += n;
             }
+        }
+        if (cache) {
+            std::fprintf(stderr, "b%u prefill_ms=%.1f cache_hit=%u\n", b,
+                         now_ms() - pb_t0, cache_hit);
         }
         pos[b] = static_cast<uint32_t>(pr.size());
         ids[b] = static_cast<int>(argmax(tail ? tail->host_logits : s.host_logits));
@@ -1973,6 +2281,13 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     if (tail) {
         faults += s2.arena ? s2.arena->faults() : 0;
         evicts += s2.arena ? s2.arena->evictions() : 0;
+    }
+    if (cache) {
+        std::fprintf(stderr,
+                     "prefix_cache ckpts=%zu bytes_mib=%.1f hits=%zu hit_tokens=%zu "
+                     "overflow=%zu\n",
+                     cache->count(), static_cast<double>(cache->bytes()) / 1048576.0,
+                     cache->hits(), cache->hit_tokens(), cache->overflowed());
     }
     const size_t shown = tail ? s.layers.size() + s2.layers.size() : s.layers.size();
     std::fprintf(stderr,

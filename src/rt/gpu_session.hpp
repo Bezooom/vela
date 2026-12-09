@@ -34,6 +34,9 @@ struct GpuBatchParams {
     uint32_t arena_mib = 0;
     bool kv_q = false;
     bool pp2 = false;  // PP=2: слои пополам на две карты; только batch, B >= 2
+    // Срез 6: prefix cache с чекпойнтами состояния на границах страйда.
+    bool prefix_cache = false;
+    uint32_t ckpt_stride = 0;  // кратно kChunk; 0 – выключено
 };
 
 int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out);

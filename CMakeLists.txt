@@ -249,5 +249,8 @@ if(VELA_CUDA)
              COMMAND test_stack_gpu $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF} 15 1 2 3 4)
     add_test(NAME rt_session_gpu COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_session.sh
              $<TARGET_FILE:velart_gpu> $<TARGET_FILE:velart> ${VELA_BONSAI_GGUF})
+    add_test(NAME prefix_cache
+             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefix_cache.sh
+             $<TARGET_FILE:velart_gpu> ${VELA_BONSAI_GGUF})
   endif()
 endif()
