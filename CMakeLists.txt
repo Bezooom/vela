@@ -144,7 +144,7 @@ if(VELA_CUDA)
   add_executable(velart_gpu src/rt/gpu_main.cpp src/rt/gpu_session.cpp
                  src/rt/matvec_ptq1.cu src/rt/ssm_cuda.cu src/rt/attn_cuda.cu
                  src/rt/ffn_cuda.cu src/rt/fwht.cu)
-  target_link_libraries(velart_gpu PRIVATE vela_rt)
+  target_link_libraries(velart_gpu PRIVATE vela_rt cuda)
   target_include_directories(velart_gpu PRIVATE src)
   target_compile_options(velart_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>)
 endif()

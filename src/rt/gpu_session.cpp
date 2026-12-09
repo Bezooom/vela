@@ -12,6 +12,10 @@
 #include <rt/ssm_cuda.hpp>
 #include <rt/stream.hpp>
 
+#include <cuda.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -119,6 +123,25 @@ struct Layer {
     size_t hist_floats = 0;   // SSM: float истории свёртки на последовательность
 };
 
+// Срез 6, шаг 2: KV одного attention-слоя на VMM. VA последовательности -
+// [префикс страйда][суффикс]; префикс мапится лениво, чтобы агент с попаданием
+// в кэш не выделял своей физики под общий префикс.
+struct KvPre {
+    CUmemGenericAllocationHandle hk{};
+    CUmemGenericAllocationHandle hv{};
+    bool mapped = false;
+    bool foreign = false;  // физика продюсера: не освобождать
+};
+struct KvVmm {
+    CUdeviceptr va_k = 0;
+    CUdeviceptr va_v = 0;
+    size_t stride = 0;     // байт на последовательность в каждом буфере
+    size_t pre = 0;        // байт префикса страйда
+    size_t post = 0;       // байт суффикса
+    std::vector<KvPre> pre_h;                 // по последовательностям
+    std::vector<CUmemGenericAllocationHandle> hk_post, hv_post;  // по последовательностям
+};
+
 struct Session {
     ~Session() {
         cudaSetDevice(device);  // PP=2: два сеанса на разных картах, освобождать на своей
@@ -126,6 +149,25 @@ struct Session {
         if (batch_graph) cudaGraphExecDestroy(batch_graph);
         for (cudaGraphExec_t& g : group_graph) {
             if (g) cudaGraphExecDestroy(g);
+        }
+        for (KvVmm& m : kv_vmm) {
+            const uint32_t n = static_cast<uint32_t>(m.hk_post.size());
+            for (uint32_t b = 0; b < n; ++b) {
+                if (m.pre_h[b].mapped) {
+                    cuMemUnmap(m.va_k + static_cast<size_t>(b) * m.stride, m.pre);
+                    cuMemUnmap(m.va_v + static_cast<size_t>(b) * m.stride, m.pre);
+                    if (!m.pre_h[b].foreign) {
+                        if (m.pre_h[b].hk) cuMemRelease(m.pre_h[b].hk);
+                        if (m.pre_h[b].hv) cuMemRelease(m.pre_h[b].hv);
+                    }
+                }
+                cuMemUnmap(m.va_k + static_cast<size_t>(b) * m.stride + m.pre, m.post);
+                cuMemUnmap(m.va_v + static_cast<size_t>(b) * m.stride + m.pre, m.post);
+                if (m.hk_post[b]) cuMemRelease(m.hk_post[b]);
+                if (m.hv_post[b]) cuMemRelease(m.hv_post[b]);
+            }
+            if (m.va_k) cuMemAddressFree(m.va_k, m.stride * n);
+            if (m.va_v) cuMemAddressFree(m.va_v, m.stride * n);
         }
         if (ev_ready) cudaEventDestroy(ev_ready);
         if (ev_done) cudaEventDestroy(ev_done);
@@ -214,6 +256,15 @@ struct Session {
     float* d_gate8 = nullptr;
     float* d_obuf8 = nullptr;
     float* d_scores8 = nullptr;
+
+    // Срез 6, шаг 2: KV на VMM. Префикс агента может отображать физические
+    // страницы продюсера, суффикс остаётся в собственной физической памяти.
+    bool shared_kv = false;
+    uint32_t kv_cap_gran = 0;         // позиций на 2-МиБ гранулу
+    std::vector<KvVmm> kv_vmm;        // по локальным слоям, заполнены attn
+    std::vector<char> kv_prefix_shared;  // по последовательностям
+    size_t kv_shared_bytes = 0;          // сколько KV-байт отображено на чужую физику
+    uint32_t kv_share_pos = 0;           // длина префикса, которую делят страницы
 
     // Срез 3: пул 4-МиБ страниц для состояния SSM и KV.
     bool use_arena = false;
@@ -439,6 +490,65 @@ bool load_model(Session& s, const char* path, int first_layer, int last_layer, b
     return true;
 }
 
+// --- Срез 6, шаг 2: VMM. ------------------------------------------------
+bool vmm_probe(size_t* gran) {
+    static size_t cached = 0;
+    if (cached) {
+        *gran = cached;
+        return true;
+    }
+    if (cuInit(0) != CUDA_SUCCESS) return false;
+    cudaFree(nullptr);  // инициализировать runtime-контекст
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 0;
+    if (cuMemGetAllocationGranularity(gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+        CUDA_SUCCESS) {
+        return false;
+    }
+    cached = *gran;
+    return true;
+}
+
+bool vmm_reserve(size_t bytes, CUdeviceptr* va) {
+    size_t gran = 0;
+    if (!vmm_probe(&gran) || bytes == 0 || bytes % gran != 0) return false;
+    return cuMemAddressReserve(va, bytes, 0, 0, 0) == CUDA_SUCCESS;
+}
+
+void vmm_access(CUdeviceptr va, size_t bytes, int device) {
+    CUmemAccessDesc desc{};
+    desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    desc.location.id = device;
+    desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    cuMemSetAccess(va, bytes, &desc, 1);
+}
+
+// Каждая mapping ровно по размеру физической аллокации: драйвер не разрешает
+// ни частичный unmap, ни map куска handle. Поэтому префикс страйда и суффикс -
+// отдельные аллокации на каждую последовательность.
+bool vmm_map_new(CUdeviceptr at, size_t bytes, CUmemGenericAllocationHandle* h, int device) {
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = device;
+    if (cuMemCreate(h, bytes, &prop, 0) != CUDA_SUCCESS) return false;
+    if (cuMemMap(at, bytes, 0, *h, 0) != CUDA_SUCCESS) {
+        cuMemRelease(*h);
+        *h = {};
+        return false;
+    }
+    vmm_access(at, bytes, device);
+    return true;
+}
+
+bool vmm_map_handle(CUdeviceptr at, size_t bytes, CUmemGenericAllocationHandle h, int device) {
+    if (cuMemMap(at, bytes, 0, h, 0) != CUDA_SUCCESS) return false;
+    vmm_access(at, bytes, device);
+    return true;
+}
+
 // Текущая карта и поток сеанса: после переключения на другую половину PP=2
 // все rt_* обёртки должны писать в поток этой половины.
 bool activate(Session& s) {
@@ -475,6 +585,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
         for (const Layer& L : s.layers) {
             uint64_t need = 0;
             if (L.attn) {
+                if (s.shared_kv) continue;  // KV на VMM, вне арены
                 if (s.kv_q) {
                     const uint32_t stride = 8 + L.head + (L.head + 1) / 2;
                     need = static_cast<uint64_t>(L.n_kv) * ctx * stride;
@@ -548,9 +659,46 @@ bool alloc_state(Session& s, uint32_t ctx) {
     }
     uint32_t host_cursor = 0;  // страница зеркала для следующего run
     const uint32_t B = s.batch ? s.batch : 1;
+    if (s.shared_kv) {
+        s.kv_vmm.assign(s.layers.size(), KvVmm{});
+        s.kv_prefix_shared.assign(B, 0);
+    }
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
         if (L.attn) {
+            if (s.shared_kv) {
+                const size_t row = static_cast<size_t>(L.n_kv) * L.head * sizeof(uint16_t);
+                KvVmm m;
+                m.stride = static_cast<size_t>(ctx) * row;
+                m.pre = static_cast<size_t>(s.kv_share_pos) * row;
+                m.post = m.stride - m.pre;
+                if (m.pre == 0 || m.post == 0) {
+                    s.err = "shared kv: stride must sit inside ctx";
+                    return false;
+                }
+                const size_t va_bytes = static_cast<size_t>(B) * m.stride;
+                if (!vmm_reserve(va_bytes, &m.va_k) || !vmm_reserve(va_bytes, &m.va_v)) {
+                    s.err = "shared kv: vmm reserve failed";
+                    return false;
+                }
+                m.pre_h.resize(B);
+                m.hk_post.resize(B);
+                m.hv_post.resize(B);
+                for (uint32_t b = 0; b < B; ++b) {
+                    const CUdeviceptr at_k = m.va_k + static_cast<size_t>(b) * m.stride + m.pre;
+                    const CUdeviceptr at_v = m.va_v + static_cast<size_t>(b) * m.stride + m.pre;
+                    if (!vmm_map_new(at_k, m.post, &m.hk_post[b], s.device) ||
+                        !vmm_map_new(at_v, m.post, &m.hv_post[b], s.device)) {
+                        s.err = "shared kv: post mapping failed";
+                        return false;
+                    }
+                }
+                L.kc = reinterpret_cast<uint16_t*>(m.va_k);
+                L.vc = reinterpret_cast<uint16_t*>(m.va_v);
+                L.kv_elems = static_cast<size_t>(ctx) * L.n_kv * L.head;
+                s.kv_vmm[i] = m;
+                continue;
+            }
             size_t n = 0;          // элементов kc на одну последовательность
             uint64_t per_seq = 0;  // байт состояния на одну последовательность
             if (s.kv_q) {
@@ -783,6 +931,23 @@ bool layer_acquire(Session& s, size_t i) {
     return true;
 }
 
+// Префикс страйда поднимается лениво: агент с попаданием в кэш чужой физики
+// не выделяет своей под общий префикс.
+bool kv_pre_own(Session& s, size_t i, uint32_t b) {
+    KvVmm& m = s.kv_vmm[i];
+    if (m.pre_h[b].mapped) return true;
+    const CUdeviceptr at_k = m.va_k + static_cast<size_t>(b) * m.stride;
+    const CUdeviceptr at_v = m.va_v + static_cast<size_t>(b) * m.stride;
+    if (!vmm_map_new(at_k, m.pre, &m.pre_h[b].hk, s.device) ||
+        !vmm_map_new(at_v, m.pre, &m.pre_h[b].hv, s.device)) {
+        s.err = "shared kv: prefix mapping failed";
+        return false;
+    }
+    m.pre_h[b].mapped = true;
+    m.pre_h[b].foreign = false;
+    return true;
+}
+
 void layer_dirty(Session& s, size_t i) {
     if (!s.streaming) return;
     s.arena->mark_dirty(s.layers[i].attn ? s.kv_run[i] : s.ssm_run[i]);
@@ -809,12 +974,65 @@ uint8_t* kvq_of(Layer& L, uint32_t b) {
 // KV used-позиций на слой внимания + state/hist на SSM-слой. Восстановление
 // копирует их в слот агента, поэтому арифметика продолжения совпадает с
 // холодным prefill бит-в-бит.
+struct KvShare {
+    CUmemGenericAllocationHandle handle{};
+    size_t offset = 0;
+    size_t bytes = 0;
+};
+
+// L2: снапшот лежит в pinned RAM; при переполнении квоты блоб уезжает в файл
+// (L3 NVMe) и при попадании читается обратно через pread.
+struct CkptBuf {
+    uint8_t* p = nullptr;
+    size_t n = 0;
+    std::string file;  // непустой - данные на NVMe
+    CkptBuf() = default;
+    CkptBuf(const CkptBuf&) = delete;
+    CkptBuf& operator=(const CkptBuf&) = delete;
+    CkptBuf(CkptBuf&& o) noexcept : p(o.p), n(o.n), file(std::move(o.file)) {
+        o.p = nullptr;
+        o.n = 0;
+        o.file.clear();
+    }
+    CkptBuf& operator=(CkptBuf&& o) noexcept {
+        if (this != &o) {
+            drop();
+            p = o.p;
+            n = o.n;
+            file = std::move(o.file);
+            o.p = nullptr;
+            o.n = 0;
+            o.file.clear();
+        }
+        return *this;
+    }
+    ~CkptBuf() { drop(); }
+    bool pinned() const { return p != nullptr; }
+    uint8_t* data() { return p; }
+    const uint8_t* data() const { return p; }
+    size_t size() const { return n; }
+    void drop() {
+        if (p) {
+            cudaFreeHost(p);
+            p = nullptr;
+        }
+        if (!file.empty()) {
+            ::unlink(file.c_str());
+            file.clear();
+        }
+        n = 0;
+    }
+};
+
 struct PrefixCkpt {
     uint32_t pos = 0;
     uint32_t hidden = 0;
     bool kv_q = false;
+    bool shares = false;  // KV не копируется: префикс агента мапится на физику продюсера
     size_t layers = 0;
-    std::vector<uint8_t> data;
+    std::vector<KvShare> kv_k;
+    std::vector<KvShare> kv_v;
+    CkptBuf data;  // SSM (shares) или KV+SSM (копия)
 };
 
 bool ckpt_layer_bytes(const Layer& L, uint32_t pos, bool kv_q, size_t* out) {
@@ -843,18 +1061,9 @@ bool copy_to_host(void* dst, const void* src, size_t bytes) {
 bool copy_to_dev(void* dst, const void* src, size_t bytes) {
     return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
 }
-// KV лежит head-major: (h * cap + pos) * head. Плоская копия теряет старшие
-// головы, когда pos < cap, поэтому копируем n_kv полос по pos элементов.
-bool copy2d_to_host(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width,
-                    size_t height) {
-    return cudaMemcpy2D(dst, dst_pitch, src, src_pitch, width, height,
-                        cudaMemcpyDeviceToHost) == cudaSuccess;
-}
-bool copy2d_to_dev(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width,
-                   size_t height) {
-    return cudaMemcpy2D(dst, dst_pitch, src, src_pitch, width, height,
-                        cudaMemcpyHostToDevice) == cudaSuccess;
-}
+// KV лежит token-major: (pos * n_kv + h) * head, поэтому первые pos позиций
+// последовательности - непрерывный префикс, пригодный и для плоской копии,
+// и для страничного шаринга через CUDA VMM.
 
 bool checkpoint_state(Session& s, uint32_t b, uint32_t pos, PrefixCkpt& c, std::string& err) {
     if (!activate(s)) {
@@ -869,26 +1078,68 @@ bool checkpoint_state(Session& s, uint32_t b, uint32_t pos, PrefixCkpt& c, std::
     c.hidden = s.hidden;
     c.kv_q = s.kv_q;
     c.layers = s.layers.size();
-    c.data.resize(ckpt_bytes(s, pos));
+    c.shares = s.shared_kv && s.kv_share_pos != 0 && pos == s.kv_share_pos;
+    if (c.shares) {
+        size_t ssm_bytes = 0;
+        for (const Layer& L : s.layers) {
+            if (!L.attn) ssm_bytes += (L.state_floats + L.hist_floats) * sizeof(float);
+        }
+        if (!c.data.pinned() || c.data.size() != ssm_bytes) {
+            c.data.drop();
+            if (ssm_bytes && cudaMallocHost(reinterpret_cast<void**>(&c.data.p), ssm_bytes) !=
+                                 cudaSuccess) {
+                c.data.p = nullptr;
+                err = "ckpt: ssm pinned allocation failed";
+                return false;
+            }
+            c.data.n = ssm_bytes;
+        }
+        size_t off = 0;
+        for (size_t i = 0; i < s.layers.size(); ++i) {
+            Layer& L = s.layers[i];
+            if (L.attn) {
+                KvVmm& m = s.kv_vmm[i];
+                if (!m.pre_h[b].mapped || m.pre_h[b].foreign) {
+                    err = "ckpt: shared prefix is not own physics";
+                    return false;
+                }
+                c.kv_k.push_back(KvShare{m.pre_h[b].hk, 0, m.pre});
+                c.kv_v.push_back(KvShare{m.pre_h[b].hv, 0, m.pre});
+                continue;
+            }
+            const size_t n = (L.state_floats + L.hist_floats) * sizeof(float);
+            if (!copy_to_host(c.data.data() + off, state_of(L, b), n)) {
+                err = "ckpt: ssm download failed";
+                return false;
+            }
+            off += n;
+        }
+        return true;
+    }
+    const size_t total = ckpt_bytes(s, pos);
+    if (!c.data.pinned() || c.data.size() != total) {
+        c.data.drop();
+        if (total && cudaMallocHost(reinterpret_cast<void**>(&c.data.p), total) != cudaSuccess) {
+            c.data.p = nullptr;
+            err = "ckpt: pinned allocation failed";
+            return false;
+        }
+        c.data.n = total;
+    }
     size_t off = 0;
     for (Layer& L : s.layers) {
         size_t n = 0;
         ckpt_layer_bytes(L, pos, s.kv_q, &n);
         if (L.attn) {
             if (s.kv_q) {
-                const size_t row = static_cast<size_t>(pos) * L.kv_stride;
-                if (!copy2d_to_host(c.data.data() + off, row, kvq_of(L, b),
-                                    static_cast<size_t>(s.context) * L.kv_stride, row,
-                                    L.n_kv)) {
+                if (!copy_to_host(c.data.data() + off, kvq_of(L, b), n)) {
                     err = "ckpt: kvq download failed";
                     return false;
                 }
             } else {
-                const size_t row = static_cast<size_t>(pos) * L.head * sizeof(uint16_t);
-                const size_t pitch = static_cast<size_t>(s.context) * L.head * sizeof(uint16_t);
-                if (!copy2d_to_host(c.data.data() + off, row, kc_of(L, b), pitch, row, L.n_kv) ||
-                    !copy2d_to_host(c.data.data() + off + L.n_kv * row, row, vc_of(L, b), pitch,
-                                    row, L.n_kv)) {
+                const size_t k = static_cast<size_t>(pos) * L.n_kv * L.head * sizeof(uint16_t);
+                if (!copy_to_host(c.data.data() + off, kc_of(L, b), k) ||
+                    !copy_to_host(c.data.data() + off + k, vc_of(L, b), k)) {
                     err = "ckpt: kv download failed";
                     return false;
                 }
@@ -907,14 +1158,89 @@ bool restore_state(Session& s, uint32_t b, const PrefixCkpt& c, std::string& err
         err = s.err;
         return false;
     }
-    if (c.hidden != s.hidden || c.kv_q != s.kv_q || c.layers != s.layers.size() ||
-        c.data.size() != ckpt_bytes(s, c.pos)) {
+    if (c.hidden != s.hidden || c.kv_q != s.kv_q || c.layers != s.layers.size()) {
         err = "ckpt: geometry mismatch";
+        return false;
+    }
+    if (!c.shares && c.data.size() != ckpt_bytes(s, c.pos)) {
+        err = "ckpt: size mismatch";
         return false;
     }
     if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
         err = "ckpt: stream sync failed";
         return false;
+    }
+    if (!c.shares && s.shared_kv) {
+        for (size_t i = 0; i < s.layers.size(); ++i) {
+            if (!s.layers[i].attn) continue;
+            if (!kv_pre_own(s, i, b)) {
+                err = s.err;
+                return false;
+            }
+        }
+    }
+    if (c.shares) {
+        if (!s.shared_kv || c.kv_k.size() != c.kv_v.size()) {
+            err = "ckpt: shared kv unavailable";
+            return false;
+        }
+        size_t ssm_bytes = 0;
+        for (const Layer& L : s.layers) {
+            if (!L.attn) ssm_bytes += (L.state_floats + L.hist_floats) * sizeof(float);
+        }
+        if (c.data.size() != ssm_bytes) {
+            err = "ckpt: ssm size mismatch";
+            return false;
+        }
+        size_t off = 0;
+        size_t j = 0;
+        for (size_t i = 0; i < s.layers.size(); ++i) {
+            Layer& L = s.layers[i];
+            if (L.attn) {
+                KvVmm& m = s.kv_vmm[i];
+                const KvShare& sk = c.kv_k[j];
+                const KvShare& sv = c.kv_v[j];
+                size_t gran = 0;
+                if (sk.bytes != sv.bytes || sk.bytes != m.pre || c.pos != s.kv_share_pos ||
+                    !vmm_probe(&gran) || sk.bytes % gran != 0) {
+                    err = "ckpt: shared kv misaligned";
+                    return false;
+                }
+                const CUdeviceptr vk = m.va_k + static_cast<size_t>(b) * m.stride;
+                const CUdeviceptr vv = m.va_v + static_cast<size_t>(b) * m.stride;
+                if (m.pre_h[b].mapped) {
+                    if (cuMemUnmap(vk, m.pre) != CUDA_SUCCESS ||
+                        cuMemUnmap(vv, m.pre) != CUDA_SUCCESS) {
+                        err = "ckpt: shared kv unmap failed";
+                        return false;
+                    }
+                    if (!m.pre_h[b].foreign) {
+                        if (m.pre_h[b].hk) cuMemRelease(m.pre_h[b].hk);
+                        if (m.pre_h[b].hv) cuMemRelease(m.pre_h[b].hv);
+                    }
+                }
+                if (!vmm_map_handle(vk, m.pre, sk.handle, s.device) ||
+                    !vmm_map_handle(vv, m.pre, sv.handle, s.device)) {
+                    err = "ckpt: shared kv mapping failed";
+                    return false;
+                }
+                m.pre_h[b].hk = {};
+                m.pre_h[b].hv = {};
+                m.pre_h[b].mapped = true;
+                m.pre_h[b].foreign = true;
+                s.kv_shared_bytes += 2 * m.pre;
+                ++j;
+                continue;
+            }
+            const size_t n = (L.state_floats + L.hist_floats) * sizeof(float);
+            if (!copy_to_dev(state_of(L, b), c.data.data() + off, n)) {
+                err = "ckpt: ssm upload failed";
+                return false;
+            }
+            off += n;
+        }
+        s.kv_prefix_shared[b] = 1;
+        return true;
     }
     size_t off = 0;
     for (Layer& L : s.layers) {
@@ -922,18 +1248,15 @@ bool restore_state(Session& s, uint32_t b, const PrefixCkpt& c, std::string& err
         ckpt_layer_bytes(L, c.pos, s.kv_q, &n);
         if (L.attn) {
             if (s.kv_q) {
-                const size_t row = static_cast<size_t>(c.pos) * L.kv_stride;
-                if (!copy2d_to_dev(kvq_of(L, b), static_cast<size_t>(s.context) * L.kv_stride,
-                                   c.data.data() + off, row, row, L.n_kv)) {
+                if (!copy_to_dev(kvq_of(L, b), c.data.data() + off, n)) {
                     err = "ckpt: kvq upload failed";
                     return false;
                 }
             } else {
-                const size_t row = static_cast<size_t>(c.pos) * L.head * sizeof(uint16_t);
-                const size_t pitch = static_cast<size_t>(s.context) * L.head * sizeof(uint16_t);
-                if (!copy2d_to_dev(kc_of(L, b), pitch, c.data.data() + off, row, row, L.n_kv) ||
-                    !copy2d_to_dev(vc_of(L, b), pitch, c.data.data() + off + L.n_kv * row, row, row,
-                                   L.n_kv)) {
+                const size_t k =
+                    static_cast<size_t>(c.pos) * L.n_kv * L.head * sizeof(uint16_t);
+                if (!copy_to_dev(kc_of(L, b), c.data.data() + off, k) ||
+                    !copy_to_dev(vc_of(L, b), c.data.data() + off + k, k)) {
                     err = "ckpt: kv upload failed";
                     return false;
                 }
@@ -957,7 +1280,50 @@ struct PrefixNode {
 
 class PrefixCache {
 public:
-    static constexpr size_t kCapBytes = 4ull << 30;  // потолок L1/L2 на процесс
+    static constexpr size_t kCapBytes = 4ull << 30;  // потолок логического объёма
+
+    PrefixCache() {
+        if (const char* d = std::getenv("VELA_CACHE_DIR")) dir_ = d;
+        else dir_ = "/tmp/vela-prefix-cache";
+        size_t mib = 512;  // L2 по умолчанию
+        if (const char* m = std::getenv("VELA_CACHE_RAM_MIB")) {
+            const long v = std::atol(m);
+            if (v > 0) mib = static_cast<size_t>(v);
+        }
+        ram_cap_ = mib << 20;
+    }
+
+    // Перед восстановлением блоб должен быть в pinned RAM: иначе pread с NVMe.
+    bool ensure(PrefixCkpt& c) {
+        if (c.data.pinned()) return true;
+        if (c.data.file.empty()) return false;
+        uint8_t* p = nullptr;
+        if (cudaMallocHost(reinterpret_cast<void**>(&p), c.data.size()) != cudaSuccess) return false;
+        const int fd = ::open(c.data.file.c_str(), O_RDONLY);
+        if (fd < 0) {
+            cudaFreeHost(p);
+            return false;
+        }
+        size_t off = 0;
+        while (off < c.data.size()) {
+            const ssize_t r = ::pread(fd, p + off, c.data.size() - off,
+                                      static_cast<off_t>(off));
+            if (r <= 0) {
+                ::close(fd);
+                cudaFreeHost(p);
+                return false;
+            }
+            off += static_cast<size_t>(r);
+        }
+        ::close(fd);
+        ::unlink(c.data.file.c_str());
+        c.data.file.clear();
+        c.data.p = p;
+        ram_bytes_ += c.data.size();
+        l3_bytes_ -= c.data.size();
+        ++loads_;
+        return true;
+    }
 
     PrefixCkpt* get(const std::vector<int>& prompt, uint32_t* matched) {
         PrefixNode* node = &root_;
@@ -1000,6 +1366,9 @@ public:
             ++overflowed_;
             return false;
         }
+        if (ck.data.pinned() && ram_bytes_ + ck.data.size() > ram_cap_ && !spill(ck)) {
+            return false;
+        }
         insert(&root_, tokens.data(), tokens.size(), std::move(ck));
         if (++count_ == 1) hits_ = 0;  // счётчик попаданий оживает после первого входа
         return true;
@@ -1010,8 +1379,41 @@ public:
     size_t hits() const { return hits_ == SIZE_MAX ? 0 : hits_; }
     size_t hit_tokens() const { return hit_tokens_; }
     size_t overflowed() const { return overflowed_; }
+    size_t ram_bytes() const { return ram_bytes_; }
+    size_t l3_bytes() const { return l3_bytes_; }
+    size_t spills() const { return spills_; }
+    size_t loads() const { return loads_; }
+    size_t ram_cap() const { return ram_cap_; }
 
 private:
+    bool spill(PrefixCkpt& c) {
+        if (!c.data.pinned()) return true;
+        const size_t n = c.data.size();
+        ::mkdir(dir_.c_str(), 0770);
+        std::string path = dir_ + "/ckpt-" + std::to_string(++file_seq_) + ".bin";
+        const int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0660);
+        if (fd < 0) return false;
+        size_t off = 0;
+        while (off < n) {
+            const ssize_t w = ::pwrite(fd, c.data.data() + off, n - off, static_cast<off_t>(off));
+            if (w <= 0) {
+                ::close(fd);
+                ::unlink(path.c_str());
+                return false;
+            }
+            off += static_cast<size_t>(w);
+        }
+        ::close(fd);
+        std::fprintf(stderr, "prefix_cache L3 spill %s bytes=%zu\n", path.c_str(), n);
+        cudaFreeHost(c.data.p);
+        c.data.p = nullptr;
+        c.data.file = path;
+        ram_bytes_ -= n;
+        l3_bytes_ += n;
+        ++spills_;
+        return true;
+    }
+
     void insert(PrefixNode* node, const int* tok, size_t n, PrefixCkpt&& ck) {
         if (n == 0) {
             node->ck = std::make_unique<PrefixCkpt>(std::move(ck));
@@ -1056,6 +1458,13 @@ private:
     }
 
     PrefixNode root_;
+    std::string dir_;
+    size_t ram_cap_ = 512ull << 20;
+    size_t ram_bytes_ = 0;
+    size_t l3_bytes_ = 0;
+    size_t spills_ = 0;
+    size_t loads_ = 0;
+    size_t file_seq_ = 0;
     size_t bytes_ = 0;
     size_t count_ = 0;
     size_t hits_ = SIZE_MAX;  // до первого входа попаданий ещё нет
@@ -1944,11 +2353,65 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
         return 1;
     }
-    const uint32_t ctx =
+    uint32_t ctx =
         p.ctx ? p.ctx : static_cast<uint32_t>(max_prompt + static_cast<uint32_t>(p.max_new) + 8);
     if (ctx < max_prompt + static_cast<uint32_t>(p.max_new)) {
         std::fprintf(stderr, "velart_gpu: ctx too small\n");
         return 2;
+    }
+    const char* shared_env = std::getenv("VELA_SHARED_KV");
+    const bool allow_shared = !(shared_env && *shared_env == '0');
+    if (p.prefix_cache && !p.kv_q && allow_shared) {
+        size_t gran = 0;
+        bool ok = vmm_probe(&gran);
+        uint32_t lcm = 1;
+        if (ok) {
+            for (const Layer& L : s.layers) {
+                if (!L.attn) continue;
+                const size_t row = static_cast<size_t>(L.n_kv) * L.head * sizeof(uint16_t);
+                if (row == 0 || gran % row != 0) {
+                    ok = false;
+                    break;
+                }
+                const uint32_t g = static_cast<uint32_t>(gran / row);
+                uint32_t x = lcm, y = g;
+                while (y) {
+                    const uint32_t t = x % y;
+                    x = y;
+                    y = t;
+                }
+                lcm = lcm / x * g;
+                if (lcm > (1u << 20)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            const uint32_t pad = (ctx + lcm - 1) / lcm * lcm;
+            const uint32_t share_pos = p.ckpt_stride;
+            if (share_pos == 0 || share_pos % lcm != 0 || share_pos >= pad) {
+                std::fprintf(stderr,
+                             "prefix_cache shared kv disabled: stride %u is not a granule-aligned "
+                             "prefix of ctx %u (granule %u)\n",
+                             share_pos, pad, lcm);
+            } else {
+                s.shared_kv = true;
+                s.kv_cap_gran = lcm;
+                s.kv_share_pos = share_pos;
+                if (pad != ctx) {
+                    std::fprintf(stderr,
+                                 "prefix_cache shared kv: ctx %u -> %u (granule %u positions)\n",
+                                 ctx, pad, lcm);
+                }
+                ctx = pad;
+            }
+        } else {
+            std::fprintf(stderr,
+                         "prefix_cache shared kv disabled: layout not page-aligned\n");
+        }
+    } else if (p.prefix_cache) {
+        std::fprintf(stderr, "prefix_cache shared kv disabled: K8/V4 stride\n");
     }
     if (!alloc_state(s, ctx)) {
         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
@@ -2033,6 +2496,10 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         if (cache) {
             PrefixCkpt* ck = cache->get(pr, &cache_hit);
             if (ck && cache_hit > 0 && cache_hit < pr.size()) {
+                if (!cache->ensure(*ck)) {
+                    std::fprintf(stderr, "velart_gpu: ckpt: L3 prefetch failed\n");
+                    return 1;
+                }
                 if (!restore_state(s, b, *ck, s.err)) {
                     std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                     return 1;
@@ -2040,6 +2507,14 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                 at = cache_hit;
             } else {
                 cache_hit = 0;
+                if (s.shared_kv) {
+                    for (size_t li = 0; li < s.layers.size(); ++li) {
+                        if (s.layers[li].attn && !kv_pre_own(s, li, b)) {
+                            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                            return 1;
+                        }
+                    }
+                }
             }
         }
         while (at < pr.size()) {
@@ -2055,7 +2530,8 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                     return 1;
                 }
                 at = next;
-                if (cache && at > 0 && at < pr.size() && at % p.ckpt_stride == 0) {
+                if (cache && at > 0 && at < pr.size() && at % p.ckpt_stride == 0 &&
+                    !(s.shared_kv && s.kv_prefix_shared[b])) {
                     PrefixCkpt c;
                     if (!checkpoint_state(s, b, at, c, s.err)) {
                         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
@@ -2285,9 +2761,16 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     if (cache) {
         std::fprintf(stderr,
                      "prefix_cache ckpts=%zu bytes_mib=%.1f hits=%zu hit_tokens=%zu "
-                     "overflow=%zu\n",
+                     "overflow=%zu shared_kv=%d cap_gran=%u mapped_mib=%.1f "
+                     "ram_mib=%.1f ram_cap_mib=%.1f l3_mib=%.1f spills=%zu loads=%zu\n",
                      cache->count(), static_cast<double>(cache->bytes()) / 1048576.0,
-                     cache->hits(), cache->hit_tokens(), cache->overflowed());
+                     cache->hits(), cache->hit_tokens(), cache->overflowed(),
+                     s.shared_kv ? 1 : 0, s.kv_cap_gran,
+                     static_cast<double>(s.kv_shared_bytes) / 1048576.0,
+                     static_cast<double>(cache->ram_bytes()) / 1048576.0,
+                     static_cast<double>(cache->ram_cap()) / 1048576.0,
+                     static_cast<double>(cache->l3_bytes()) / 1048576.0, cache->spills(),
+                     cache->loads());
     }
     const size_t shown = tail ? s.layers.size() + s2.layers.size() : s.layers.size();
     std::fprintf(stderr,

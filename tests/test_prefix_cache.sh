@@ -51,4 +51,45 @@ run_case() {
 
 run_case f16
 run_case k8v4
-echo "OK: prefix cache hit at 128 tokens, head-major KV restored, tokens match cold prefill (f16, k8v4)"
+echo "OK: prefix cache hit at 128 tokens, token-major KV restored, tokens match cold prefill (f16, k8v4)"
+
+# Шаг 2: общий страйд-префикс на VMM-страницах + вытеснение снапшота в L3 NVMe.
+PREFIX_L=$(seq 1000 2023 | paste -sd,)
+LA=$(seq 7000 7007 | paste -sd,)
+LB=$(seq 8000 8007 | paste -sd,)
+LP="$PREFIX_L,$LA|$PREFIX_L,$LB"
+if ! VELA_CACHE_RAM_MIB=32 "$BIN" batch "$MODEL" --prompts "$LP" --max-new 4 --ctx 2048 \
+        --prefix-cache --ckpt-stride 1024 > "$TMP/shared.out" 2> "$TMP/shared.err"; then
+    echo "FAIL: shared run failed"
+    tail -3 "$TMP/shared.err"
+    exit 1
+fi
+grep -q 'shared_kv=1' "$TMP/shared.err" || {
+    echo "FAIL: shared KV was not enabled"
+    exit 1
+}
+grep -q 'cache_hit=1024' "$TMP/shared.err" || {
+    echo "FAIL: no shared-prefix hit at 1024 tokens"
+    exit 1
+}
+grep -q 'spills=1' "$TMP/shared.err" || {
+    echo "FAIL: snapshot did not spill to L3"
+    exit 1
+}
+grep -q 'loads=1' "$TMP/shared.err" || {
+    echo "FAIL: snapshot was not loaded back from L3"
+    exit 1
+}
+if ! "$BIN" batch "$MODEL" --prompts "$LP" --max-new 4 --ctx 2048 \
+        > "$TMP/shared_cold.out" 2> /dev/null; then
+    echo "FAIL: shared cold run failed"
+    exit 1
+fi
+awk '{print $1, $3}' "$TMP/shared.out" | sort > "$TMP/shared.tok"
+awk '{print $1, $3}' "$TMP/shared_cold.out" | sort > "$TMP/shared_cold.tok"
+if ! diff -q "$TMP/shared.tok" "$TMP/shared_cold.tok" > /dev/null; then
+    echo "FAIL: shared/L3 tokens differ from cold prefill"
+    diff "$TMP/shared.tok" "$TMP/shared_cold.tok" | head
+    exit 1
+fi
+echo "OK: shared KV pages + L3 spill/reload, tokens match cold prefill"

@@ -106,7 +106,7 @@ __global__ void kv_store_kernel(const float* k, const float* v, uint32_t n_kv, u
     const uint32_t pos = *d_pos;
     const uint32_t h = idx / head;
     const uint32_t i = idx % head;
-    const size_t off = (static_cast<size_t>(h) * cap + pos) * head + i;
+    const size_t off = (static_cast<size_t>(pos) * n_kv + h) * head + i;
     kc[off] = d_f32_to_f16(k[idx]);
     vc[off] = d_f32_to_f16(v[idx]);
 }
@@ -149,7 +149,7 @@ __global__ void attention_kernel(const float* q, const uint16_t* kc, const uint1
 
     float lmax = -INFINITY;
     for (uint32_t j = t; j <= pos; j += blockDim.x) {
-        const uint16_t* kp = kc + (static_cast<size_t>(kh) * cap + j) * head;
+        const uint16_t* kp = kc + (static_cast<size_t>(j) * n_kv + kh) * head;
         float acc = 0.0f;
         for (uint32_t i = 0; i < head; ++i) {
             acc += qr[i] * __half2float(__ushort_as_half(kp[i]));
@@ -183,7 +183,7 @@ __global__ void attention_kernel(const float* q, const uint16_t* kc, const uint1
         float acc = 0.0f;
         for (uint32_t j = 0; j <= pos; ++j) {
             acc += sc[j] *
-                   __half2float(__ushort_as_half(vc[(static_cast<size_t>(kh) * cap + j) * head + i]));
+                   __half2float(__ushort_as_half(vc[(static_cast<size_t>(j) * n_kv + kh) * head + i]));
         }
         const float g = 1.0f / (1.0f + expf(-gate[tok + static_cast<size_t>(h) * head + i]));
         out[tok + static_cast<size_t>(h) * head + i] = acc * (1.0f / sum) * g;
@@ -230,7 +230,7 @@ __global__ void kv_store_q_kernel(const float* k, const float* v, uint32_t n_kv,
     const float max_v = red[0];
     const float ks = max_k > 0.0f ? max_k / 127.0f : 1.0f;
     const float vs = max_v > 0.0f ? max_v / 7.0f : 1.0f;
-    uint8_t* e = cache + (static_cast<size_t>(h) * cap + pos) * stride;
+    uint8_t* e = cache + (static_cast<size_t>(pos) * n_kv + h) * stride;
     if (i < head) {
         reinterpret_cast<int8_t*>(e + 8)[i] = static_cast<int8_t>(q_round(kk, ks, -127, 127));
         vq[i] = static_cast<int8_t>(q_round(vv, vs, -7, 7));
@@ -267,7 +267,7 @@ __global__ void attention_q_kernel(const float* q, const uint8_t* cache, uint32_
 
     float lmax = -INFINITY;
     for (uint32_t j = t; j <= pos; j += blockDim.x) {
-        const uint8_t* ep = cache + (static_cast<size_t>(kh) * cap + j) * stride;
+        const uint8_t* ep = cache + (static_cast<size_t>(j) * n_kv + kh) * stride;
         const int8_t* kp = reinterpret_cast<const int8_t*>(ep + 8);
         const float ks = *reinterpret_cast<const float*>(ep);
         float acc = 0.0f;
@@ -300,7 +300,7 @@ __global__ void attention_q_kernel(const float* q, const uint8_t* cache, uint32_
     for (uint32_t i = t; i < head; i += blockDim.x) {
         float acc = 0.0f;
         for (uint32_t j = 0; j <= pos; ++j) {
-            const uint8_t* ep = cache + (static_cast<size_t>(kh) * cap + j) * stride;
+            const uint8_t* ep = cache + (static_cast<size_t>(j) * n_kv + kh) * stride;
             const float vs = *reinterpret_cast<const float*>(ep + 4);
             const uint8_t b = ep[8 + head + (i >> 1)];
             const int nib = (b >> (4 * (i & 1))) & 0xF;
@@ -379,7 +379,7 @@ __global__ void kv_store_batch_kernel(const float* k, const float* v, uint32_t n
     const uint32_t i = idx % head;
     const size_t src = static_cast<size_t>(b) * n_kv * head + idx;
     const size_t block = static_cast<size_t>(b) * kv_elems;
-    const size_t off = block + (static_cast<size_t>(h) * cap + pos) * head + i;
+    const size_t off = block + (static_cast<size_t>(pos) * n_kv + h) * head + i;
     kc[off] = d_f32_to_f16(k[src]);
     vc[off] = d_f32_to_f16(v[src]);
 }
@@ -418,7 +418,7 @@ __global__ void kv_store_q_batch_kernel(const float* k, const float* v, uint32_t
     const float ks = max_k > 0.0f ? max_k / 127.0f : 1.0f;
     const float vs = max_v > 0.0f ? max_v / 7.0f : 1.0f;
     uint8_t* e = cache + static_cast<size_t>(b) * kvq_bytes +
-                 (static_cast<size_t>(h) * cap + pos) * stride;
+                 (static_cast<size_t>(pos) * n_kv + h) * stride;
     if (i < head) {
         reinterpret_cast<int8_t*>(e + 8)[i] = static_cast<int8_t>(q_round(kk, ks, -127, 127));
         vq[i] = static_cast<int8_t>(q_round(vv, vs, -7, 7));
@@ -457,7 +457,7 @@ __global__ void attention_seq_kernel(const float* q, const uint16_t* kc, const u
 
     float lmax = -INFINITY;
     for (uint32_t j = t; j <= pos; j += blockDim.x) {
-        const uint16_t* kp = kc + (static_cast<size_t>(kh) * cap + j) * head;
+        const uint16_t* kp = kc + (static_cast<size_t>(j) * n_kv + kh) * head;
         float acc = 0.0f;
         for (uint32_t i = 0; i < head; ++i) {
             acc += qr[i] * __half2float(__ushort_as_half(kp[i]));
@@ -489,7 +489,7 @@ __global__ void attention_seq_kernel(const float* q, const uint16_t* kc, const u
         float acc = 0.0f;
         for (uint32_t j = 0; j <= pos; ++j) {
             acc += sc[j] * __half2float(
-                              __ushort_as_half(vc[(static_cast<size_t>(kh) * cap + j) * head + i]));
+                              __ushort_as_half(vc[(static_cast<size_t>(j) * n_kv + kh) * head + i]));
         }
         const float g = 1.0f / (1.0f + expf(-gate[tok + static_cast<size_t>(h) * head + i]));
         out[tok + static_cast<size_t>(h) * head + i] = acc * (1.0f / sum) * g;
@@ -518,7 +518,7 @@ __global__ void attention_q_seq_kernel(const float* q, const uint8_t* cache, uin
 
     float lmax = -INFINITY;
     for (uint32_t j = t; j <= pos; j += blockDim.x) {
-        const uint8_t* ep = cache + (static_cast<size_t>(kh) * cap + j) * stride;
+        const uint8_t* ep = cache + (static_cast<size_t>(j) * n_kv + kh) * stride;
         const int8_t* kp = reinterpret_cast<const int8_t*>(ep + 8);
         const float ks = *reinterpret_cast<const float*>(ep);
         float acc = 0.0f;
@@ -549,7 +549,7 @@ __global__ void attention_q_seq_kernel(const float* q, const uint8_t* cache, uin
     for (uint32_t i = t; i < head; i += blockDim.x) {
         float acc = 0.0f;
         for (uint32_t j = 0; j <= pos; ++j) {
-            const uint8_t* ep = cache + (static_cast<size_t>(kh) * cap + j) * stride;
+            const uint8_t* ep = cache + (static_cast<size_t>(j) * n_kv + kh) * stride;
             const float vs = *reinterpret_cast<const float*>(ep + 4);
             const uint8_t e = ep[8 + head + (i >> 1)];
             const int nib = (e >> (4 * (i & 1))) & 0xF;

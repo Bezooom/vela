@@ -131,8 +131,8 @@ int main() {
     std::vector<float> vc(kc.size(), 0.0f);
     for (uint32_t h = 0; h < n_kv; ++h) {
         for (uint32_t i = 0; i < head; ++i) {
-            kc[(static_cast<size_t>(h) * cap + pos) * head + i] = round_f16(k[h * head + i]);
-            vc[(static_cast<size_t>(h) * cap + pos) * head + i] = round_f16(vv[h * head + i]);
+            kc[(static_cast<size_t>(pos) * n_kv + h) * head + i] = round_f16(k[h * head + i]);
+            vc[(static_cast<size_t>(pos) * n_kv + h) * head + i] = round_f16(vv[h * head + i]);
         }
     }
     {
@@ -193,7 +193,7 @@ int main() {
             for (uint32_t h = 0; h < n_kv; ++h) {
                 for (uint32_t i = 0; i < head; ++i) {
                     const size_t dst = static_cast<size_t>(b) * elems +
-                                       (static_cast<size_t>(h) * cap + pos) * head + i;
+                                       (static_cast<size_t>(pos) * n_kv + h) * head + i;
                     const size_t src = static_cast<size_t>(b) * n_kv * head + h * head + i;
                     CHECK(kdev[dst] == f32_to_f16(k2[src]));
                     CHECK(vdev[dst] == f32_to_f16(v2[src]));
@@ -212,9 +212,9 @@ int main() {
     for (uint32_t h = 0; h < n_kv; ++h) {
         for (uint32_t j = 0; j <= pos; ++j) {
             for (uint32_t i = 0; i < head; ++i) {
-                kc[(static_cast<size_t>(h) * cap + j) * head + i] =
+                kc[(static_cast<size_t>(j) * n_kv + h) * head + i] =
                     round_f16(rnd(x, -1.0f, 1.0f));
-                vc[(static_cast<size_t>(h) * cap + j) * head + i] =
+                vc[(static_cast<size_t>(j) * n_kv + h) * head + i] =
                     round_f16(rnd(x, -1.0f, 1.0f));
             }
         }
@@ -230,7 +230,7 @@ int main() {
             float acc = 0.0f;
             for (uint32_t i = 0; i < head; ++i) {
                 acc += round_f16(q[static_cast<size_t>(h) * head + i]) *
-                       kc[(static_cast<size_t>(kh) * cap + j) * head + i];
+                       kc[(static_cast<size_t>(j) * n_kv + kh) * head + i];
             }
             sc[j] = acc * scale;
             mx = std::max(mx, sc[j]);
@@ -243,7 +243,7 @@ int main() {
         for (uint32_t i = 0; i < head; ++i) {
             float acc = 0.0f;
             for (uint32_t j = 0; j <= pos; ++j) {
-                acc += sc[j] / sum * vc[(static_cast<size_t>(kh) * cap + j) * head + i];
+                acc += sc[j] / sum * vc[(static_cast<size_t>(j) * n_kv + kh) * head + i];
             }
             const float g = 1.0f / (1.0f + std::exp(-gate[static_cast<size_t>(h) * head + i]));
             host[static_cast<size_t>(h) * head + i] = acc * g;
@@ -359,9 +359,9 @@ int main() {
             for (uint32_t h = 0; h < n_kv; ++h) {
                 for (uint32_t i = 0; i < head; ++i) {
                     kin[static_cast<size_t>(h) * head + i] =
-                        kc[(static_cast<size_t>(h) * cap + j) * head + i];
+                        kc[(static_cast<size_t>(j) * n_kv + h) * head + i];
                     vin[static_cast<size_t>(h) * head + i] =
-                        vc[(static_cast<size_t>(h) * cap + j) * head + i];
+                        vc[(static_cast<size_t>(j) * n_kv + h) * head + i];
                 }
             }
             CHECK(cudaMemcpy(d_kin, kin.data(), kin.size() * 4, cudaMemcpyHostToDevice) ==
