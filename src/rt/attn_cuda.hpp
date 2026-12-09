@@ -22,8 +22,8 @@ bool attention_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* 
 // q/gate/out token-major (t*n_head*head), scores token-major (t*n_head*ctx).
 bool attention_batch_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                           uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
-                          uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
-                          float* d_out, float* d_scores);
+                          const uint32_t* d_pos, uint32_t n_q, uint32_t cap, uint32_t ctx,
+                          const float* d_gate, float* d_out, float* d_scores);
 
 // Срез 4: K8/V4. На (kv-голову, позицию) — int8-ключи и int4-значения с
 // отдельными scale; stride = 8 + head + (head+1)/2 байт.
@@ -34,8 +34,8 @@ bool attention_q_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head,
                       uint32_t ctx, const float* d_gate, float* d_out, float* d_scores);
 bool attention_q_batch_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head,
                             uint32_t n_kv, uint32_t head, uint32_t stride, uint32_t pos0,
-                            uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
-                            float* d_out, float* d_scores);
+                            const uint32_t* d_pos, uint32_t n_q, uint32_t cap, uint32_t ctx,
+                            const float* d_gate, float* d_out, float* d_scores);
 
 // Срез 5: батч независимых последовательностей. grid.y = b; позиции и KV-база
 // выбираются на устройстве, раскладка q/gate/out/scores token-major.

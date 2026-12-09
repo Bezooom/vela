@@ -133,7 +133,7 @@ __global__ void attention_kernel(const float* q, const uint16_t* kc, const uint1
                                  uint32_t ctx, const float* gate, float* out, float* scores) {
     const uint32_t h = blockIdx.x;
     const uint32_t qi = blockIdx.y;
-    const uint32_t pos = d_pos ? *d_pos : pos0 + qi;
+    const uint32_t pos = d_pos ? d_pos[qi] : pos0 + qi;
     const uint32_t t = threadIdx.x;
     const uint32_t group = n_head / n_kv;
     const uint32_t kh = h / group;
@@ -253,7 +253,7 @@ __global__ void attention_q_kernel(const float* q, const uint8_t* cache, uint32_
                                    uint32_t ctx, const float* gate, float* out, float* scores) {
     const uint32_t h = blockIdx.x;
     const uint32_t qi = blockIdx.y;
-    const uint32_t pos = d_pos ? *d_pos : pos0 + qi;
+    const uint32_t pos = d_pos ? d_pos[qi] : pos0 + qi;
     const uint32_t t = threadIdx.x;
     const uint32_t group = n_head / n_kv;
     const uint32_t kh = h / group;
@@ -632,14 +632,14 @@ bool attention_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* 
 
 bool attention_batch_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                           uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
-                          uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
-                          float* d_out, float* d_scores) {
+                          const uint32_t* d_pos, uint32_t n_q, uint32_t cap, uint32_t ctx,
+                          const float* d_gate, float* d_out, float* d_scores) {
     if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_scores || n_head == 0 ||
         n_kv == 0 || head == 0 || n_q == 0 || n_head % n_kv != 0 || head > 256) {
         return false;
     }
     attention_kernel<<<dim3(n_head, n_q), 256, 0, rt_stream()>>>(
-        d_q, d_kcache, d_vcache, n_head, n_kv, head, nullptr, pos0, cap, ctx, d_gate, d_out,
+        d_q, d_kcache, d_vcache, n_head, n_kv, head, d_pos, pos0, cap, ctx, d_gate, d_out,
         d_scores);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -670,15 +670,15 @@ bool attention_q_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head,
 
 bool attention_q_batch_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head,
                             uint32_t n_kv, uint32_t head, uint32_t stride, uint32_t pos0,
-                            uint32_t n_q, uint32_t cap, uint32_t ctx, const float* d_gate,
-                            float* d_out, float* d_scores) {
+                            const uint32_t* d_pos, uint32_t n_q, uint32_t cap, uint32_t ctx,
+                            const float* d_gate, float* d_out, float* d_scores) {
     if (!d_q || !d_cache || !d_gate || !d_out || !d_scores || n_head == 0 || n_kv == 0 ||
         head == 0 || head > 256 || n_q == 0 || n_head % n_kv != 0 ||
         stride < 8 + head + (head + 1) / 2) {
         return false;
     }
     attention_q_kernel<<<dim3(n_head, n_q), 256, 0, rt_stream()>>>(
-        d_q, d_cache, n_head, n_kv, head, stride, nullptr, pos0, cap, ctx, d_gate, d_out,
+        d_q, d_cache, n_head, n_kv, head, stride, d_pos, pos0, cap, ctx, d_gate, d_out,
         d_scores);
     return cudaGetLastError() == cudaSuccess;
 }

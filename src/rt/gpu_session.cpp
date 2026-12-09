@@ -161,6 +161,9 @@ struct Session {
         for (cudaGraphExec_t& g : group_graph) {
             if (g) cudaGraphExecDestroy(g);
         }
+        for (cudaGraphExec_t& g : chunk_graph) {
+            if (g) cudaGraphExecDestroy(g);
+        }
         for (KvVmm& m : kv_vmm) {
             const uint32_t n = static_cast<uint32_t>(m.post.size());
             for (uint32_t b = 0; b < n; ++b) {
@@ -207,6 +210,11 @@ struct Session {
     cudaGraphExec_t graph = nullptr;
     cudaGraphExec_t batch_graph = nullptr;  // Срез 5: слой-стек батча, replay на шаг
     cudaGraphExec_t group_graph[2] = {nullptr, nullptr};  // PP=2: половина стека на группу
+    // Срез 7: чанк-проверка спекуляции в графе, по длине 1..kChunk.
+    cudaGraphExec_t chunk_graph[kChunk + 1] = {};
+    float* chunk_hidden[kChunk + 1] = {};
+    uint32_t* d_chunk_pos = nullptr;
+    uint32_t host_chunk_pos[kChunk] = {};
 
     uint32_t hidden = 0;
     uint32_t vocab = 0;
@@ -911,6 +919,11 @@ bool alloc_state(Session& s, uint32_t ctx) {
         return false;
     }
     s.d_pos_b = s.dev.alloc<uint32_t>(kChunk);
+    s.d_chunk_pos = s.dev.alloc<uint32_t>(kChunk);
+    if (!s.d_chunk_pos) {
+        s.err = "chunk pos allocation failed";
+        return false;
+    }
     s.d_logits8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.vocab);
     s.d_arg8 = s.dev.alloc<uint32_t>(kChunk);
     s.host_arg.assign(kChunk, 0);
@@ -2099,14 +2112,6 @@ uint32_t argmax(const std::vector<float>& v) {
 // --- Срез 2b: prefill чанком. Слой считает matvec сразу для n ≤ 8 токенов, ---
 // --- рекуррентные ядра (conv/GDN/attention/KV) идут по токенам чанка.     ---
 
-bool set_pos(Session& s, uint32_t pos) {
-    if (cudaMemcpyAsync(s.d_pos, &pos, sizeof pos, cudaMemcpyHostToDevice, s.stream) !=
-        cudaSuccess) {
-        s.err = "pos upload failed";
-        return false;
-    }
-    return true;
-}
 
 // Свёртка+квантование одного токена в слот t; раскладка компактная по width,
 // поэтому GEMM8 читает её с шагом cols.
@@ -2141,6 +2146,7 @@ bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
 
 bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0,
                uint32_t b) {
+    (void)pos0;  // позиции токенов чанка лежат в s.d_chunk_pos
     const uint32_t hv = s.max_hv;
     float* state = state_of(L, b);
     float* hist = hist_of(L, b);
@@ -2158,9 +2164,8 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
         return false;
     if (!matvec_ptq1_gemm8_cuda(L.wg, s.hidden, L.inner, s.d_aq8, s.d_ad8, s.d_r8)) return false;
     for (uint32_t t = 0; t < n; ++t) {
-        if (!set_pos(s, pos0 + t)) return false;
         if (!conv_silu_cuda(s.d_p8 + static_cast<uint64_t>(t) * L.conv_out, L.cw, hist,
-                            s.d_pos, s.d_sil, L.conv_out)) {
+                            s.d_chunk_pos + t, s.d_sil, L.conv_out)) {
             return false;
         }
         if (!l2_norm_cuda(s.d_sil, 2 * L.hk, L.s)) return false;
@@ -2201,34 +2206,36 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
     if (!matvec_ptq1_gemm8_cuda(L.wk, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_r8)) return false;
     if (!matvec_ptq1_gemm8_cuda(L.wv, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_s8)) return false;
     for (uint32_t t = 0; t < n; ++t) {
-        if (!set_pos(s, pos0 + t)) return false;
+        const uint32_t* tp = s.d_chunk_pos + t;
         float* qg = s.d_p8 + static_cast<uint64_t>(t) * L.q_out;
         float* kb = s.d_r8 + static_cast<uint64_t>(t) * L.kv_out;
         float* qt = s.d_q8 + static_cast<uint64_t>(t) * heads;
         float* gt = s.d_gate8 + static_cast<uint64_t>(t) * heads;
         if (!split_qgate_cuda(qg, L.n_head, L.head, qt, gt)) return false;
         if (!rms_norm_heads_cuda(qt, L.n_head, L.head, L.qn, s.eps)) return false;
-        if (!rope_cuda(qt, L.n_head, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
+        if (!rope_cuda(qt, L.n_head, L.head, L.n_rot, tp, s.rope_base)) return false;
         if (!rms_norm_heads_cuda(kb, L.n_kv, L.head, L.kn, s.eps)) return false;
-        if (!rope_cuda(kb, L.n_kv, L.head, L.n_rot, s.d_pos, s.rope_base)) return false;
+        if (!rope_cuda(kb, L.n_kv, L.head, L.n_rot, tp, s.rope_base)) return false;
         if (s.kv_q) {
             if (!kv_store_q_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv, L.head,
-                                 kvq, L.kv_stride, s.d_pos, s.context)) {
+                                 kvq, L.kv_stride, tp, s.context)) {
                 return false;
             }
         } else if (!kv_store_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv,
-                                  L.head, kc, vc, s.d_pos, s.context)) {
+                                  L.head, kc, vc, tp, s.context)) {
             return false;
         }
     }
     // Один запуск на 8 запросов: KV уже записан, каждая пара (голова, запрос) - блок.
     if (s.kv_q) {
         if (!attention_q_batch_cuda(s.d_q8, kvq, L.n_head, L.n_kv, L.head, L.kv_stride, pos0,
-                                    n, s.context, s.context, s.d_gate8, s.d_obuf8, s.d_scores8)) {
+                                    s.d_chunk_pos, n, s.context, s.context, s.d_gate8,
+                                    s.d_obuf8, s.d_scores8)) {
             return false;
         }
-    } else if (!attention_batch_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0, n,
-                                     s.context, s.context, s.d_gate8, s.d_obuf8, s.d_scores8)) {
+    } else if (!attention_batch_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0,
+                                     s.d_chunk_pos, n, s.context, s.context, s.d_gate8,
+                                     s.d_obuf8, s.d_scores8)) {
         return false;
     }
     for (uint32_t t = 0; t < n; ++t) {
@@ -2251,6 +2258,12 @@ bool chunk_stack(Session& s, uint32_t n, uint32_t pos0, uint32_t b, float** hidd
     if (!activate(s)) return false;
     if (n == 0 || n > kChunk) {
         s.err = "bad chunk size";
+        return false;
+    }
+    for (uint32_t t = 0; t < n; ++t) s.host_chunk_pos[t] = pos0 + t;
+    if (cudaMemcpyAsync(s.d_chunk_pos, s.host_chunk_pos, n * sizeof(uint32_t),
+                        cudaMemcpyHostToDevice, s.stream) != cudaSuccess) {
+        s.err = "chunk pos upload failed";
         return false;
     }
     float* in = s.d_x8;
@@ -2737,6 +2750,51 @@ bool ssm_restore(Session& s, const uint8_t* src) {
     return cudaStreamSynchronize(s.stream) == cudaSuccess;
 }
 
+// Граф чанка: позиции приходят из device-массива, поэтому один захват на длину
+// годится для любого pos0; перед запуском обновляется стабильный host-массив.
+bool capture_chunk_graph(Session& s, uint32_t n) {
+    if (!activate(s)) return false;
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
+        s.err = "chunk graph: sync failed";
+        return false;
+    }
+    cudaGraph_t raw = nullptr;
+    if (cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        s.err = "chunk graph: begin failed";
+        return false;
+    }
+    float* hidden = nullptr;
+    const bool ok = chunk_stack(s, n, 0, 0, &hidden);
+    const cudaError_t end = cudaStreamEndCapture(s.stream, &raw);
+    if (!ok) return false;
+    if (end != cudaSuccess || !raw) {
+        s.err = std::string("chunk graph: end failed: ") + cudaGetErrorString(end);
+        return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t inst = cudaGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
+    cudaGraphDestroy(raw);
+    if (inst != cudaSuccess || !exec) {
+        s.err = std::string("chunk graph: instantiate failed: ") + cudaGetErrorString(inst);
+        return false;
+    }
+    s.chunk_graph[n] = exec;
+    s.chunk_hidden[n] = hidden;
+    return true;
+}
+
+bool launch_chunk(Session& s, uint32_t n, uint32_t pos0, float** hidden) {
+    if (n == 0 || n > kChunk) return false;
+    if (!s.chunk_graph[n]) return false;
+    for (uint32_t t = 0; t < n; ++t) s.host_chunk_pos[t] = pos0 + t;
+    if (cudaGraphLaunch(s.chunk_graph[n], s.stream) != cudaSuccess) {
+        s.err = "chunk graph launch failed";
+        return false;
+    }
+    *hidden = s.chunk_hidden[n];
+    return true;
+}
+
 // Прогон чанка без головы: состояние уходит вперёд на toks.size(), логиты не нужны.
 bool chunk_advance(Session& s, const std::vector<int>& toks, uint32_t pos0) {
     if (!activate(s)) return false;
@@ -2747,7 +2805,9 @@ bool chunk_advance(Session& s, const std::vector<int>& toks, uint32_t pos0) {
         }
     }
     float* hidden = nullptr;
-    return chunk_stack(s, static_cast<uint32_t>(toks.size()), pos0, 0, &hidden);
+    const uint32_t n = static_cast<uint32_t>(toks.size());
+    if (launch_chunk(s, n, pos0, &hidden)) return true;
+    return chunk_stack(s, n, pos0, 0, &hidden);
 }
 
 // Проверка драфта: argmax после каждого поданного токена. Последний ряд -
@@ -2763,7 +2823,7 @@ bool verify_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0,
         }
     }
     float* hidden = nullptr;
-    if (!chunk_stack(s, n, pos0, 0, &hidden)) return false;
+    if (!launch_chunk(s, n, pos0, &hidden) && !chunk_stack(s, n, pos0, 0, &hidden)) return false;
     if (!head_batch(s, hidden, n)) {
         s.err = "spec: head failed";
         return false;
@@ -2968,6 +3028,27 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         std::fprintf(stderr, "velart_gpu: graph capture skipped (%s)\n", s.err.c_str());
         s.err.clear();
     }
+    uint32_t spec_k = std::min<uint32_t>(p.spec_k, 31);
+    if (spec_k && s.streaming) {
+        std::fprintf(stderr, "velart_gpu: spec disabled (arena streaming moves state)\n");
+        spec_k = 0;
+    }
+    if (spec_k) {
+        const uint32_t max_n = std::min<uint32_t>(kChunk, spec_k + 1);
+        for (uint32_t n = 1; n <= max_n; ++n) {
+            if (!capture_chunk_graph(s, n)) {
+                std::fprintf(stderr, "velart_gpu: chunk graph skipped (%s)\n", s.err.c_str());
+                s.err.clear();
+                for (uint32_t m = 1; m <= max_n; ++m) {
+                    if (s.chunk_graph[m]) {
+                        cudaGraphExecDestroy(s.chunk_graph[m]);
+                        s.chunk_graph[m] = nullptr;
+                    }
+                }
+                break;
+            }
+        }
+    }
     uint32_t pos = 0;
     const double t0 = now_ms();
     const uint32_t chunk = p.chunk > 1 ? std::min<uint32_t>(p.chunk, kChunk) : 1;
@@ -3001,7 +3082,6 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         ++gen;
         return ((eos >= 0 && static_cast<int>(tid) == eos) || gen >= p.max_new);
     };
-    const uint32_t spec_k = std::min<uint32_t>(p.spec_k, 31);
     size_t spec_rounds = 0;
     size_t spec_prop = 0;
     size_t spec_acc = 0;
