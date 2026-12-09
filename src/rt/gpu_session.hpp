@@ -33,6 +33,7 @@ struct GpuBatchParams {
     bool arena = false;
     uint32_t arena_mib = 0;
     bool kv_q = false;
+    bool pp2 = false;  // PP=2: слои пополам на две карты; только batch, B >= 2
 };
 
 int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out);

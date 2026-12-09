@@ -121,8 +121,12 @@ struct Layer {
 
 struct Session {
     ~Session() {
+        cudaSetDevice(device);  // PP=2: два сеанса на разных картах, освобождать на своей
         if (graph) cudaGraphExecDestroy(graph);
         if (batch_graph) cudaGraphExecDestroy(batch_graph);
+        for (cudaGraphExec_t& g : group_graph) {
+            if (g) cudaGraphExecDestroy(g);
+        }
         if (ev_ready) cudaEventDestroy(ev_ready);
         if (ev_done) cudaEventDestroy(ev_done);
         if (aux) cudaStreamDestroy(aux);
@@ -133,6 +137,8 @@ struct Session {
     HadamardMeta hm;
     std::string err;
     DevPool dev;
+    int device = 0;        // карта сеанса; dtor выставляет её до cudaFree
+    uint32_t n_layer = 0;  // всего слоёв в файле
 
     // Единый поток шага: ядра, копии и захваченный граф живут в нём.
     cudaStream_t stream = nullptr;
@@ -142,6 +148,7 @@ struct Session {
     uint32_t* d_pos = nullptr;
     cudaGraphExec_t graph = nullptr;
     cudaGraphExec_t batch_graph = nullptr;  // Срез 5: слой-стек батча, replay на шаг
+    cudaGraphExec_t group_graph[2] = {nullptr, nullptr};  // PP=2: половина стека на группу
 
     uint32_t hidden = 0;
     uint32_t vocab = 0;
@@ -285,8 +292,8 @@ bool signs(Session& s, uint32_t width, float** out, const char* what) {
     return true;
 }
 
-bool load_layer(Session& s, int il) {
-    Layer& L = s.layers[static_cast<size_t>(il)];
+bool load_layer(Session& s, size_t local, int il) {
+    Layer& L = s.layers[local];
     L.hidden = s.hidden;
     const GgufTensor* an = s.g.find(tn(il, "attn_norm.weight"));
     const GgufTensor* pn = s.g.find(tn(il, "post_attention_norm.weight"));
@@ -377,7 +384,11 @@ bool load_layer(Session& s, int il) {
     return true;
 }
 
-bool load_model(Session& s, const char* path, int last_layer) {
+bool load_model(Session& s, const char* path, int first_layer, int last_layer, bool need_head) {
+    if (cudaSetDevice(s.device) != cudaSuccess) {
+        s.err = "device select failed";
+        return false;
+    }
     if (!s.g.open(path, s.err) || !parse_hadamard(s.g, s.hm, s.err)) return false;
     const GgufTensor* emb = s.g.find("token_embd.weight");
     const GgufTensor* on = s.g.find("output_norm.weight");
@@ -393,25 +404,30 @@ bool load_model(Session& s, const char* path, int last_layer) {
     if (const GgufKv* e = s.g.find_kv("qwen35.block_count")) {
         n_layer = static_cast<uint32_t>(e->u);
     }
+    s.n_layer = n_layer;
     if (const GgufKv* e = s.g.find_kv("qwen35.attention.layer_norm_rms_epsilon")) {
         if (e->kind == GgufKv::Kind::Float) s.eps = static_cast<float>(e->f);
     }
     if (const GgufKv* e = s.g.find_kv("qwen35.rope.freq_base")) {
         s.rope_base = static_cast<float>(e->f);
     }
-    const int last = last_layer < 0 ? static_cast<int>(n_layer) - 1
-                                    : std::min<int>(last_layer, static_cast<int>(n_layer) - 1);
-    if (last < 0) {
+    const int nl = static_cast<int>(n_layer);
+    const int first = std::max(0, std::min(first_layer, nl - 1));
+    const int last = last_layer < 0 ? nl - 1 : std::min(last_layer, nl - 1);
+    if (last < 0 || first > last) {
         s.err = "empty layer stack";
         return false;
     }
-    s.layers.resize(static_cast<size_t>(last) + 1);
-    for (int il = 0; il <= last; ++il) {
-        if (!load_layer(s, il)) return false;
+    s.layers.clear();
+    s.layers.reserve(static_cast<size_t>(last - first + 1));
+    for (int il = first; il <= last; ++il) {
+        s.layers.emplace_back();
+        if (!load_layer(s, s.layers.size() - 1, il)) return false;
     }
-    if (!up_f32(s, *on, s.hidden, &s.d_on) || !up_ptq1(s, *ow, &s.d_ow) ||
-        !signs(s, s.hidden, &s.d_sh, "head hidden") ||
-        !(s.d_logits = s.dev.alloc<float>(s.vocab))) {
+    if (need_head &&
+        (!up_f32(s, *on, s.hidden, &s.d_on) || !up_ptq1(s, *ow, &s.d_ow) ||
+         !signs(s, s.hidden, &s.d_sh, "head hidden") ||
+         !(s.d_logits = s.dev.alloc<float>(s.vocab)))) {
         if (s.err.empty()) s.err = "head upload failed";
         return false;
     }
@@ -423,7 +439,28 @@ bool load_model(Session& s, const char* path, int last_layer) {
     return true;
 }
 
+// Текущая карта и поток сеанса: после переключения на другую половину PP=2
+// все rt_* обёртки должны писать в поток этой половины.
+bool activate(Session& s) {
+    if (cudaSetDevice(s.device) != cudaSuccess) {
+        s.err = "cudaSetDevice failed";
+        return false;
+    }
+    if (s.stream) rt_set_stream(s.stream);
+    return true;
+}
+
+// Слоёв в файле без загрузки весов: PP=2 режет стек до load_model.
+bool model_layer_count(const char* path, uint32_t* n_layer, std::string* err) {
+    GgufFile g;
+    if (!g.open(path, *err)) return false;
+    uint32_t n = 64;
+    if (const GgufKv* e = g.find_kv("qwen35.block_count")) n = static_cast<uint32_t>(e->u);
+    *n_layer = n;
+    return true;
+}
 bool alloc_state(Session& s, uint32_t ctx) {
+    if (!activate(s)) return false;
     if (s.use_arena) {
         size_t free_mem = 0, total_mem = 0;
         if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) {
@@ -497,9 +534,9 @@ bool alloc_state(Session& s, uint32_t ctx) {
             }
         }
         std::fprintf(stderr,
-                     "velart_gpu arena mode=%s free_mib=%zu demand_mib=%llu reserve_mib=1024 "
+                     "velart_gpu arena mode=%s dev=%d free_mib=%zu demand_mib=%llu reserve_mib=1024 "
                      "arena_mib=%llu pages=%u\n",
-                     s.streaming ? "streaming" : "resident", free_mem >> 20,
+                     s.streaming ? "streaming" : "resident", s.device, free_mem >> 20,
                      static_cast<unsigned long long>(demand >> 20),
                      static_cast<unsigned long long>(s.arena->bytes() >> 20),
                      s.arena->pages());
@@ -1028,18 +1065,12 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
 }
 
 // Прогоняет до 8 токенов; логиты считаются только по последнему токену чанка.
-bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint32_t* pos_after,
-                   bool want_logits, uint32_t b) {
-    const uint32_t n = static_cast<uint32_t>(toks.size());
+// Стек слоёв чанка: вход уже лежит в s.d_x8, результат - по указателю hidden_out.
+bool chunk_stack(Session& s, uint32_t n, uint32_t pos0, uint32_t b, float** hidden_out) {
+    if (!activate(s)) return false;
     if (n == 0 || n > kChunk) {
         s.err = "bad chunk size";
         return false;
-    }
-    for (uint32_t t = 0; t < n; ++t) {
-        if (!embed(s, toks[t], s.d_x8 + static_cast<uint64_t>(t) * s.hidden)) {
-            s.err = "embedding failed";
-            return false;
-        }
     }
     float* in = s.d_x8;
     float* out = s.d_o8;
@@ -1055,6 +1086,26 @@ bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint
         layer_dirty(s, i);
         std::swap(in, out);
     }
+    *hidden_out = in;
+    return true;
+}
+
+bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint32_t* pos_after,
+                   bool want_logits, uint32_t b) {
+    const uint32_t n = static_cast<uint32_t>(toks.size());
+    if (n == 0 || n > kChunk) {
+        s.err = "bad chunk size";
+        return false;
+    }
+    if (!activate(s)) return false;
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!embed(s, toks[t], s.d_x8 + static_cast<uint64_t>(t) * s.hidden)) {
+            s.err = "embedding failed";
+            return false;
+        }
+    }
+    float* in = nullptr;
+    if (!chunk_stack(s, n, pos0, b, &in)) return false;
     if (want_logits) {
         if (!head_gpu(s, in + static_cast<uint64_t>(n - 1) * s.hidden)) {
             s.err = "head failed";
@@ -1068,7 +1119,6 @@ bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint
     if (pos_after) *pos_after = pos0 + n;
     return true;
 }
-
 // --- Срез 5: шаг B независимых последовательностей, веса читаются один раз. ---
 
 bool set_pos_batch(Session& s, const uint32_t* poss, uint32_t n) {
@@ -1241,6 +1291,7 @@ bool head_batch(Session& s, const float* d_hidden, uint32_t n) {
 }
 
 bool batch_layers(Session& s, uint32_t n) {
+    if (!activate(s)) return false;
     for (size_t i = 0; i < s.layers.size(); ++i) {
         Layer& L = s.layers[i];
         if (!layer_acquire(s, i)) return false;
@@ -1254,9 +1305,73 @@ bool batch_layers(Session& s, uint32_t n) {
     return true;
 }
 
+// PP=2: сдвиг состояния на rows последовательностей внутри общего отрезка арены.
+// Нужен, чтобы ядро группы видело строки 0..n-1 как последовательности rows..rows+n-1.
+void shift_state(Session& s, int64_t rows) {
+    for (Layer& L : s.layers) {
+        if (L.attn) {
+            if (L.kvq) {
+                L.kvq += rows * static_cast<int64_t>(L.kvq_bytes);
+            } else {
+                L.kc += rows * static_cast<int64_t>(L.kv_elems);
+                L.vc += rows * static_cast<int64_t>(L.kv_elems);
+            }
+        } else {
+            const int64_t off = rows * static_cast<int64_t>(L.state_floats + L.hist_floats);
+            L.state += off;
+            L.hist += off;
+        }
+    }
+}
+
+// Граф одной группы PP=2: адреса состояния сдвинуты на group * rows и запечены в граф.
+bool capture_group_graph(Session& s, uint32_t group, uint32_t rows) {
+    if (!activate(s)) return false;
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
+        s.err = "group graph: sync failed";
+        return false;
+    }
+    cudaGraph_t raw = nullptr;
+    if (cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        s.err = "group graph: begin failed";
+        return false;
+    }
+    if (group) shift_state(s, static_cast<int64_t>(group) * rows);
+    const bool ok = batch_layers(s, rows);
+    if (group) shift_state(s, -static_cast<int64_t>(group) * rows);
+    const cudaError_t end = cudaStreamEndCapture(s.stream, &raw);
+    if (!ok) return false;
+    if (end != cudaSuccess || !raw) {
+        s.err = std::string("group graph: end failed: ") + cudaGetErrorString(end);
+        return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t inst = cudaGraphInstantiate(&exec, raw, nullptr, nullptr, 0);
+    cudaGraphDestroy(raw);
+    if (inst != cudaSuccess || !exec) {
+        s.err = std::string("group graph: instantiate failed: ") + cudaGetErrorString(inst);
+        return false;
+    }
+    s.group_graph[group] = exec;
+    return true;
+}
+
+bool launch_group(Session& s, uint32_t group) {
+    if (!s.group_graph[group]) {
+        s.err = "pp2 group graph missing";
+        return false;
+    }
+    if (cudaGraphLaunch(s.group_graph[group], s.stream) != cudaSuccess) {
+        s.err = "pp2 group launch failed";
+        return false;
+    }
+    return true;
+}
+
 // Граф батчевого стека: адреса состояния и буферов фиксированы, позиции и токены
 // приходят до replay. В streaming арене адреса run меняются, поэтому граф запрещён.
 bool capture_batch_graph(Session& s) {
+    if (!activate(s)) return false;
     if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
         s.err = "batch graph: sync failed";
         return false;
@@ -1284,11 +1399,25 @@ bool capture_batch_graph(Session& s) {
     return true;
 }
 
+// Половина стека без головы: replay графа или прямой проход.
+bool batch_step(Session& s, uint32_t n) {
+    if (!activate(s)) return false;
+    if (s.batch_graph && n == s.batch) {
+        if (cudaGraphLaunch(s.batch_graph, s.stream) != cudaSuccess) {
+            s.err = "batch graph launch failed";
+            return false;
+        }
+        return true;
+    }
+    return batch_layers(s, n);
+}
+
 bool decode_batch(Session& s, const int* toks, const uint32_t* poss, uint32_t n) {
     if (n == 0 || n > s.batch || n > kChunk) {
         s.err = "bad batch size";
         return false;
     }
+    if (!activate(s)) return false;
     if (!set_pos_batch(s, poss, n)) return false;
     for (uint32_t t = 0; t < n; ++t) {
         if (!embed(s, toks[t], s.d_x8 + static_cast<uint64_t>(t) * s.hidden)) {
@@ -1296,17 +1425,9 @@ bool decode_batch(Session& s, const int* toks, const uint32_t* poss, uint32_t n)
             return false;
         }
     }
-    if (s.batch_graph && n == s.batch) {
-        if (cudaGraphLaunch(s.batch_graph, s.stream) != cudaSuccess) {
-            s.err = "batch graph launch failed";
-            return false;
-        }
-    } else if (!batch_layers(s, n)) {
-        return false;
-    }
+    if (!batch_step(s, n)) return false;
     return head_batch(s, s.d_x8, n);
 }
-
 // Слой-стек на устройстве; embed и чтение логитов остаются снаружи, в граф не входят.
 bool forward_layers(Session& s, const float** hidden_out) {
     float* in = s.d_x;
@@ -1403,7 +1524,7 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     s.arena_mib = p.arena && p.arena_mib ? p.arena_mib : 0;
     s.kv_q = p.kv_q;
     const double t_load0 = now_ms();
-    if (!load_model(s, path, p.last_layer)) {
+    if (!load_model(s, path, 0, p.last_layer, true)) {
         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
         return 1;
     }
@@ -1506,13 +1627,55 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         }
         max_prompt = std::max(max_prompt, static_cast<uint32_t>(pr.size()));
     }
+
     Session s;
+    Session s2;
+    Session* tail = nullptr;  // PP=2: вторая половина стека на второй карте
+    void* pin[2] = {nullptr, nullptr};  // pinned-мост: пара на две группы конвейера
+
+    uint32_t file_layers = 0;
+    uint32_t total_layers = 0;
+    if (p.pp2) {
+        if (!model_layer_count(path, &file_layers, &s.err)) {
+            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+            return 1;
+        }
+        s.device = 0;
+        s2.device = 1;
+        tail = &s2;
+    }
+
     s.batch = B;
     s.use_arena = p.arena;
     s.arena_mib = p.arena && p.arena_mib ? p.arena_mib : 0;
     s.kv_q = p.kv_q;
+    s2.batch = B;
+    s2.use_arena = s.use_arena;
+    s2.arena_mib = s.arena_mib;
+    s2.kv_q = p.kv_q;
+
     const double t_load0 = now_ms();
-    if (!load_model(s, path, p.last_layer)) {
+    uint32_t split = 0;
+    if (tail) {
+        total_layers =
+            p.last_layer < 0
+                ? file_layers
+                : std::min<uint32_t>(static_cast<uint32_t>(p.last_layer) + 1, file_layers);
+        split = total_layers / 2;
+        if (split == 0 || split >= total_layers) {
+            std::fprintf(stderr, "velart_gpu: pp2 needs at least 2 layers\n");
+            return 2;
+        }
+        const bool ok =
+            load_model(s, path, 0, static_cast<int>(split) - 1, false) &&
+            load_model(s2, path, static_cast<int>(split), static_cast<int>(total_layers) - 1,
+                       true);
+        if (!ok) {
+            std::fprintf(stderr, "velart_gpu: %s\n",
+                         (s.err.empty() ? s2.err : s.err).c_str());
+            return 1;
+        }
+    } else if (!load_model(s, path, 0, p.last_layer, true)) {
         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
         return 1;
     }
@@ -1526,6 +1689,21 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
         return 1;
     }
+    if (tail && !alloc_state(s2, ctx)) {
+        std::fprintf(stderr, "velart_gpu: %s\n", s2.err.c_str());
+        return 1;
+    }
+    const uint32_t G = p.pp2 ? B / 2 : 0;  // PP=2: две группы равного размера
+    if (tail) {
+        for (void*& b : pin) {
+            // Prefill гонит чанк до kChunk строк, декод - группу G: берём максимум.
+            if (cudaMallocHost(&b, static_cast<size_t>(kChunk) * s.hidden * sizeof(float)) !=
+                cudaSuccess) {
+                std::fprintf(stderr, "velart_gpu: pp2 pinned bridge failed\n");
+                return 1;
+            }
+        }
+    }
     const double load_ms = now_ms() - t_load0;
 
     int eos = -1;
@@ -1535,14 +1713,35 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     }
     const GgufKv* tk = s.g.find_kv("tokenizer.ggml.tokens");
 
-    if (s.streaming) {
-        std::fprintf(stderr, "velart_gpu: batch graph skipped (arena streaming)\n");
-    } else if (!capture_batch_graph(s)) {
-        std::fprintf(stderr, "velart_gpu: batch graph skipped (%s)\n", s.err.c_str());
-        s.err.clear();
+    if (!tail) {
+        if (s.streaming) {
+            std::fprintf(stderr, "velart_gpu: batch graph skipped (arena streaming)\n");
+        } else if (!capture_batch_graph(s)) {
+            std::fprintf(stderr, "velart_gpu: batch graph skipped (%s)\n", s.err.c_str());
+            s.err.clear();
+        }
+    } else {
+        if ((B & 1u) != 0) {
+            std::fprintf(stderr, "velart_gpu: pp2 needs even batch (B = 2,4,6,8)\n");
+            return 2;
+        }
+        if (s.streaming || s2.streaming) {
+            std::fprintf(stderr, "velart_gpu: pp2 needs a resident arena\n");
+            return 1;
+        }
+        for (Session* half : {&s, &s2}) {
+            for (uint32_t g = 0; g < 2; ++g) {
+                if (!capture_group_graph(*half, g, G)) {
+                    std::fprintf(stderr, "velart_gpu: pp2 graph failed (%s)\n",
+                                 half->err.c_str());
+                    return 1;
+                }
+            }
+        }
     }
 
-    // Prefill каждой последовательности в свой отрезок состояния.
+    // Prefill каждой последовательности. PP=2: стек половин с пересылкой скрытого
+    // вектора через pinned; логиты считает вторая половина на последнем чанке.
     const double t0 = now_ms();
     std::vector<int> ids(B, 0);
     std::vector<uint32_t> pos(B, 0);
@@ -1552,15 +1751,67 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         while (at < pr.size()) {
             const size_t take = std::min<size_t>(kChunk, pr.size() - at);
             const bool last = at + take == pr.size();
-            std::vector<int> part(pr.begin() + static_cast<std::ptrdiff_t>(at),
-                                  pr.begin() + static_cast<std::ptrdiff_t>(at + take));
-            if (!prefill_chunk(s, part, at, &at, last, b)) {
-                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
-                return 1;
+            const uint32_t n = static_cast<uint32_t>(take);
+            if (!tail) {
+                std::vector<int> part(pr.begin() + static_cast<std::ptrdiff_t>(at),
+                                      pr.begin() + static_cast<std::ptrdiff_t>(at + take));
+                uint32_t next = at;
+                if (!prefill_chunk(s, part, at, &next, last, b)) {
+                    std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                    return 1;
+                }
+                at = next;
+            } else {
+                Session* halves[2] = {&s, &s2};
+                for (int h = 0; h < 2; ++h) {
+                    Session* x = halves[h];
+                    if (!activate(*x)) {
+                        std::fprintf(stderr, "velart_gpu: %s\n", x->err.c_str());
+                        return 1;
+                    }
+                    if (h == 0) {
+                        for (uint32_t t = 0; t < n; ++t) {
+                            if (!embed(*x, pr[at + t],
+                                       x->d_x8 + static_cast<uint64_t>(t) * x->hidden)) {
+                                std::fprintf(stderr, "velart_gpu: %s\n", x->err.c_str());
+                                return 1;
+                            }
+                        }
+                    } else {
+                        const size_t bytes = static_cast<size_t>(n) * x->hidden * sizeof(float);
+                        if (cudaMemcpyAsync(x->d_x8, pin[0], bytes, cudaMemcpyHostToDevice,
+                                            x->stream) != cudaSuccess) {
+                            std::fprintf(stderr, "velart_gpu: pp2 hidden upload failed\n");
+                            return 1;
+                        }
+                    }
+                    float* out_hidden = nullptr;
+                    if (!chunk_stack(*x, n, at, b, &out_hidden)) {
+                        std::fprintf(stderr, "velart_gpu: %s\n", x->err.c_str());
+                        return 1;
+                    }
+                    if (h == 0) {
+                        const size_t bytes = static_cast<size_t>(n) * x->hidden * sizeof(float);
+                        if (cudaMemcpyAsync(pin[0], out_hidden, bytes, cudaMemcpyDeviceToHost,
+                                            x->stream) != cudaSuccess ||
+                            cudaStreamSynchronize(x->stream) != cudaSuccess) {
+                            std::fprintf(stderr, "velart_gpu: pp2 hidden download failed\n");
+                            return 1;
+                        }
+                    } else if (last) {
+                        if (!head_gpu(*x, out_hidden +
+                                              static_cast<uint64_t>(n - 1) * x->hidden) ||
+                            !head_read(*x)) {
+                            std::fprintf(stderr, "velart_gpu: %s\n", x->err.c_str());
+                            return 1;
+                        }
+                    }
+                }
+                at += n;
             }
         }
         pos[b] = static_cast<uint32_t>(pr.size());
-        ids[b] = static_cast<int>(argmax(s.host_logits));
+        ids[b] = static_cast<int>(argmax(tail ? tail->host_logits : s.host_logits));
         std::string text;
         if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size()) text = tk->strs[ids[b]];
         std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
@@ -1582,29 +1833,134 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     std::vector<double> step_ms;
     if (trace_steps) step_ms.reserve(p.max_new);
     int steps = 0;
-    while (active > 0 && steps < p.max_new) {
-        const double st0 = now_ms();
-        if (!decode_batch(s, ids.data(), pos.data(), B)) {
-            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
-            return 1;
-        }
-        if (trace_steps) step_ms.push_back(now_ms() - st0);
-        for (uint32_t b = 0; b < B; ++b) {
-            if (done[b]) continue;
-            ids[b] = static_cast<int>(s.host_arg[b]);
-            ++pos[b];
-            ++gen[b];
-            std::string text;
-            if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size()) text = tk->strs[ids[b]];
-            std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
-            if (gen[b] >= static_cast<uint32_t>(p.max_new) || (eos >= 0 && ids[b] == eos)) {
-                done[b] = 1;
-                --active;
+
+    if (!tail) {
+        const std::vector<uint32_t>* arg_src = &s.host_arg;
+        while (active > 0 && steps < p.max_new) {
+            const double st0 = now_ms();
+            if (!decode_batch(s, ids.data(), pos.data(), B)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
             }
+            if (trace_steps) step_ms.push_back(now_ms() - st0);
+            for (uint32_t b = 0; b < B; ++b) {
+                if (done[b]) continue;
+                ids[b] = static_cast<int>((*arg_src)[b]);
+                ++pos[b];
+                ++gen[b];
+                std::string text;
+                if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
+                    text = tk->strs[ids[b]];
+                std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
+                if (gen[b] >= static_cast<uint32_t>(p.max_new) || (eos >= 0 && ids[b] == eos)) {
+                    done[b] = 1;
+                    --active;
+                }
+            }
+            std::fflush(out);
+            ++steps;
         }
-        std::fflush(out);
-        ++steps;
+    } else {
+        // Конвейер: на такте t первая половина считает группу t%2, вторая - группу (t-1)%2.
+        // Графы половин запечены со сдвигом состояния на group * G строк.
+        // Группа получает токен через такт: k-й токен группы 0 - на такте 2k-1,
+        // группы 1 - на 2k. Последний (max_new-1)-й токен приходит на 2*max_new-2.
+        const int tick_limit = 2 * p.max_new;
+        int ticks = 0;
+        while (active > 0 && ticks < tick_limit) {
+            const double st0 = now_ms();
+            const uint32_t gA = static_cast<uint32_t>(ticks) % 2u;
+            const int gB = ticks > 0 ? (ticks - 1) % 2 : -1;
+            bool feed = false;
+            for (uint32_t r = 0; r < G; ++r) {
+                const uint32_t b = gA * G + r;
+                if (!done[b] && gen[b] < static_cast<uint32_t>(p.max_new)) feed = true;
+            }
+            if (feed) {
+                if (!activate(s)) {
+                    std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                    return 1;
+                }
+                if (!set_pos_batch(s, pos.data() + gA * G, G)) {
+                    std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                    return 1;
+                }
+                for (uint32_t r = 0; r < G; ++r) {
+                    if (!embed(s, ids[gA * G + r],
+                               s.d_x8 + static_cast<uint64_t>(r) * s.hidden)) {
+                        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                        return 1;
+                    }
+                }
+                if (!launch_group(s, gA)) {
+                    std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                    return 1;
+                }
+                const size_t bytes = static_cast<size_t>(G) * s.hidden * sizeof(float);
+                if (cudaMemcpyAsync(pin[gA], s.d_x8, bytes, cudaMemcpyDeviceToHost,
+                                    s.stream) != cudaSuccess) {
+                    std::fprintf(stderr, "velart_gpu: pp2 hidden download failed\n");
+                    return 1;
+                }
+            }
+            if (gB >= 0) {
+                const uint32_t g = static_cast<uint32_t>(gB);
+                bool need = false;
+                for (uint32_t r = 0; r < G; ++r) {
+                    const uint32_t b = g * G + r;
+                    if (!done[b] && gen[b] < static_cast<uint32_t>(p.max_new)) need = true;
+                }
+                if (need) {
+                    if (!activate(s2)) {
+                        std::fprintf(stderr, "velart_gpu: %s\n", s2.err.c_str());
+                        return 1;
+                    }
+                    if (!set_pos_batch(s2, pos.data() + g * G, G)) {
+                        std::fprintf(stderr, "velart_gpu: %s\n", s2.err.c_str());
+                        return 1;
+                    }
+                    const size_t bytes = static_cast<size_t>(G) * s2.hidden * sizeof(float);
+                    if (cudaMemcpyAsync(s2.d_x8, pin[g], bytes, cudaMemcpyHostToDevice,
+                                        s2.stream) != cudaSuccess) {
+                        std::fprintf(stderr, "velart_gpu: pp2 hidden upload failed\n");
+                        return 1;
+                    }
+                    if (!launch_group(s2, g)) {
+                        std::fprintf(stderr, "velart_gpu: %s\n", s2.err.c_str());
+                        return 1;
+                    }
+                    if (!head_batch(s2, s2.d_x8, G)) {
+                        std::fprintf(stderr, "velart_gpu: %s\n", s2.err.c_str());
+                        return 1;
+                    }
+                    for (uint32_t r = 0; r < G; ++r) {
+                        const uint32_t b = g * G + r;
+                        if (done[b]) continue;
+                        ids[b] = static_cast<int>(s2.host_arg[r]);
+                        ++pos[b];
+                        ++gen[b];
+                        std::string text;
+                        if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
+                            text = tk->strs[ids[b]];
+                        std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
+                        if (gen[b] >= static_cast<uint32_t>(p.max_new) ||
+                            (eos >= 0 && ids[b] == eos)) {
+                            done[b] = 1;
+                            --active;
+                        }
+                    }
+                }
+            }
+            if (trace_steps) step_ms.push_back(now_ms() - st0);
+            if (feed && cudaStreamSynchronize(s.stream) != cudaSuccess) {
+                std::fprintf(stderr, "velart_gpu: pp2 first-half sync failed\n");
+                return 1;
+            }
+            std::fflush(out);
+            ++ticks;
+        }
     }
+
     const double t2 = now_ms();
     size_t decoded = 0;
     for (uint32_t b = 0; b < B; ++b) decoded += gen[b];
@@ -1612,12 +1968,18 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     const double ttft = t1 - t0;
     const double decode = t2 - t1;
     const double tps = decode > 0.0 ? static_cast<double>(decoded) * 1000.0 / decode : 0.0;
+    unsigned long long faults = s.arena ? s.arena->faults() : 0;
+    unsigned long long evicts = s.arena ? s.arena->evictions() : 0;
+    if (tail) {
+        faults += s2.arena ? s2.arena->faults() : 0;
+        evicts += s2.arena ? s2.arena->evictions() : 0;
+    }
+    const size_t shown = tail ? s.layers.size() + s2.layers.size() : s.layers.size();
     std::fprintf(stderr,
                  "gpu_batch batch=%u ctx=%u layers=0..%zu load_ms=%.1f ttft_ms=%.1f "
-                 "decode_ms=%.1f tokens=%zu tok_s=%.2f arena_faults=%llu arena_evicts=%llu\n",
-                 B, ctx, s.layers.size() - 1, load_ms, ttft, decode, decoded, tps,
-                 static_cast<unsigned long long>(s.arena ? s.arena->faults() : 0),
-                 static_cast<unsigned long long>(s.arena ? s.arena->evictions() : 0));
+                 "decode_ms=%.1f tokens=%zu tok_s=%.2f arena_faults=%llu arena_evicts=%llu pp2=%d\n",
+                 B, ctx, shown ? shown - 1 : 0, load_ms, ttft, decode, decoded, tps, faults, evicts,
+                 tail ? 1 : 0);
     if (trace_steps && !step_ms.empty()) {
         std::fprintf(stderr,
                      "gpu_batch steps=%zu step_p50_ms=%.2f step_p95_ms=%.2f "
@@ -1626,6 +1988,10 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                      step_percentile(step_ms, 95.0), step_percentile(step_ms, 99.0),
                      *std::max_element(step_ms.begin(), step_ms.end()));
     }
+    for (void* b : pin) {
+        if (b) cudaFreeHost(b);
+    }
+    if (tail) s2.g.close();
     s.g.close();
     return 0;
 }

@@ -17,7 +17,7 @@ void usage() {
                  "  velart_gpu generate FILE --tokens N,M [--max-new K] [--last L] [--ctx C]\n"
                  "                    [--chunk N] [--arena] [--arena-mib M] [--kv f16|k8v4]\n"
                  "  velart_gpu batch FILE --prompts \"N,M|N,M\" --max-new K [--last L] [--ctx C]\n"
-                 "                    [--arena] [--arena-mib M] [--kv f16|k8v4]\n"
+                 "                    [--arena] [--arena-mib M] [--kv f16|k8v4] [--pp2]\n"
                  "  tokens: prompt token ids; sampling: argmax (temp=0)\n");
 }
 
@@ -96,6 +96,12 @@ int main(int argc, char** argv) {
             gp.arena_mib = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
             bp.arena = true;
             bp.arena_mib = gp.arena_mib;
+        } else if (f == "--pp2") {
+            if (!batch) {
+                usage();
+                return 2;
+            }
+            bp.pp2 = true;
         } else if (f == "--kv" && k + 1 < argc) {
             const std::string v = argv[++k];
             if (v == "k8v4") {
