@@ -17,6 +17,7 @@ struct GpuGenerateParams {
     bool arena = false;   // Срез 3: состояние SSM/KV в едином 4-МиБ пуле VRAM
     uint32_t arena_mib = 0;  // 0 – авто (резидент); меньше demand включает вытеснение
     bool kv_q = false;    // Срез 4: KV в K8/V4 вместо f16
+    uint32_t spec_k = 0;  // Срез 7: prompt-lookup драфт до spec_k токенов (0 - выкл)
 };
 
 // Печатает сгенерированные токены в out и сводку (TTFT, decode tok/s) в stderr.
@@ -40,5 +41,9 @@ struct GpuBatchParams {
 };
 
 int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out);
+
+// M2: откат на живом слое. Сверяет logits после 1/3/7 шагов с прямым прогоном.
+int gpu_replay(const char* path, const GpuGenerateParams& p, const std::vector<uint32_t>& steps,
+               std::FILE* out);
 
 }  // namespace vela::rt

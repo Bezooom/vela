@@ -252,5 +252,11 @@ if(VELA_CUDA)
     add_test(NAME prefix_cache
              COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefix_cache.sh
              $<TARGET_FILE:velart_gpu> ${VELA_BONSAI_GGUF})
+    add_test(NAME conv_replay
+             COMMAND $<TARGET_FILE:velart_gpu> replay ${VELA_BONSAI_GGUF}
+             --tokens 1,2,3,4 --steps 1,3,7 --ctx 32)
+    add_test(NAME spec_decode
+             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spec.sh
+             $<TARGET_FILE:velart_gpu> ${VELA_BONSAI_GGUF})
   endif()
 endif()

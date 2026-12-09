@@ -2695,6 +2695,237 @@ double step_percentile(const std::vector<double>& v, double p) {
 
 }  // namespace
 
+// --- M2: снапшот состояния агента на живом слое. -------------------------
+// KV не копируется: позиции за pos не читаются, откат - это возврат pos.
+size_t ssm_snapshot_bytes(const Session& s) {
+    size_t n = 0;
+    for (const Layer& L : s.layers) {
+        if (!L.attn) n += (L.state_floats + L.hist_floats) * sizeof(float);
+    }
+    return n;
+}
+
+bool ssm_snapshot(Session& s, uint8_t* dst) {
+    if (!activate(s)) return false;
+    size_t off = 0;
+    for (Layer& L : s.layers) {
+        if (L.attn) continue;
+        const size_t n = (L.state_floats + L.hist_floats) * sizeof(float);
+        if (cudaMemcpyAsync(dst + off, state_of(L, 0), n, cudaMemcpyDeviceToDevice, s.stream) !=
+            cudaSuccess) {
+            s.err = "m2: snapshot failed";
+            return false;
+        }
+        off += n;
+    }
+    return cudaStreamSynchronize(s.stream) == cudaSuccess;
+}
+
+bool ssm_restore(Session& s, const uint8_t* src) {
+    if (!activate(s)) return false;
+    size_t off = 0;
+    for (Layer& L : s.layers) {
+        if (L.attn) continue;
+        const size_t n = (L.state_floats + L.hist_floats) * sizeof(float);
+        if (cudaMemcpyAsync(state_of(L, 0), src + off, n, cudaMemcpyDeviceToDevice, s.stream) !=
+            cudaSuccess) {
+            s.err = "m2: restore failed";
+            return false;
+        }
+        off += n;
+    }
+    return cudaStreamSynchronize(s.stream) == cudaSuccess;
+}
+
+// Прогон чанка без головы: состояние уходит вперёд на toks.size(), логиты не нужны.
+bool chunk_advance(Session& s, const std::vector<int>& toks, uint32_t pos0) {
+    if (!activate(s)) return false;
+    for (uint32_t t = 0; t < toks.size(); ++t) {
+        if (!embed(s, toks[t], s.d_x8 + static_cast<uint64_t>(t) * s.hidden)) {
+            s.err = "spec: embed failed";
+            return false;
+        }
+    }
+    float* hidden = nullptr;
+    return chunk_stack(s, static_cast<uint32_t>(toks.size()), pos0, 0, &hidden);
+}
+
+// Проверка драфта: argmax после каждого поданного токена. Последний ряд -
+// предсказание следующего токена после последнего драфт-токена.
+bool verify_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0,
+                  std::vector<uint32_t>& arg) {
+    if (!activate(s)) return false;
+    const uint32_t n = static_cast<uint32_t>(toks.size());
+    for (uint32_t t = 0; t < n; ++t) {
+        if (!embed(s, toks[t], s.d_x8 + static_cast<uint64_t>(t) * s.hidden)) {
+            s.err = "spec: embed failed";
+            return false;
+        }
+    }
+    float* hidden = nullptr;
+    if (!chunk_stack(s, n, pos0, 0, &hidden)) return false;
+    if (!head_batch(s, hidden, n)) {
+        s.err = "spec: head failed";
+        return false;
+    }
+    arg.assign(s.host_arg.begin(), s.host_arg.begin() + n);
+    return true;
+}
+
+// Кусками по kChunk: проверка и реплей драфта длиннее одного чанка.
+bool verify_many(Session& s, const std::vector<int>& toks, uint32_t pos0,
+                 std::vector<uint32_t>& arg) {
+    arg.clear();
+    for (size_t off = 0; off < toks.size(); off += kChunk) {
+        const size_t take = std::min<size_t>(kChunk, toks.size() - off);
+        std::vector<int> piece(toks.begin() + static_cast<std::ptrdiff_t>(off),
+                               toks.begin() + static_cast<std::ptrdiff_t>(off + take));
+        std::vector<uint32_t> piece_arg;
+        if (!verify_chunk(s, piece, pos0 + static_cast<uint32_t>(off), piece_arg)) return false;
+        arg.insert(arg.end(), piece_arg.begin(), piece_arg.end());
+    }
+    return true;
+}
+
+bool advance_many(Session& s, const std::vector<int>& toks, uint32_t pos0) {
+    for (size_t off = 0; off < toks.size(); off += kChunk) {
+        const size_t take = std::min<size_t>(kChunk, toks.size() - off);
+        std::vector<int> piece(toks.begin() + static_cast<std::ptrdiff_t>(off),
+                               toks.begin() + static_cast<std::ptrdiff_t>(off + take));
+        if (!chunk_advance(s, piece, pos0 + static_cast<uint32_t>(off))) return false;
+    }
+    return true;
+}
+
+// Prompt-lookup: самый длинный суффикс истории, встречавшийся раньше; драфт -
+// до k токенов, которые шли за тем вхождением.
+std::vector<int> propose_lookup(const std::vector<int>& hist, uint32_t k) {
+    const size_t n = hist.size();
+    if (n < 2 || k == 0) return {};
+    const size_t max_len = std::min<size_t>(n - 1, 24);
+    for (size_t len = max_len; len >= 1; --len) {
+        bool found = false;
+        size_t at = 0;
+        for (size_t i = 0; i + len < n; ++i) {
+            if (std::equal(hist.begin() + static_cast<std::ptrdiff_t>(i),
+                           hist.begin() + static_cast<std::ptrdiff_t>(i + len),
+                           hist.end() - static_cast<std::ptrdiff_t>(len))) {
+                found = true;
+                at = i;
+            }
+        }
+        if (!found) continue;
+        const size_t avail = n - (at + len);
+        if (avail == 0) continue;
+        std::vector<int> out;
+        out.reserve(k);
+        for (size_t j = 0; j < k; ++j) {
+            out.push_back(hist[at + len + (j % avail)]);
+        }
+        return out;
+    }
+    return {};
+}
+
+int gpu_replay(const char* path, const GpuGenerateParams& p, const std::vector<uint32_t>& steps,
+               std::FILE* out) {
+    if (p.prompt.empty() || steps.empty()) return 2;
+    uint32_t max_steps = 0;
+    for (uint32_t k : steps) max_steps = std::max(max_steps, k);
+    Session s;
+    s.use_arena = p.arena;
+    s.arena_mib = p.arena && p.arena_mib ? p.arena_mib : 0;
+    s.kv_q = p.kv_q;
+    if (!load_model(s, path, 0, p.last_layer, true)) {
+        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+        return 1;
+    }
+    const uint32_t ctx = p.ctx ? p.ctx
+                               : static_cast<uint32_t>(p.prompt.size()) + max_steps + 8;
+    if (ctx < p.prompt.size() + max_steps) {
+        std::fprintf(stderr, "velart_gpu: ctx too small\n");
+        return 2;
+    }
+    if (!alloc_state(s, ctx)) {
+        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+        return 1;
+    }
+    if (s.streaming) {
+        std::fprintf(stderr, "velart_gpu: replay needs resident state (no streaming arena)\n");
+        return 2;
+    }
+    if (!capture_step_graph(s)) {
+        std::fprintf(stderr, "velart_gpu: graph capture skipped (%s)\n", s.err.c_str());
+        s.err.clear();
+    }
+    uint32_t pos = 0;
+    const uint32_t chunk = p.chunk > 1 ? std::min<uint32_t>(p.chunk, kChunk) : 1;
+    size_t done = 0;
+    while (done < p.prompt.size()) {
+        const size_t take = std::min<size_t>(chunk, p.prompt.size() - done);
+        const bool last = done + take == p.prompt.size();
+        if (chunk > 1) {
+            std::vector<int> part(p.prompt.begin() + static_cast<std::ptrdiff_t>(done),
+                                  p.prompt.begin() + static_cast<std::ptrdiff_t>(done + take));
+            if (!prefill_chunk(s, part, pos, &pos, last, 0)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+        } else if (!run_token(s, p.prompt[done], pos++)) {
+            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+            return 1;
+        }
+        done += take;
+    }
+    const size_t snap_bytes = ssm_snapshot_bytes(s);
+    uint8_t* snap = s.dev.alloc<uint8_t>(snap_bytes ? snap_bytes : 1);
+    if (!snap || !ssm_snapshot(s, snap)) {
+        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+        return 1;
+    }
+    const uint32_t pos0 = pos;
+    int failures = 0;
+    for (uint32_t k : steps) {
+        if (k == 0 || pos0 + k > ctx) {
+            std::fprintf(stderr, "velart_gpu: replay step %u out of range\n", k);
+            return 2;
+        }
+        if (!ssm_restore(s, snap)) {  // каждый k стартует от одной и той же базы
+            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+            return 1;
+        }
+        std::vector<int> toks;
+        toks.reserve(k);
+        uint32_t at = pos0;
+        for (uint32_t i = 0; i < k; ++i) {
+            const int t = static_cast<int>(argmax(s.host_logits));
+            toks.push_back(t);
+            if (!run_token(s, t, at++)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+        }
+        const std::vector<float> direct = s.host_logits;
+        const uint32_t direct_id = argmax(direct);
+        if (!ssm_restore(s, snap)) {
+            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+            return 1;
+        }
+        at = pos0;
+        for (int t : toks) {
+            if (!run_token(s, t, at++)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+        }
+        const bool equal = s.host_logits == direct && argmax(s.host_logits) == direct_id;
+        std::fprintf(out, "conv_replay step=%u equal=%d argmax=%u\n", k, equal ? 1 : 0,
+                     argmax(s.host_logits));
+        if (!equal) ++failures;
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     if (p.prompt.empty() || p.max_new < 1) {
         std::fprintf(stderr, "velart_gpu: prompt and max_new >= 1 required\n");
@@ -2760,30 +2991,100 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     uint32_t id = argmax(s.host_logits);
     const double t1 = now_ms();
     int gen = 0;
-    std::string text;
-    if (tk && id < tk->strs.size()) text = tk->strs[id];
-    std::fprintf(out, "token %u \"%s\"\n", id, text.c_str());
-    std::fflush(out);
-    ++gen;
-    if (eos < 0 || static_cast<int>(id) != eos) {
-        while (gen < p.max_new) {
+    std::vector<int> hist(p.prompt.begin(), p.prompt.end());
+    auto emit = [&](uint32_t tid) -> bool {
+        std::string text;
+        if (tk && tid < tk->strs.size()) text = tk->strs[tid];
+        std::fprintf(out, "token %u \"%s\"\n", tid, text.c_str());
+        std::fflush(out);
+        hist.push_back(static_cast<int>(tid));
+        ++gen;
+        return ((eos >= 0 && static_cast<int>(tid) == eos) || gen >= p.max_new);
+    };
+    const uint32_t spec_k = std::min<uint32_t>(p.spec_k, 31);
+    size_t spec_rounds = 0;
+    size_t spec_prop = 0;
+    size_t spec_acc = 0;
+    size_t spec_fb = 0;
+    const size_t snap_bytes = spec_k ? ssm_snapshot_bytes(s) : 0;
+    uint8_t* snap = snap_bytes ? s.dev.alloc<uint8_t>(snap_bytes) : nullptr;
+    std::vector<uint32_t> arg;
+    bool stop = emit(id);
+    while (!stop) {
+        if (spec_k == 0) {
             if (!run_token(s, static_cast<int>(id), pos++)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                 return 1;
             }
             id = argmax(s.host_logits);
-            text.clear();
-            if (tk && id < tk->strs.size()) text = tk->strs[id];
-            std::fprintf(out, "token %u \"%s\"\n", id, text.c_str());
-            std::fflush(out);
-            ++gen;
-            if (eos >= 0 && static_cast<int>(id) == eos) break;
+            stop = emit(id);
+            continue;
         }
+        std::vector<int> prop = propose_lookup(hist, spec_k);
+        if (prop.empty() || pos + 1 + prop.size() > ctx || !snap) {
+            if (!run_token(s, static_cast<int>(id), pos++)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+            id = argmax(s.host_logits);
+            stop = emit(id);
+            continue;
+        }
+        const uint32_t pos0 = pos;
+        std::vector<int> draft;
+        draft.reserve(1 + prop.size());
+        draft.push_back(static_cast<int>(id));
+        draft.insert(draft.end(), prop.begin(), prop.end());
+        if (!ssm_snapshot(s, snap) || !verify_many(s, draft, pos0, arg)) {
+            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+            return 1;
+        }
+        ++spec_rounds;
+        spec_prop += prop.size();
+        uint32_t acc = 0;
+        while (acc < prop.size() && prop[acc] == static_cast<int>(arg[acc])) ++acc;
+        spec_acc += acc;
+        if (acc == 0) {
+            ++spec_fb;
+            if (!ssm_restore(s, snap)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+            pos = pos0;
+            if (!run_token(s, static_cast<int>(id), pos++)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+            id = argmax(s.host_logits);
+            stop = emit(id);
+            continue;
+        }
+        if (acc < prop.size()) {
+            if (!ssm_restore(s, snap)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+            std::vector<int> commit(draft.begin(),
+                                    draft.begin() + static_cast<std::ptrdiff_t>(acc + 1));
+            if (!advance_many(s, commit, pos0)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+        }
+        pos = pos0 + acc + 1;
+        for (uint32_t i = 0; i < acc && !stop; ++i) stop = emit(static_cast<uint32_t>(prop[i]));
+        if (stop) break;
+        id = arg[acc];
+        stop = emit(id);
     }
     const double t2 = now_ms();
     const double ttft = t1 - t0;
     const double decode = t2 - t1;
     const double tps = gen > 1 && decode > 0.0 ? (gen - 1) * 1000.0 / decode : 0.0;
+    if (spec_k) {
+        std::fprintf(stderr, "spec rounds=%zu proposed=%zu accepted=%zu fallback=%zu k=%u\n",
+                     spec_rounds, spec_prop, spec_acc, spec_fb, spec_k);
+    }
     std::fprintf(stderr,
                  "gpu_session layers=0..%zu ctx=%u load_ms=%.1f ttft_ms=%.1f tokens=%d "
                  "decode_ms=%.1f decode_tok_s=%.2f arena_faults=%llu arena_evicts=%llu\n",

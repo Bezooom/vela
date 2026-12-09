@@ -14,8 +14,9 @@ namespace {
 void usage() {
     std::fprintf(stderr,
                  "usage:\n"
-                 "  velart_gpu generate FILE --tokens N,M [--max-new K] [--last L] [--ctx C]\n"
+                 "  velart_gpu generate FILE --tokens N,M [--max-new K] [--last L] [--ctx C] [--spec K]\n"
                  "                    [--chunk N] [--arena] [--arena-mib M] [--kv f16|k8v4]\n"
+                 "  velart_gpu replay FILE --tokens N,M [--steps 1,3,7] [--ctx C] [--last L]\n"
                  "  velart_gpu batch FILE --prompts \"N,M|N,M\" --max-new K [--last L] [--ctx C]\n"
                  "                    [--arena] [--arena-mib M] [--kv f16|k8v4] [--pp2]\n"
                  "                    [--prefix-cache [--ckpt-stride N]] [--prompts-file PATH]\n"
@@ -58,11 +59,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string cmd = argv[1];
-    if (cmd != "generate" && cmd != "batch") {
+    if (cmd != "generate" && cmd != "batch" && cmd != "replay") {
         usage();
         return 2;
     }
     const bool batch = cmd == "batch";
+    const bool replay = cmd == "replay";
+    std::vector<uint32_t> steps{1, 3, 7};
     const char* file = nullptr;
     GpuGenerateParams gp;
     GpuBatchParams bp;
@@ -97,6 +100,19 @@ int main(int argc, char** argv) {
             gp.arena_mib = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
             bp.arena = true;
             bp.arena_mib = gp.arena_mib;
+        } else if (f == "--spec" && k + 1 < argc) {
+            gp.spec_k = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
+        } else if (f == "--steps" && k + 1 < argc) {
+            steps.clear();
+            const char* list = argv[++k];
+            while (*list) {
+                char* end = nullptr;
+                const unsigned long v = std::strtoul(list, &end, 10);
+                if (end == list) break;
+                if (v > 0 && v <= 4096) steps.push_back(static_cast<uint32_t>(v));
+                list = end;
+                if (*list == ',') ++list;
+            }
         } else if (f == "--prompts-file" && k + 1 < argc) {
             if (!batch) {
                 usage();
@@ -162,6 +178,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (batch) return gpu_generate_batch(file, bp, stdout);
+    if (replay) {
+        if (gp.prompt.empty() || steps.empty()) {
+            usage();
+            return 2;
+        }
+        return gpu_replay(file, gp, steps, stdout);
+    }
     if (gp.prompt.empty()) {
         usage();
         return 2;
