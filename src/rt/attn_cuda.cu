@@ -198,7 +198,7 @@ __global__ void attention_kernel(const float* q, const uint16_t* kc, const uint1
 __global__ void attention_split_kernel(const float* q, const uint16_t* kc, const uint16_t* vc,
                                        uint32_t n_head, uint32_t n_kv, uint32_t head,
                                        const uint32_t* d_pos, uint32_t cap, uint32_t ctx,
-                                       float* sc_all, float* num_all, float* max_all,
+                                       float* scores, float* num_all, float* max_all,
                                        float* sum_all) {
     const uint32_t pos = d_pos ? d_pos[0] : 0;
     const uint32_t h = blockIdx.x;
@@ -208,7 +208,9 @@ __global__ void attention_split_kernel(const float* q, const uint16_t* kc, const
     const uint32_t group = n_head / n_kv;
     const uint32_t kh = h / group;
     const float* qh = q + static_cast<uint64_t>(h) * head;
-    float* sc = sc_all + (static_cast<uint64_t>(sp) * n_head + h) * ctx;
+    // Полосы [start,end) дизъюнктны, поэтому все split-блоки головы пишут в один
+    // scores[h][ctx]; отдельный буфер на split не нужен.
+    float* sc = scores + static_cast<uint64_t>(h) * ctx;
     __shared__ float red[256];
     __shared__ float qr[256];
     for (uint32_t i = t; i < head; i += blockDim.x) qr[i] = d_round_f16(qh[i]);
@@ -253,8 +255,10 @@ __global__ void attention_split_kernel(const float* q, const uint16_t* kc, const
         }
         num[i] = acc;
     }
-    max_all[static_cast<uint64_t>(sp) * n_head + h] = mx;
-    sum_all[static_cast<uint64_t>(sp) * n_head + h] = red[0];
+    if (t == 0) {
+        max_all[static_cast<uint64_t>(sp) * n_head + h] = mx;
+        sum_all[static_cast<uint64_t>(sp) * n_head + h] = red[0];
+    }
 }
 
 // Merge полос: out_i = sum_sp e^{mx_sp-gmax} num_sp,i / sum_sp e^{mx_sp-gmax} sum_sp,
@@ -300,7 +304,194 @@ __global__ void attention_merge_kernel(const float* num_all, const float* max_al
     }
 }
 
-// K8/V4: int8-ключи и int4-значения с пер-головными scale. Раскладка записи:
+// Prefill-внимание: 8 запросов чанка делят плитки K/V, ключи разрезаны на
+// 8 полос (блок на голову и полосу). Частичный блок считает online-softmax
+// своей полосы и числитель; merge пересчитывает вклады от глобального max.
+constexpr uint32_t kTileQ = 8;
+constexpr uint32_t kTileK = 32;
+// Строка с паддингом 260 float: шаг не кратен 32 банкам, иначе 32 lane читают
+// K из одного банка (32-way conflict). 260 кратно 4, float4 остаётся выровнен.
+constexpr uint32_t kTileStride = 260;
+// qs (8*stride float) + ks (32*stride float) + vs (32*stride half) + ws + rmx/rsm/fac
+constexpr uint32_t kTileSharedBytes =
+    (kTileQ * kTileStride + kTileK * kTileStride) * 4 + kTileK * kTileStride * 2 +
+    kTileQ * kTileK * 4 + 3 * kTileQ * 4;
+
+__global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
+                                            const uint16_t* vc, uint32_t n_head, uint32_t n_kv,
+                                            uint32_t head, uint32_t pos0, const uint32_t* d_pos,
+                                            uint32_t n_q, uint32_t cap, float* num_all,
+                                            float* max_all, float* sum_all) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    float* qs = reinterpret_cast<float*>(smem);
+    float* ks = qs + kTileQ * kTileStride;
+    uint16_t* vs = reinterpret_cast<uint16_t*>(ks + kTileK * kTileStride);
+    float* ws = reinterpret_cast<float*>(vs + kTileK * kTileStride);
+    float* rmx = ws + kTileQ * kTileK;
+    float* rsm = rmx + kTileQ;
+    float* fac = rsm + kTileQ;
+    const uint32_t h = blockIdx.x;
+    const uint32_t sp = blockIdx.y;
+    const uint32_t splits = gridDim.y;
+    const uint32_t t = threadIdx.x;
+    const uint32_t group = n_head / n_kv;
+    const uint32_t kh = h / group;
+    const uint32_t qi = t >> 5;
+    const uint32_t kj = t & 31u;
+    for (uint32_t a = 0; a < n_q; ++a) {
+        const float* qh = q + static_cast<uint64_t>(a) * n_head * head +
+                          static_cast<uint64_t>(h) * head;
+        float* qd = qs + a * kTileStride;
+        for (uint32_t i = t; i < head; i += blockDim.x) qd[i] = d_round_f16(qh[i]);
+    }
+    if (t < n_q) {
+        rmx[t] = -INFINITY;
+        rsm[t] = 0.0f;
+        fac[t] = 1.0f;
+    }
+    __syncthreads();
+    float acc[8];
+#pragma unroll
+    for (uint32_t a = 0; a < 8; ++a) acc[a] = 0.0f;
+    const uint32_t pos_last = d_pos ? d_pos[n_q - 1] : pos0 + n_q - 1;
+    const uint32_t qpos = (qi < n_q && d_pos) ? d_pos[qi] : pos0 + qi;
+    const uint64_t nkeys = static_cast<uint64_t>(pos_last) + 1;
+    const uint64_t start = nkeys * sp / splits;
+    const uint64_t end = nkeys * (sp + 1) / splits;
+    const float scale = 1.0f / sqrtf(static_cast<float>(head));
+    const uint32_t vec = head / 4;  // голова кратна 4: float4 по 4 значения
+    for (uint64_t t0 = start; t0 < end; t0 += kTileK) {
+        // K конвертируется в float один раз на плитку: его читают все 8 запросов.
+        for (uint32_t e = t; e < kTileK * head; e += blockDim.x) {
+            const uint32_t kk = e / head;
+            const uint32_t i = e % head;
+            const uint32_t kp = static_cast<uint32_t>(t0 + kk);
+            if (kp <= pos_last && kp < cap) {
+                const uint64_t off = (static_cast<uint64_t>(kp) * n_kv + kh) * head + i;
+                ks[kk * kTileStride + i] = d_f16_to_f32(kc[off]);
+                vs[kk * kTileStride + i] = vc[off];
+            } else {
+                ks[kk * kTileStride + i] = 0.0f;
+                vs[kk * kTileStride + i] = 0;
+            }
+        }
+        __syncthreads();
+        float sc = -INFINITY;
+        if (qi < n_q) {
+            const uint32_t kp = static_cast<uint32_t>(t0 + kj);
+            if (kp <= qpos && kp < cap) {
+                const float4* qv = reinterpret_cast<const float4*>(qs + qi * kTileStride);
+                const float4* kv = reinterpret_cast<const float4*>(ks + kj * kTileStride);
+                float a = 0.0f;
+                for (uint32_t i = 0; i < vec; ++i) {
+                    const float4 x = qv[i];
+                    const float4 y = kv[i];
+                    a += x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+                }
+                sc = a * scale;
+            }
+        }
+        float m = sc;
+        for (uint32_t off = 16; off > 0; off >>= 1)
+            m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+        m = __shfl_sync(0xffffffffu, m, 0);
+        if ((t & 31u) == 0 && qi < n_q) {
+            const float old = rmx[qi];
+            const float nm = fmaxf(old, m);
+            float f = 1.0f;
+            if (nm != old) f = (old == -INFINITY) ? 0.0f : expf(old - nm);
+            fac[qi] = f;
+            rmx[qi] = nm;
+            rsm[qi] *= f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint32_t a = 0; a < 8; ++a) acc[a] *= fac[a < n_q ? a : 0];
+        float w = 0.0f;
+        if (qi < n_q) {
+            w = expf(sc - rmx[qi]);
+            if (sc == -INFINITY) w = 0.0f;
+            ws[qi * kTileK + kj] = w;
+        }
+        float s = w;
+        for (uint32_t off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        s = __shfl_sync(0xffffffffu, s, 0);
+        if ((t & 31u) == 0 && qi < n_q) rsm[qi] += s;
+        __syncthreads();
+        if (t < head) {
+            float vr[kTileK];
+#pragma unroll
+            for (uint32_t kk = 0; kk < kTileK; ++kk)
+                vr[kk] = d_f16_to_f32(vs[kk * kTileStride + t]);
+            for (uint32_t a = 0; a < n_q; ++a) {
+                float add = 0.0f;
+#pragma unroll
+                for (uint32_t kk = 0; kk < kTileK; ++kk)
+                    add += ws[a * kTileK + kk] * vr[kk];
+                acc[a] += add;
+            }
+        }
+        __syncthreads();
+    }
+    if (t < head) {
+        for (uint32_t a = 0; a < n_q; ++a) {
+            num_all[((static_cast<uint64_t>(sp) * 8 + a) * n_head + h) * head + t] = acc[a];
+        }
+    }
+    if (t == 0) {
+        for (uint32_t a = 0; a < n_q; ++a) {
+            max_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h] = rmx[a];
+            sum_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h] = rsm[a];
+        }
+    }
+}
+
+__global__ void attention_tile_merge_kernel(const float* num_all, const float* max_all,
+                                            const float* sum_all, uint32_t n_head, uint32_t head,
+                                            uint32_t n_q, uint32_t splits, const float* gate,
+                                            float* out) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    __shared__ float red[256];
+    for (uint32_t a = 0; a < n_q; ++a) {
+        float lm = -INFINITY;
+        for (uint32_t sp = t; sp < splits; sp += blockDim.x)
+            lm = fmaxf(lm, max_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h]);
+        red[t] = lm;
+        __syncthreads();
+        for (uint32_t off = blockDim.x / 2; off > 0; off >>= 1) {
+            if (t < off) red[t] = fmaxf(red[t], red[t + off]);
+            __syncthreads();
+        }
+        const float gmax = red[0];
+        __syncthreads();
+        float ls = 0.0f;
+        for (uint32_t sp = t; sp < splits; sp += blockDim.x)
+            ls += expf(max_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h] - gmax) *
+                  sum_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h];
+        red[t] = ls;
+        __syncthreads();
+        for (uint32_t off = blockDim.x / 2; off > 0; off >>= 1) {
+            if (t < off) red[t] += red[t + off];
+            __syncthreads();
+        }
+        const float denom = red[0];
+        if (t < head) {
+            float acc = 0.0f;
+            for (uint32_t sp = 0; sp < splits; ++sp) {
+                const float w =
+                    expf(max_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h] - gmax);
+                acc += w * num_all[((static_cast<uint64_t>(sp) * 8 + a) * n_head + h) * head + t];
+            }
+            const float g =
+                1.0f / (1.0f + expf(-gate[(static_cast<uint64_t>(a) * n_head + h) * head + t]));
+            out[(static_cast<uint64_t>(a) * n_head + h) * head + t] = acc * (1.0f / denom) * g;
+        }
+        __syncthreads();
+    }
+}
+
+// K8/V4: int8-ключи и int4-значения с пер-головными scale. Раскладка записи:// K8/V4: int8-ключи и int4-значения с пер-головными scale. Раскладка записи:
 // [0..3] kscale, [4..7] vscale, [8..8+head) k int8, [8+head..8+head+head/2) v nibbles.
 __device__ __forceinline__ int q_round(float x, float scale, int lo, int hi) {
     const float r = x / scale;
@@ -755,19 +946,47 @@ bool attention_batch_cuda(const float* d_q, const uint16_t* d_kcache, const uint
 
 bool attention_split_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                           uint32_t n_head, uint32_t n_kv, uint32_t head, const uint32_t* d_pos,
-                          uint32_t cap, uint32_t ctx, uint32_t splits, float* d_sc,
+                          uint32_t cap, uint32_t ctx, uint32_t splits, float* d_scores,
                           float* d_num, float* d_max, float* d_sum, const float* d_gate,
                           float* d_out) {
-    if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_sc || !d_num || !d_max ||
+    if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_scores || !d_num || !d_max ||
         !d_sum || !d_pos || splits == 0 || n_head == 0 || n_kv == 0 || head == 0 ||
         n_head % n_kv != 0 || head > 256 || ctx == 0) {
         return false;
     }
     attention_split_kernel<<<dim3(n_head, splits), 256, 0, rt_stream()>>>(
-        d_q, d_kcache, d_vcache, n_head, n_kv, head, d_pos, cap, ctx, d_sc, d_num, d_max, d_sum);
+        d_q, d_kcache, d_vcache, n_head, n_kv, head, d_pos, cap, ctx, d_scores, d_num, d_max,
+        d_sum);
     if (cudaGetLastError() != cudaSuccess) return false;
     attention_merge_kernel<<<n_head, 256, 0, rt_stream()>>>(d_num, d_max, d_sum, n_head, head,
                                                             splits, d_gate, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
+                         uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
+                         const uint32_t* d_pos, uint32_t n_q, uint32_t cap, float* d_num,
+                         float* d_max, float* d_sum, const float* d_gate, float* d_out) {
+    if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_pos || !d_num || !d_max ||
+        !d_sum || n_q == 0 || n_q > 8 || n_head == 0 || n_kv == 0 || head == 0 || head > 256 ||
+        n_head % n_kv != 0) {
+        return false;
+    }
+    constexpr uint32_t kSplits = 8;
+    static bool attr_done = false;
+    if (!attr_done) {
+        if (cudaFuncSetAttribute(attention_tile_split_kernel,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 kTileSharedBytes) != cudaSuccess) {
+            return false;
+        }
+        attr_done = true;
+    }
+    attention_tile_split_kernel<<<dim3(n_head, kSplits), 256, kTileSharedBytes, rt_stream()>>>(
+        d_q, d_kcache, d_vcache, n_head, n_kv, head, pos0, d_pos, n_q, cap, d_num, d_max, d_sum);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    attention_tile_merge_kernel<<<n_head, 256, 0, rt_stream()>>>(
+        d_num, d_max, d_sum, n_head, head, n_q, kSplits, d_gate, d_out);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -263,14 +263,18 @@ struct Session {
     float* d_sw = nullptr;
     float* d_down = nullptr;
     float* d_scores = nullptr;
-    // Срез 7: частичные буферы split-K (только f16 KV).
-    float* d_split_sc = nullptr;
+    // Срез 7: частичные буферы split-K (только f16 KV); scores общий с decode.
     float* d_split_num = nullptr;
     float* d_split_max = nullptr;
     float* d_split_sum = nullptr;
     uint32_t host_pos = 0;        // позиция шага на хосте: выбор сплита до запуска
     bool split_force = false;     // захват split-графа
     bool split_enabled = true;    // VELA_SPLIT=0 выключает для A/B
+    bool tile_enabled = true;     // VELA_TILE=0 выключает tiled prefill для A/B
+    float* d_tile_num = nullptr;  // [8 split][8 query][head][head_dim]
+    float* d_tile_max = nullptr;
+    float* d_tile_sum = nullptr;
+    bool prefill_tile = false;    // true только на prefill-чанках, не на проверке спеков
     int8_t* d_aq = nullptr;
     float* d_ad = nullptr;
 
@@ -877,22 +881,32 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_sw = s.dev.alloc<float>(s.max_ffn);
     s.d_down = s.dev.alloc<float>(s.hidden);
     s.d_scores = s.dev.alloc<float>(static_cast<size_t>(s.n_head_max) * ctx);
-    s.d_split_sc = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max * ctx);
     s.d_split_num =
         s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max * 256);
     s.d_split_max = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max);
     s.d_split_sum = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max);
-    if (!s.d_split_sc || !s.d_split_num || !s.d_split_max || !s.d_split_sum) {
+    s.d_tile_num =
+        s.dev.alloc<float>(static_cast<size_t>(8) * kChunk * s.n_head_max * 256);
+    s.d_tile_max = s.dev.alloc<float>(static_cast<size_t>(8) * kChunk * s.n_head_max);
+    s.d_tile_sum = s.dev.alloc<float>(static_cast<size_t>(8) * kChunk * s.n_head_max);
+    if (!s.d_split_num || !s.d_split_max || !s.d_split_sum) {
         // Split - ускоряющий путь, не условие корректности; без буферов идём старым ядром.
-        s.d_split_sc = nullptr;
         s.d_split_num = nullptr;
         s.d_split_max = nullptr;
         s.d_split_sum = nullptr;
         s.split_enabled = false;
     }
+    if (!s.d_tile_num || !s.d_tile_max || !s.d_tile_sum) {
+        s.d_tile_num = nullptr;
+        s.d_tile_max = nullptr;
+        s.d_tile_sum = nullptr;
+        s.tile_enabled = false;
+    }
     {
         const char* e = std::getenv("VELA_SPLIT");
         if (e && *e == '0') s.split_enabled = false;
+        const char* t = std::getenv("VELA_TILE");
+        if (t && *t == '0') s.tile_enabled = false;
     }
     s.d_aq = s.dev.alloc<int8_t>(act);
     s.d_ad = s.dev.alloc<float>(act / 32);
@@ -2093,11 +2107,11 @@ bool run_attn(Session& s, Layer& L, const float* in, float* out) {
     } else {
         if (!kv_store_cuda(s.d_kbuf, s.d_vbuf, L.n_kv, L.head, L.kc, L.vc, s.d_pos, s.context))
             return false;
-        const bool split = s.split_enabled && s.d_split_sc &&
+        const bool split = s.split_enabled && s.d_split_num &&
                            (s.split_force || s.host_pos >= kSplitMinPos);
         if (split) {
             if (!attention_split_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos,
-                                      s.context, s.context, kSplitWays, s.d_split_sc,
+                                      s.context, s.context, kSplitWays, s.d_scores,
                                       s.d_split_num, s.d_split_max, s.d_split_sum, s.d_gate,
                                       s.d_obuf))
                 return false;
@@ -2272,6 +2286,12 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
                                     s.d_obuf8, s.d_scores8)) {
             return false;
         }
+    } else if (s.prefill_tile && s.tile_enabled && n <= 8 && L.head % 4 == 0) {
+        if (!attention_tile_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0, s.d_chunk_pos,
+                                 n, s.context, s.d_tile_num, s.d_tile_max, s.d_tile_sum,
+                                 s.d_gate8, s.d_obuf8)) {
+            return false;
+        }
     } else if (!attention_batch_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0,
                                      s.d_chunk_pos, n, s.context, s.context, s.d_gate8,
                                      s.d_obuf8, s.d_scores8)) {
@@ -2338,7 +2358,11 @@ bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint
         }
     }
     float* in = nullptr;
-    if (!chunk_stack(s, n, pos0, b, &in)) return false;
+    const bool saved_tile = s.prefill_tile;
+    s.prefill_tile = s.tile_enabled;
+    const bool stack_ok = chunk_stack(s, n, pos0, b, &in);
+    s.prefill_tile = saved_tile;
+    if (!stack_ok) return false;
     if (want_logits) {
         if (!head_gpu(s, in + static_cast<uint64_t>(n - 1) * s.hidden)) {
             s.err = "head failed";
