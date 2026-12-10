@@ -332,9 +332,18 @@ __global__ void matvec_ptq1_gemm_kernel(const uint8_t* __restrict__ blocks, uint
 // Срез 5: 2 строки x 4 токена на поток. Декод PTQ1-весов делает только sub=0,
 // sub=1 получает те же слова через __shfl_sync (width=8 = rp-группа), поэтому
 // shared-активации читаются вдвое реже без дублирования декода.
+// SWAR-декод 4 тритов слова: два 16-битных lane (байты 0/2 и 1/3), маска до
+// умножения на 3 держит q = (byte*3^n) mod 256, затем один __byte_perm. Байты
+// результата - xi из {0,1,2}; перевод в {-1,0,1} идёт после перестановки:
+// (x + 0x7F) ^ 0x80, без переносов между байтами.
 __device__ __forceinline__ uint32_t trit_word(uint32_t word, uint32_t stage) {
-    return pack4(trit(word & 0xFF, stage), trit((word >> 8) & 0xFF, stage),
-                 trit((word >> 16) & 0xFF, stage), trit(word >> 24, stage));
+    constexpr uint32_t kMask = 0x00FF00FFu;
+    constexpr uint8_t kPow3[5] = {1, 3, 9, 27, 81};
+    const uint32_t p = kPow3[stage];
+    const uint32_t a = (((word & kMask) * p) & kMask) * 3u;
+    const uint32_t b = ((((word >> 8) & kMask) * p) & kMask) * 3u;
+    const uint32_t x = __byte_perm(a, b, 0x7351);
+    return (x + 0x7F7F7F7Fu) ^ 0x80808080u;
 }
 
 template <uint32_t RB>
@@ -565,7 +574,8 @@ bool matvec_ptq1_gemm_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows
         matvec_ptq1_gemm_kernel<4><<<threads, 128, 0, rt_stream()>>>(d_blocks, cols, rows, d_aq,
                                                                     d_ad, d_out);
     } else if (rows % 64 == 0 && cols % 512 == 0) {
-        // 2 строки x 4 токена, декод шарится между sub-потоками: 0,089 против 0,108 мс.
+        // 2 строки x 4 токена, SWAR-декод: rb64 0,126 на паре 16 токенов
+        // против 0,130 у rb32 и 0,146 у прежнего скалярного декода.
         matvec_ptq1_gemm8_row2_kernel<64><<<rows / 64, 256, 0, rt_stream()>>>(
             d_blocks, cols, rows, d_aq, d_ad, d_out);
     } else {

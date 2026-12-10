@@ -2181,15 +2181,17 @@ bool aux_join(Session& s);
 // 0,146 мс против 0,179 последовательно.
 bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
                 uint32_t n) {
+    // Бакет N=8 выбирает row2-ядро (SWAR-декод) на формах rows%64/cols%512;
+    // gemm8_cuda всегда шёл в generic-ядро и SWAR не использовал.
     if (n <= 8) {
-        return matvec_ptq1_gemm8_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out);
+        return matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, 8);
     }
     if (!aux_fork(s)) return false;
-    const bool a = matvec_ptq1_gemm8_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out);
+    const bool a = matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, 8);
     rt_set_stream(s.aux);
-    const bool b = matvec_ptq1_gemm8_cuda(
+    const bool b = matvec_ptq1_gemm_cuda(
         w, cols, rows, s.d_aq8 + static_cast<size_t>(8) * cols,
-        s.d_ad8 + static_cast<size_t>(8) * (cols / 32), out + static_cast<size_t>(8) * rows);
+        s.d_ad8 + static_cast<size_t>(8) * (cols / 32), out + static_cast<size_t>(8) * rows, 8);
     rt_set_stream(s.stream);
     if (!a || !b) return false;
     return aux_join(s);
