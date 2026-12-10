@@ -312,10 +312,10 @@ constexpr uint32_t kTileK = 32;
 // Строка с паддингом 260 float: шаг не кратен 32 банкам, иначе 32 lane читают
 // K из одного банка (32-way conflict). 260 кратно 4, float4 остаётся выровнен.
 constexpr uint32_t kTileStride = 260;
-// qs (8*stride float) + ks (32*stride float) + vs (32*stride half) + ws + rmx/rsm/fac
-constexpr uint32_t kTileSharedBytes =
-    (kTileQ * kTileStride + kTileK * kTileStride) * 4 + kTileK * kTileStride * 2 +
-    kTileQ * kTileK * 4 + 3 * kTileQ * 4;
+// qs (8*stride float) + ks (32*stride float) + ws + rmx/rsm/fac. V читается из
+// global в регистры: shared меньше 48 КБ, блоков на SM больше.
+constexpr uint32_t kTileSharedBytes = (kTileQ * kTileStride + kTileK * kTileStride) * 4 +
+                                      kTileQ * kTileK * 4 + 3 * kTileQ * 4;
 
 __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
                                             const uint16_t* vc, uint32_t n_head, uint32_t n_kv,
@@ -325,8 +325,7 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
     extern __shared__ __align__(16) unsigned char smem[];
     float* qs = reinterpret_cast<float*>(smem);
     float* ks = qs + kTileQ * kTileStride;
-    uint16_t* vs = reinterpret_cast<uint16_t*>(ks + kTileK * kTileStride);
-    float* ws = reinterpret_cast<float*>(vs + kTileK * kTileStride);
+    float* ws = reinterpret_cast<float*>(ks + kTileK * kTileStride);
     float* rmx = ws + kTileQ * kTileK;
     float* rsm = rmx + kTileQ;
     float* fac = rsm + kTileQ;
@@ -371,10 +370,8 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
             if (kp <= pos_last && kp < cap && static_cast<uint64_t>(kp) < end) {
                 const uint64_t off = (static_cast<uint64_t>(kp) * n_kv + kh) * head + i;
                 ks[kk * kTileStride + i] = d_f16_to_f32(kc[off]);
-                vs[kk * kTileStride + i] = vc[off];
             } else {
                 ks[kk * kTileStride + i] = 0.0f;
-                vs[kk * kTileStride + i] = 0;
             }
         }
         __syncthreads();
@@ -423,8 +420,12 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
         if (t < head) {
             float vr[kTileK];
 #pragma unroll
-            for (uint32_t kk = 0; kk < kTileK; ++kk)
-                vr[kk] = d_f16_to_f32(vs[kk * kTileStride + t]);
+            for (uint32_t kk = 0; kk < kTileK; ++kk) {
+                const uint32_t kp = static_cast<uint32_t>(t0 + kk);
+                vr[kk] = (kp <= pos_last && kp < cap && static_cast<uint64_t>(kp) < end)
+                             ? d_f16_to_f32(vc[(static_cast<uint64_t>(kp) * n_kv + kh) * head + t])
+                             : 0.0f;
+            }
             for (uint32_t a = 0; a < n_q; ++a) {
                 float add = 0.0f;
 #pragma unroll
@@ -437,13 +438,13 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
     }
     if (t < head) {
         for (uint32_t a = 0; a < n_q; ++a) {
-            num_all[((static_cast<uint64_t>(sp) * 8 + a) * n_head + h) * head + t] = acc[a];
+            num_all[((static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h) * head + t] = acc[a];
         }
     }
     if (t == 0) {
         for (uint32_t a = 0; a < n_q; ++a) {
-            max_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h] = rmx[a];
-            sum_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h] = rsm[a];
+            max_all[(static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h] = rmx[a];
+            sum_all[(static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h] = rsm[a];
         }
     }
 }
@@ -458,7 +459,7 @@ __global__ void attention_tile_merge_kernel(const float* num_all, const float* m
     for (uint32_t a = 0; a < n_q; ++a) {
         float lm = -INFINITY;
         for (uint32_t sp = t; sp < splits; sp += blockDim.x)
-            lm = fmaxf(lm, max_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h]);
+            lm = fmaxf(lm, max_all[(static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h]);
         red[t] = lm;
         __syncthreads();
         for (uint32_t off = blockDim.x / 2; off > 0; off >>= 1) {
@@ -469,8 +470,8 @@ __global__ void attention_tile_merge_kernel(const float* num_all, const float* m
         __syncthreads();
         float ls = 0.0f;
         for (uint32_t sp = t; sp < splits; sp += blockDim.x)
-            ls += expf(max_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h] - gmax) *
-                  sum_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h];
+            ls += expf(max_all[(static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h] - gmax) *
+                  sum_all[(static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h];
         red[t] = ls;
         __syncthreads();
         for (uint32_t off = blockDim.x / 2; off > 0; off >>= 1) {
@@ -482,8 +483,8 @@ __global__ void attention_tile_merge_kernel(const float* num_all, const float* m
             float acc = 0.0f;
             for (uint32_t sp = 0; sp < splits; ++sp) {
                 const float w =
-                    expf(max_all[(static_cast<uint64_t>(sp) * 8 + a) * n_head + h] - gmax);
-                acc += w * num_all[((static_cast<uint64_t>(sp) * 8 + a) * n_head + h) * head + t];
+                    expf(max_all[(static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h] - gmax);
+                acc += w * num_all[((static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h) * head + t];
             }
             const float g =
                 1.0f / (1.0f + expf(-gate[(static_cast<uint64_t>(a) * n_head + h) * head + t]));
@@ -493,7 +494,7 @@ __global__ void attention_tile_merge_kernel(const float* num_all, const float* m
     }
 }
 
-// K8/V4: int8-ключи и int4-значения с пер-головными scale. Раскладка записи:// K8/V4: int8-ключи и int4-значения с пер-головными scale. Раскладка записи:
+// K8/V4: int8-ключи и int4-значения с пер-головными scale. Раскладка записи:
 // [0..3] kscale, [4..7] vscale, [8..8+head) k int8, [8+head..8+head+head/2) v nibbles.
 __device__ __forceinline__ int q_round(float x, float scale, int lo, int hi) {
     const float r = x / scale;
