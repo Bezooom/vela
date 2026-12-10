@@ -335,6 +335,94 @@ __global__ void gdn_batch_kernel(float* state, uint32_t s, uint32_t hk, uint32_t
     }
 }
 
+// Чанк: кольцо истории живёт в регистрах на весь чанк, позиции идут подряд.
+__global__ void conv_silu_chunk_kernel(const float* qkv, const float* cw, float* hist,
+                                       const uint32_t* d_pos, float* sil, uint32_t ch,
+                                       uint32_t n) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float h0 = hist[static_cast<size_t>(0) * ch + c];
+    float h1 = hist[static_cast<size_t>(1) * ch + c];
+    float h2 = hist[static_cast<size_t>(2) * ch + c];
+    const float w0 = cw[4u * c], w1 = cw[4u * c + 1], w2 = cw[4u * c + 2],
+                w3 = cw[4u * c + 3];
+    for (uint32_t t = 0; t < n; ++t) {
+        const uint32_t k = d_pos[t] % 3u;
+        const float hv0 = k == 0u ? h0 : (k == 1u ? h1 : h2);
+        const float hv1 = k == 0u ? h1 : (k == 1u ? h2 : h0);
+        const float hv2 = k == 0u ? h2 : (k == 1u ? h0 : h1);
+        const float x = qkv[static_cast<size_t>(t) * ch + c];
+        const float v = w0 * hv0 + w1 * hv1 + w2 * hv2 + w3 * x;
+        sil[static_cast<size_t>(t) * ch + c] = v / (1.0f + expf(-v));
+        if (k == 0u) h0 = x;
+        else if (k == 1u) h1 = x;
+        else h2 = x;
+    }
+    hist[static_cast<size_t>(0) * ch + c] = h0;
+    hist[static_cast<size_t>(1) * ch + c] = h1;
+    hist[static_cast<size_t>(2) * ch + c] = h2;
+}
+
+// Чанк GDN: токены последовательны внутри блока, состояние в global как у шага.
+__global__ void gdn_chunk_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv,
+                                 const float* qkv, const float* decay, const float* beta,
+                                 float* out, uint32_t n, uint64_t qkv_stride) {
+    const uint32_t h = blockIdx.x;
+    if (h >= hv) return;
+    const uint32_t t = threadIdx.x;
+    const uint32_t kh = h % hk;
+    float* S = state + static_cast<size_t>(h) * s * s;
+    const float inv = 1.0f / sqrtf(static_cast<float>(s));
+    for (uint32_t step = 0; step < n; ++step) {
+        const float* qb = qkv + static_cast<size_t>(step) * qkv_stride;
+        const float* kb = qb + static_cast<size_t>(hk) * s;
+        const float* vb = qb + 2ull * hk * s;
+        const float g = decay[static_cast<size_t>(step) * hv + h];
+        const float bt = beta[static_cast<size_t>(step) * hv + h];
+        const float* qh = qb + static_cast<size_t>(kh) * s;
+        const float* kk = kb + static_cast<size_t>(kh) * s;
+        const float* vh = vb + static_cast<size_t>(h) * s;
+        float* ob = out + static_cast<size_t>(step) * hv * s;
+        for (uint32_t j = t; j < s; j += blockDim.x) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            uint32_t i = 0;
+            for (; i + 3 < s; i += 4) {
+                const float* r = S + static_cast<size_t>(i) * s + j;
+                a0 += r[0] * kk[i];
+                a1 += r[s] * kk[i + 1];
+                a2 += r[2 * s] * kk[i + 2];
+                a3 += r[3 * s] * kk[i + 3];
+            }
+            for (; i < s; ++i) a0 += S[static_cast<size_t>(i) * s + j] * kk[i];
+            const float delta = (vh[j] - g * ((a0 + a1) + (a2 + a3))) * bt;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            i = 0;
+            for (; i + 3 < s; i += 4) {
+                float* r = S + static_cast<size_t>(i) * s + j;
+                const float x0 = fmaf(kk[i], delta, g * r[0]);
+                const float x1 = fmaf(kk[i + 1], delta, g * r[s]);
+                const float x2 = fmaf(kk[i + 2], delta, g * r[2 * s]);
+                const float x3 = fmaf(kk[i + 3], delta, g * r[3 * s]);
+                r[0] = x0;
+                r[s] = x1;
+                r[2 * s] = x2;
+                r[3 * s] = x3;
+                b0 += x0 * qh[i];
+                b1 += x1 * qh[i + 1];
+                b2 += x2 * qh[i + 2];
+                b3 += x3 * qh[i + 3];
+            }
+            for (; i < s; ++i) {
+                float* r = S + static_cast<size_t>(i) * s + j;
+                const float x = fmaf(kk[i], delta, g * *r);
+                *r = x;
+                b0 += x * qh[i];
+            }
+            ob[static_cast<size_t>(h) * s + j] = ((b0 + b1) + (b2 + b3)) * inv;
+        }
+    }
+}
+
 }  // namespace
 
 bool gdn_gate_cuda(const float* d_y, const float* d_z, const float* d_weight, float* d_out,
@@ -463,4 +551,24 @@ bool gdn_step_batch_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv,
     return cudaGetLastError() == cudaSuccess;
 }
 
+
+bool conv_silu_chunk_cuda(const float* d_qkv, const float* d_cw, float* d_hist,
+                          const uint32_t* d_pos, float* d_sil, uint32_t channels, uint32_t n) {
+    if (!d_qkv || !d_cw || !d_hist || !d_pos || !d_sil || channels == 0 || n == 0) return false;
+    conv_silu_chunk_kernel<<<(channels + 255) / 256, 256, 0, rt_stream()>>>(
+        d_qkv, d_cw, d_hist, d_pos, d_sil, channels, n);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool gdn_chunk_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const float* d_qkv,
+                    const float* d_decay, const float* d_beta, float* d_out, uint32_t n,
+                    uint64_t qkv_stride) {
+    if (!d_state || !d_qkv || !d_decay || !d_beta || !d_out || s == 0 || hv == 0 || hk == 0 ||
+        n == 0 || qkv_stride < 3ull * hk * s) {
+        return false;
+    }
+    gdn_chunk_kernel<<<hv, 128, 0, rt_stream()>>>(d_state, s, hk, hv, d_qkv, d_decay, d_beta,
+                                                  d_out, n, qkv_stride);
+    return cudaGetLastError() == cudaSuccess;
+}
 }  // namespace vela::rt

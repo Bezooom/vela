@@ -2166,23 +2166,14 @@ uint32_t argmax(const std::vector<float>& v) {
 // --- рекуррентные ядра (conv/GDN/attention/KV) идут по токенам чанка.     ---
 
 
-// Свёртка+квантование одного токена в слот t; раскладка компактная по width,
-bool fold_chunk(Session& s, float* x, uint32_t t, uint32_t width, const float* signs) {
-    return hadamard_fold_q8_cuda(x, width, signs, s.hm.block_size,
-                                 s.d_aq8 + static_cast<uint64_t>(t) * width,
-                                 s.d_ad8 + static_cast<uint64_t>(t) * (width / 32));
-}
-
 bool aux_fork(Session& s);
 bool aux_join(Session& s);
 
 // GEMM чанка: до 8 токенов - один gemm8; 9..16 - две половины на двух потоках.
 // Вес читается дважды, но полоса одного gemm8 не насыщается: 16 токенов идут
-// 0,146 мс против 0,179 последовательно.
+// 0,116 мс против 0,179 последовательно.
 bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
                 uint32_t n) {
-    // Бакет N=8 выбирает row2-ядро (SWAR-декод) на формах rows%64/cols%512;
-    // gemm8_cuda всегда шёл в generic-ядро и SWAR не использовал.
     if (n <= 8) {
         return matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, 8);
     }
@@ -2216,7 +2207,6 @@ bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
 bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0,
                uint32_t b) {
     (void)pos0;  // позиции токенов чанка лежат в s.d_chunk_pos
-    const uint32_t hv = s.max_hv;
     float* state = state_of(L, b);
     float* hist = hist_of(L, b);
     // Независимые по токенам стадии - батчем; conv/GDN/gate остаются
@@ -2235,25 +2225,18 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
     if (!gemm_chunk(s, L.wqkv, s.hidden, L.conv_out, s.d_p8, n))
         return false;
     if (!gemm_chunk(s, L.wg, s.hidden, L.inner, s.d_r8, n)) return false;
-    for (uint32_t t = 0; t < n; ++t) {
-        if (!conv_silu_cuda(s.d_p8 + static_cast<uint64_t>(t) * L.conv_out, L.cw, hist,
-                            s.d_chunk_pos + t, s.d_sil, L.conv_out)) {
-            return false;
-        }
-        if (!l2_norm_cuda(s.d_sil, 2 * L.hk, L.s)) return false;
-        if (!gdn_step_cuda(state, L.s, L.hk, L.hv, s.d_sil,
-                           s.d_sil + static_cast<uint64_t>(L.hk) * L.s,
-                           s.d_sil + 2ull * L.hk * L.s,
-                           s.d_dec8 + static_cast<uint64_t>(t) * hv,
-                           s.d_bet8 + static_cast<uint64_t>(t) * hv, s.d_y)) {
-            return false;
-        }
-        if (!gdn_gate_cuda(s.d_y, s.d_r8 + static_cast<uint64_t>(t) * L.inner, L.gn, s.d_fout,
-                           L.hv, L.hk, L.s, s.eps)) {
-            return false;
-        }
-        if (!fold_chunk(s, s.d_fout, t, L.inner, L.si)) return false;
-    }
+    // conv и GDN последовательны по токенам; l2/gate/fold независимы и идут
+    // batched. conv пишет в d_s8 token-major, GDN - в d_obuf8 token-major.
+    if (!conv_silu_chunk_cuda(s.d_p8, L.cw, hist, s.d_chunk_pos, s.d_s8, L.conv_out, n))
+        return false;
+    if (!l2_norm_batch_cuda(s.d_s8, 2 * L.hk, L.s, n, L.conv_out)) return false;
+    if (!gdn_chunk_cuda(state, L.s, L.hk, L.hv, s.d_s8, s.d_dec8, s.d_bet8, s.d_obuf8, n,
+                        L.conv_out))
+        return false;
+    if (!gdn_gate_batch_cuda(s.d_obuf8, s.d_r8, L.gn, s.d_s8, L.hv, L.hk, L.s, s.eps, n))
+        return false;
+    if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.inner, L.si, s.hm.block_size, s.d_aq8, s.d_ad8, n))
+        return false;
     if (!gemm_chunk(s, L.wo_ssm, L.inner, s.hidden, s.d_dn8, n))
         return false;
     if (!add_batch_cuda(in, s.d_dn8, out, s.hidden, n)) return false;

@@ -8,6 +8,11 @@ namespace vela::rt {
 // conv1d+SiLU по кольцевой истории: читает строки pos-3..pos-1 и пишет qkv в слот pos%3.
 bool conv_silu_cuda(const float* d_qkv, const float* d_cw, float* d_hist, const uint32_t* d_pos,
                     float* d_sil, uint32_t channels);
+bool conv_silu_chunk_cuda(const float* d_qkv, const float* d_cw, float* d_hist,
+                          const uint32_t* d_pos, float* d_sil, uint32_t channels, uint32_t n);
+bool gdn_chunk_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const float* d_qkv,
+                    const float* d_decay, const float* d_beta, float* d_out, uint32_t n,
+                    uint64_t qkv_stride);
 bool l2_norm_cuda(float* d_x, uint32_t groups, uint32_t s);
 bool matvec_f32_cuda(const float* d_w, uint32_t cols, uint32_t rows, const float* d_a,
                      float* d_out);
