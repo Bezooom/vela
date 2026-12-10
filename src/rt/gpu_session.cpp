@@ -39,7 +39,7 @@ namespace vela::rt {
 namespace {
 
 // Срез 2b: чанк prefill. Размер выбран по регистрам аккумуляторов GEMM-ядра (8 токенов).
-constexpr uint32_t kChunk = 8;
+constexpr uint32_t kChunk = 16;
 // Срез 7: split-K decode. До порога одноблочное ядро дешевле; дальше полосы.
 constexpr uint32_t kSplitWays = 8;
 constexpr uint32_t kSplitMinPos = 1024;
@@ -2173,6 +2173,28 @@ bool fold_chunk(Session& s, float* x, uint32_t t, uint32_t width, const float* s
                                  s.d_ad8 + static_cast<uint64_t>(t) * (width / 32));
 }
 
+bool aux_fork(Session& s);
+bool aux_join(Session& s);
+
+// GEMM чанка: до 8 токенов - один gemm8; 9..16 - две половины на двух потоках.
+// Вес читается дважды, но полоса одного gemm8 не насыщается: 16 токенов идут
+// 0,146 мс против 0,179 последовательно.
+bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
+                uint32_t n) {
+    if (n <= 8) {
+        return matvec_ptq1_gemm8_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out);
+    }
+    if (!aux_fork(s)) return false;
+    const bool a = matvec_ptq1_gemm8_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out);
+    rt_set_stream(s.aux);
+    const bool b = matvec_ptq1_gemm8_cuda(
+        w, cols, rows, s.d_aq8 + static_cast<size_t>(8) * cols,
+        s.d_ad8 + static_cast<size_t>(8) * (cols / 32), out + static_cast<size_t>(8) * rows);
+    rt_set_stream(s.stream);
+    if (!a || !b) return false;
+    return aux_join(s);
+}
+
 bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
     if (!copy_dev(s.d_post8, x, static_cast<size_t>(n) * s.hidden)) return false;
     if (!rms_inv_batch_cuda(s.d_post8, s.hidden, s.eps, s.d_inv8, n, s.hidden)) return false;
@@ -2180,12 +2202,12 @@ bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
                                             s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.fgt, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_g8)) return false;
-    if (!matvec_ptq1_gemm8_cuda(L.fup, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_u8)) return false;
+    if (!gemm_chunk(s, L.fgt, s.hidden, L.ffn, s.d_g8, n)) return false;
+    if (!gemm_chunk(s, L.fup, s.hidden, L.ffn, s.d_u8, n)) return false;
     if (!swiglu_batch_cuda(s.d_g8, s.d_u8, s.d_s8, L.ffn, n)) return false;
     if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.ffn, L.sf, s.hm.block_size, s.d_aq8, s.d_ad8, n))
         return false;
-    if (!matvec_ptq1_gemm8_cuda(L.fdn, L.ffn, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8)) return false;
+    if (!gemm_chunk(s, L.fdn, L.ffn, s.hidden, s.d_dn8, n)) return false;
     return add_batch_cuda(x, s.d_dn8, x, s.hidden, n);
 }
 
@@ -2208,9 +2230,9 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
                                      s.d_ad8, n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.wqkv, s.hidden, L.conv_out, s.d_aq8, s.d_ad8, s.d_p8))
+    if (!gemm_chunk(s, L.wqkv, s.hidden, L.conv_out, s.d_p8, n))
         return false;
-    if (!matvec_ptq1_gemm8_cuda(L.wg, s.hidden, L.inner, s.d_aq8, s.d_ad8, s.d_r8)) return false;
+    if (!gemm_chunk(s, L.wg, s.hidden, L.inner, s.d_r8, n)) return false;
     for (uint32_t t = 0; t < n; ++t) {
         if (!conv_silu_cuda(s.d_p8 + static_cast<uint64_t>(t) * L.conv_out, L.cw, hist,
                             s.d_chunk_pos + t, s.d_sil, L.conv_out)) {
@@ -2230,7 +2252,7 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
         }
         if (!fold_chunk(s, s.d_fout, t, L.inner, L.si)) return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.wo_ssm, L.inner, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
+    if (!gemm_chunk(s, L.wo_ssm, L.inner, s.hidden, s.d_dn8, n))
         return false;
     if (!add_batch_cuda(in, s.d_dn8, out, s.hidden, n)) return false;
     return chunk_ffn(s, L, out, n);
@@ -2248,9 +2270,9 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
                                             s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.wq, s.hidden, L.q_out, s.d_aq8, s.d_ad8, s.d_p8)) return false;
-    if (!matvec_ptq1_gemm8_cuda(L.wk, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_r8)) return false;
-    if (!matvec_ptq1_gemm8_cuda(L.wv, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_s8)) return false;
+    if (!gemm_chunk(s, L.wq, s.hidden, L.q_out, s.d_p8, n)) return false;
+    if (!gemm_chunk(s, L.wk, s.hidden, L.kv_out, s.d_r8, n)) return false;
+    if (!gemm_chunk(s, L.wv, s.hidden, L.kv_out, s.d_s8, n)) return false;
     if (!split_qgate_batch_cuda(s.d_p8, L.n_head, L.head, s.d_q8, s.d_gate8, n)) return false;
     if (!rms_norm_heads_batch_cuda(s.d_q8, L.n_head, L.head, L.qn, s.eps, n, heads)) return false;
     if (!rope_batch_cuda(s.d_q8, L.n_head, L.head, L.n_rot, s.d_chunk_pos, s.rope_base, n, heads))
@@ -2273,11 +2295,23 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
                                     s.d_obuf8, s.d_scores8)) {
             return false;
         }
-    } else if (s.prefill_tile && s.tile_enabled && n <= 8 && L.head % 4 == 0) {
+    } else if (s.prefill_tile && s.tile_enabled && L.head % 4 == 0) {
+        // Tile принимает до 8 запросов: чанк 16 идёт двумя вызовами.
+        const uint32_t first = n < 8 ? n : 8;
         if (!attention_tile_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0, s.d_chunk_pos,
-                                 n, s.context, s.d_tile_num, s.d_tile_max, s.d_tile_sum,
+                                 first, s.context, s.d_tile_num, s.d_tile_max, s.d_tile_sum,
                                  s.d_gate8, s.d_obuf8)) {
             return false;
+        }
+        if (n > 8) {
+            const uint32_t rest = n - 8;
+            if (!attention_tile_cuda(s.d_q8 + static_cast<uint64_t>(8) * heads, kc, vc,
+                                     L.n_head, L.n_kv, L.head, pos0 + 8, s.d_chunk_pos + 8,
+                                     rest, s.context, s.d_tile_num, s.d_tile_max, s.d_tile_sum,
+                                     s.d_gate8 + static_cast<uint64_t>(8) * heads,
+                                     s.d_obuf8 + static_cast<uint64_t>(8) * heads)) {
+                return false;
+            }
         }
     } else if (!attention_batch_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0,
                                      s.d_chunk_pos, n, s.context, s.context, s.d_gate8,
@@ -2288,7 +2322,7 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
                                      n)) {
         return false;
     }
-    if (!matvec_ptq1_gemm8_cuda(L.wo_attn, heads, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
+    if (!gemm_chunk(s, L.wo_attn, heads, s.hidden, s.d_dn8, n))
         return false;
     if (!add_batch_cuda(in, s.d_dn8, out, s.hidden, n)) return false;
     return chunk_ffn(s, L, out, n);
