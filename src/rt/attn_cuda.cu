@@ -366,7 +366,9 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
             const uint32_t kk = e / head;
             const uint32_t i = e % head;
             const uint32_t kp = static_cast<uint32_t>(t0 + kk);
-            if (kp <= pos_last && kp < cap) {
+            // Плитка последнего блока заходит за end: без этой границы ключи
+            // соседней полосы считались бы дважды.
+            if (kp <= pos_last && kp < cap && static_cast<uint64_t>(kp) < end) {
                 const uint64_t off = (static_cast<uint64_t>(kp) * n_kv + kh) * head + i;
                 ks[kk * kTileStride + i] = d_f16_to_f32(kc[off]);
                 vs[kk * kTileStride + i] = vc[off];
@@ -379,7 +381,7 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
         float sc = -INFINITY;
         if (qi < n_q) {
             const uint32_t kp = static_cast<uint32_t>(t0 + kj);
-            if (kp <= qpos && kp < cap) {
+            if (kp <= qpos && kp < cap && static_cast<uint64_t>(kp) < end) {
                 const float4* qv = reinterpret_cast<const float4*>(qs + qi * kTileStride);
                 const float4* kv = reinterpret_cast<const float4*>(ks + kj * kTileStride);
                 float a = 0.0f;
@@ -973,14 +975,18 @@ bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint1
         return false;
     }
     constexpr uint32_t kSplits = 8;
-    static bool attr_done = false;
-    if (!attr_done) {
+    // Атрибут shared памяти задаётся на устройство, не на процесс: PP=2
+    // выставляет его отдельно для каждой карты.
+    static uint64_t attr_devices = 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if ((attr_devices & (1ull << dev)) == 0) {
         if (cudaFuncSetAttribute(attention_tile_split_kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  kTileSharedBytes) != cudaSuccess) {
             return false;
         }
-        attr_done = true;
+        attr_devices |= (1ull << dev);
     }
     attention_tile_split_kernel<<<dim3(n_head, kSplits), 256, kTileSharedBytes, rt_stream()>>>(
         d_q, d_kcache, d_vcache, n_head, n_kv, head, pos0, d_pos, n_q, cap, d_num, d_max, d_sum);

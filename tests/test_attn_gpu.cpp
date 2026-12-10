@@ -281,6 +281,62 @@ int main() {
         cudaFree(d_scores);
     }
 
+    // Tiled prefill: полосы ключей не должны пересекаться на неделимых на 32
+    // позициях. Сверка с attention_batch_cuda, где каждая query - свой блок.
+    {
+        const uint32_t cap2 = 1100, ctx2 = 1100;
+        const uint32_t poss[3] = {0, 100, 1030};
+        std::vector<float> q2(n_head * head), g2(n_head * head);
+        for (auto& e : q2) e = rnd(x, -1.0f, 1.0f);
+        for (auto& e : g2) e = rnd(x, -1.0f, 1.0f);
+        std::vector<uint16_t> kh(static_cast<size_t>(cap2) * n_kv * head);
+        std::vector<uint16_t> vh(kh.size());
+        for (auto& e : kh) e = f32_to_f16(rnd(x, -1.0f, 1.0f));
+        for (auto& e : vh) e = f32_to_f16(rnd(x, -1.0f, 1.0f));
+        float *d_q = nullptr, *d_g = nullptr, *d_ob = nullptr, *d_ot = nullptr,
+              *d_scores = nullptr;
+        uint16_t *d_kc = nullptr, *d_vc = nullptr;
+        float *d_num = nullptr, *d_max = nullptr, *d_sum = nullptr;
+        CHECK(to_dev(q2.data(), q2.size() * 4, reinterpret_cast<void**>(&d_q)));
+        CHECK(to_dev(g2.data(), g2.size() * 4, reinterpret_cast<void**>(&d_g)));
+        CHECK(to_dev(kh.data(), kh.size() * 2, reinterpret_cast<void**>(&d_kc)));
+        CHECK(to_dev(vh.data(), vh.size() * 2, reinterpret_cast<void**>(&d_vc)));
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_ob), q2.size() * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_ot), q2.size() * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_scores),
+                         static_cast<size_t>(n_head) * ctx2 * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_num),
+                         static_cast<size_t>(8) * 8 * n_head * head * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_max),
+                         static_cast<size_t>(8) * 8 * n_head * 4) == cudaSuccess);
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_sum),
+                         static_cast<size_t>(8) * 8 * n_head * 4) == cudaSuccess);
+        std::vector<float> ob(q2.size()), ot(q2.size());
+        for (uint32_t p : poss) {
+            CHECK(attention_batch_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, p, pos_dev(p), 1,
+                                       cap2, ctx2, d_g, d_ob, d_scores));
+            CHECK(attention_tile_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, p, pos_dev(p), 1,
+                                      cap2, d_num, d_max, d_sum, d_g, d_ot));
+            CHECK(cudaMemcpy(ob.data(), d_ob, ob.size() * 4, cudaMemcpyDeviceToHost) ==
+                  cudaSuccess);
+            CHECK(cudaMemcpy(ot.data(), d_ot, ot.size() * 4, cudaMemcpyDeviceToHost) ==
+                  cudaSuccess);
+            const double md = max_rel(ob, ot);
+            std::printf("tile parity pos=%u maxdiff %.2e\n", p, md);
+            CHECK(md < 2e-5);
+        }
+        cudaFree(d_q);
+        cudaFree(d_g);
+        cudaFree(d_ob);
+        cudaFree(d_ot);
+        cudaFree(d_scores);
+        cudaFree(d_kc);
+        cudaFree(d_vc);
+        cudaFree(d_num);
+        cudaFree(d_max);
+        cudaFree(d_sum);
+    }
+
     // Срез 5: батч двух независимых последовательностей тем же ядром; KV-блоки
     // лежат подряд, сверка каждого выхода с host-эталоном одного токена.
     {
