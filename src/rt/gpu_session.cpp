@@ -40,6 +40,9 @@ namespace {
 
 // Срез 2b: чанк prefill. Размер выбран по регистрам аккумуляторов GEMM-ядра (8 токенов).
 constexpr uint32_t kChunk = 8;
+// Срез 7: split-K decode. До порога одноблочное ядро дешевле; дальше полосы.
+constexpr uint32_t kSplitWays = 8;
+constexpr uint32_t kSplitMinPos = 1024;
 
 std::string tn(int il, const char* s) {
     char b[96];
@@ -157,6 +160,7 @@ struct Session {
     ~Session() {
         cudaSetDevice(device);  // PP=2: два сеанса на разных картах, освобождать на своей
         if (graph) cudaGraphExecDestroy(graph);
+        if (graph_split) cudaGraphExecDestroy(graph_split);
         if (batch_graph) cudaGraphExecDestroy(batch_graph);
         for (cudaGraphExec_t& g : group_graph) {
             if (g) cudaGraphExecDestroy(g);
@@ -208,6 +212,8 @@ struct Session {
     cudaEvent_t ev_done = nullptr;   // aux -> main
     uint32_t* d_pos = nullptr;
     cudaGraphExec_t graph = nullptr;
+    // Срез 7: второй граф шага для длинного контекста (split-K attention).
+    cudaGraphExec_t graph_split = nullptr;
     cudaGraphExec_t batch_graph = nullptr;  // Срез 5: слой-стек батча, replay на шаг
     cudaGraphExec_t group_graph[2] = {nullptr, nullptr};  // PP=2: половина стека на группу
     // Срез 7: чанк-проверка спекуляции в графе, по длине 1..kChunk.
@@ -257,6 +263,14 @@ struct Session {
     float* d_sw = nullptr;
     float* d_down = nullptr;
     float* d_scores = nullptr;
+    // Срез 7: частичные буферы split-K (только f16 KV).
+    float* d_split_sc = nullptr;
+    float* d_split_num = nullptr;
+    float* d_split_max = nullptr;
+    float* d_split_sum = nullptr;
+    uint32_t host_pos = 0;        // позиция шага на хосте: выбор сплита до запуска
+    bool split_force = false;     // захват split-графа
+    bool split_enabled = true;    // VELA_SPLIT=0 выключает для A/B
     int8_t* d_aq = nullptr;
     float* d_ad = nullptr;
 
@@ -863,6 +877,23 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_sw = s.dev.alloc<float>(s.max_ffn);
     s.d_down = s.dev.alloc<float>(s.hidden);
     s.d_scores = s.dev.alloc<float>(static_cast<size_t>(s.n_head_max) * ctx);
+    s.d_split_sc = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max * ctx);
+    s.d_split_num =
+        s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max * 256);
+    s.d_split_max = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max);
+    s.d_split_sum = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max);
+    if (!s.d_split_sc || !s.d_split_num || !s.d_split_max || !s.d_split_sum) {
+        // Split - ускоряющий путь, не условие корректности; без буферов идём старым ядром.
+        s.d_split_sc = nullptr;
+        s.d_split_num = nullptr;
+        s.d_split_max = nullptr;
+        s.d_split_sum = nullptr;
+        s.split_enabled = false;
+    }
+    {
+        const char* e = std::getenv("VELA_SPLIT");
+        if (e && *e == '0') s.split_enabled = false;
+    }
     s.d_aq = s.dev.alloc<int8_t>(act);
     s.d_ad = s.dev.alloc<float>(act / 32);
     s.act_pad = (act + 31u) & ~31u;
@@ -2062,8 +2093,16 @@ bool run_attn(Session& s, Layer& L, const float* in, float* out) {
     } else {
         if (!kv_store_cuda(s.d_kbuf, s.d_vbuf, L.n_kv, L.head, L.kc, L.vc, s.d_pos, s.context))
             return false;
-        if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos, s.context,
-                            s.context, s.d_gate, s.d_obuf, s.d_scores))
+        const bool split = s.split_enabled && s.d_split_sc &&
+                           (s.split_force || s.host_pos >= kSplitMinPos);
+        if (split) {
+            if (!attention_split_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos,
+                                      s.context, s.context, kSplitWays, s.d_split_sc,
+                                      s.d_split_num, s.d_split_max, s.d_split_sum, s.d_gate,
+                                      s.d_obuf))
+                return false;
+        } else if (!attention_cuda(s.d_qh, L.kc, L.vc, L.n_head, L.n_kv, L.head, s.d_pos,
+                                   s.context, s.context, s.d_gate, s.d_obuf, s.d_scores))
             return false;
     }
     if (!hadamard_fold_q8_cuda(s.d_obuf, L.n_head * L.head, L.so, s.hm.block_size, s.d_aq,
@@ -2638,7 +2677,7 @@ bool forward_layers(Session& s, const float** hidden_out) {
     return true;
 }
 
-bool capture_step_graph(Session& s) {
+bool capture_step_graph(Session& s, bool split) {
     if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
         s.err = "stream sync before capture failed";
         return false;
@@ -2648,8 +2687,14 @@ bool capture_step_graph(Session& s) {
         s.err = "graph capture begin failed";
         return false;
     }
+    const uint32_t saved_pos = s.host_pos;
+    const bool saved_force = s.split_force;
+    s.split_force = split;
+    if (split) s.host_pos = s.context > kSplitMinPos ? kSplitMinPos : s.context - 1;
     const float* hidden = nullptr;
     const bool ok = forward_layers(s, &hidden) && head_gpu(s, hidden);
+    s.split_force = saved_force;
+    s.host_pos = saved_pos;
     const cudaError_t end = cudaStreamEndCapture(s.stream, &raw);
     if (!ok) return false;
     if (end != cudaSuccess || !raw) {
@@ -2663,7 +2708,12 @@ bool capture_step_graph(Session& s) {
         s.err = std::string("graph instantiate failed: ") + cudaGetErrorString(inst);
         return false;
     }
-    s.graph = exec;
+    if (split) {
+        if (s.graph_split) cudaGraphExecDestroy(s.graph_split);
+        s.graph_split = exec;
+    } else {
+        s.graph = exec;
+    }
     return true;
 }
 
@@ -2678,8 +2728,10 @@ bool run_token(Session& s, int token, uint32_t pos) {
         s.err = "pos upload failed";
         return false;
     }
-    if (s.graph) {
-        if (cudaGraphLaunch(s.graph, s.stream) != cudaSuccess) {
+    s.host_pos = pos;
+    cudaGraphExec_t g = (pos >= kSplitMinPos && s.graph_split) ? s.graph_split : s.graph;
+    if (g) {
+        if (cudaGraphLaunch(g, s.stream) != cudaSuccess) {
             s.err = "graph launch failed";
             return false;
         }
@@ -2914,7 +2966,7 @@ int gpu_replay(const char* path, const GpuGenerateParams& p, const std::vector<u
         std::fprintf(stderr, "velart_gpu: replay needs resident state (no streaming arena)\n");
         return 2;
     }
-    if (!capture_step_graph(s)) {
+    if (!capture_step_graph(s, false)) {
         std::fprintf(stderr, "velart_gpu: graph capture skipped (%s)\n", s.err.c_str());
         s.err.clear();
     }
@@ -3024,8 +3076,11 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     // Streaming-арена двигает адреса состояния между шагами, поэтому граф запрещён.
     if (s.streaming) {
         std::fprintf(stderr, "velart_gpu: graph skipped (arena streaming)\n");
-    } else if (!capture_step_graph(s)) {
+    } else if (!capture_step_graph(s, false)) {
         std::fprintf(stderr, "velart_gpu: graph capture skipped (%s)\n", s.err.c_str());
+        s.err.clear();
+    } else if (!s.kv_q && s.split_enabled && !capture_step_graph(s, true)) {
+        std::fprintf(stderr, "velart_gpu: split graph skipped (%s)\n", s.err.c_str());
         s.err.clear();
     }
     uint32_t spec_k = std::min<uint32_t>(p.spec_k, 31);
@@ -3089,12 +3144,23 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     const size_t snap_bytes = spec_k ? ssm_snapshot_bytes(s) : 0;
     uint8_t* snap = snap_bytes ? s.dev.alloc<uint8_t>(snap_bytes) : nullptr;
     std::vector<uint32_t> arg;
+    const char* trace_env = std::getenv("VELA_TRACE_STEPS");
+    const bool trace_steps = trace_env && *trace_env && std::strcmp(trace_env, "0") != 0;
+    std::vector<double> step_ms;
+    if (trace_steps) step_ms.reserve(p.max_new);
     bool stop = emit(id);
     while (!stop) {
         if (spec_k == 0) {
+            const uint32_t step_pos = pos;
+            const double st0 = now_ms();
             if (!run_token(s, static_cast<int>(id), pos++)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                 return 1;
+            }
+            if (trace_steps) {
+                const double dt = now_ms() - st0;
+                step_ms.push_back(dt);
+                std::fprintf(stderr, "step pos=%u ms=%.3f\n", step_pos, dt);
             }
             id = argmax(s.host_logits);
             stop = emit(id);
@@ -3158,6 +3224,13 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         stop = emit(id);
     }
     const double t2 = now_ms();
+    if (trace_steps && !step_ms.empty()) {
+        std::vector<double> sorted = step_ms;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t n = sorted.size();
+        std::fprintf(stderr, "step_stats n=%zu p50=%.3f p95=%.3f\n", n, sorted[n / 2],
+                     sorted[std::min(n - 1, (n * 95) / 100)]);
+    }
     const double ttft = t1 - t0;
     const double decode = t2 - t1;
     const double tps = gen > 1 && decode > 0.0 ? (gen - 1) * 1000.0 / decode : 0.0;

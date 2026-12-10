@@ -29,6 +29,14 @@ bool attention_batch_cuda(const float* d_q, const uint16_t* d_kcache, const uint
 // отдельными scale; stride = 8 + head + (head+1)/2 байт.
 bool kv_store_q_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
                      uint8_t* d_cache, uint32_t stride, const uint32_t* d_pos, uint32_t cap);
+// Срез 7: split-K decode одной query. Полосы ключей считаются независимыми
+// CTA, merge пересчитывает вклады от глобального max. Только f16 KV.
+bool attention_split_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
+                          uint32_t n_head, uint32_t n_kv, uint32_t head, const uint32_t* d_pos,
+                          uint32_t cap, uint32_t ctx, uint32_t splits, float* d_sc,
+                          float* d_num, float* d_max, float* d_sum, const float* d_gate,
+                          float* d_out);
+
 bool attention_q_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head, uint32_t n_kv,
                       uint32_t head, uint32_t stride, const uint32_t* d_pos, uint32_t cap,
                       uint32_t ctx, const float* d_gate, float* d_out, float* d_scores);
