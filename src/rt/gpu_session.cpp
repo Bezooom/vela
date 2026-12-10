@@ -2167,7 +2167,6 @@ uint32_t argmax(const std::vector<float>& v) {
 
 
 // Свёртка+квантование одного токена в слот t; раскладка компактная по width,
-// поэтому GEMM8 читает её с шагом cols.
 bool fold_chunk(Session& s, float* x, uint32_t t, uint32_t width, const float* signs) {
     return hadamard_fold_q8_cuda(x, width, signs, s.hm.block_size,
                                  s.d_aq8 + static_cast<uint64_t>(t) * width,
@@ -2175,26 +2174,19 @@ bool fold_chunk(Session& s, float* x, uint32_t t, uint32_t width, const float* s
 }
 
 bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
-    for (uint32_t t = 0; t < n; ++t) {
-        if (!copy_dev(s.d_post, x + static_cast<uint64_t>(t) * s.hidden, s.hidden)) return false;
-        if (!rms_norm_heads_cuda(s.d_post, 1, s.hidden, L.pn, s.eps)) return false;
-        if (!fold_chunk(s, s.d_post, t, s.hidden, L.sh)) return false;
+    if (!copy_dev(s.d_post8, x, static_cast<size_t>(n) * s.hidden)) return false;
+    if (!rms_inv_batch_cuda(s.d_post8, s.hidden, s.eps, s.d_inv8, n, s.hidden)) return false;
+    if (!hadamard_fold_q8_scaled_batch_cuda(s.d_post8, s.hidden, L.sh, L.pn, s.d_inv8,
+                                            s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
+        return false;
     }
     if (!matvec_ptq1_gemm8_cuda(L.fgt, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_g8)) return false;
     if (!matvec_ptq1_gemm8_cuda(L.fup, s.hidden, L.ffn, s.d_aq8, s.d_ad8, s.d_u8)) return false;
-    for (uint32_t t = 0; t < n; ++t) {
-        if (!swiglu_cuda(s.d_g8 + static_cast<uint64_t>(t) * L.ffn,
-                         s.d_u8 + static_cast<uint64_t>(t) * L.ffn, s.d_sw, L.ffn)) {
-            return false;
-        }
-        if (!fold_chunk(s, s.d_sw, t, L.ffn, L.sf)) return false;
-    }
+    if (!swiglu_batch_cuda(s.d_g8, s.d_u8, s.d_s8, L.ffn, n)) return false;
+    if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.ffn, L.sf, s.hm.block_size, s.d_aq8, s.d_ad8, n))
+        return false;
     if (!matvec_ptq1_gemm8_cuda(L.fdn, L.ffn, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8)) return false;
-    for (uint32_t t = 0; t < n; ++t) {
-        const uint64_t off = static_cast<uint64_t>(t) * s.hidden;
-        if (!add_cuda(x + off, s.d_dn8 + off, x + off, s.hidden)) return false;
-    }
-    return true;
+    return add_batch_cuda(x, s.d_dn8, x, s.hidden, n);
 }
 
 bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0,
@@ -2203,15 +2195,18 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
     const uint32_t hv = s.max_hv;
     float* state = state_of(L, b);
     float* hist = hist_of(L, b);
-    for (uint32_t t = 0; t < n; ++t) {
-        if (!copy_dev(s.d_attn, in + static_cast<uint64_t>(t) * s.hidden, s.hidden)) return false;
-        if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
-        if (!matvec_alpha_beta_decay_cuda(L.wa, L.wb, s.hidden, L.hv, s.d_attn, L.dt, L.da,
-                                          s.d_dec8 + static_cast<uint64_t>(t) * hv,
-                                          s.d_bet8 + static_cast<uint64_t>(t) * hv)) {
-            return false;
-        }
-        if (!fold_chunk(s, s.d_attn, t, s.hidden, L.sh)) return false;
+    // Независимые по токенам стадии - батчем; conv/GDN/gate остаются
+    // последовательными: состояние и кольцо истории одни на префикс.
+    if (!copy_dev(s.d_post8, in, static_cast<size_t>(n) * s.hidden)) return false;
+    if (!rms_norm_heads_batch_cuda(s.d_post8, 1, s.hidden, L.an, s.eps, n, s.hidden))
+        return false;
+    if (!matvec_alpha_beta_decay_batch_cuda(L.wa, L.wb, s.hidden, L.hv, s.d_post8, L.dt, L.da,
+                                            s.d_dec8, s.d_bet8, n)) {
+        return false;
+    }
+    if (!hadamard_fold_q8_batch_cuda(s.d_post8, s.hidden, L.sh, s.hm.block_size, s.d_aq8,
+                                     s.d_ad8, n)) {
+        return false;
     }
     if (!matvec_ptq1_gemm8_cuda(L.wqkv, s.hidden, L.conv_out, s.d_aq8, s.d_ad8, s.d_p8))
         return false;
@@ -2237,10 +2232,7 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
     }
     if (!matvec_ptq1_gemm8_cuda(L.wo_ssm, L.inner, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
         return false;
-    for (uint32_t t = 0; t < n; ++t) {
-        const uint64_t off = static_cast<uint64_t>(t) * s.hidden;
-        if (!add_cuda(in + off, s.d_dn8 + off, out + off, s.hidden)) return false;
-    }
+    if (!add_batch_cuda(in, s.d_dn8, out, s.hidden, n)) return false;
     return chunk_ffn(s, L, out, n);
 }
 
@@ -2250,36 +2242,31 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
     uint16_t* kc = kc_of(L, b);
     uint16_t* vc = vc_of(L, b);
     uint8_t* kvq = kvq_of(L, b);
-    for (uint32_t t = 0; t < n; ++t) {
-        if (!copy_dev(s.d_attn, in + static_cast<uint64_t>(t) * s.hidden, s.hidden)) return false;
-        if (!rms_norm_heads_cuda(s.d_attn, 1, s.hidden, L.an, s.eps)) return false;
-        if (!fold_chunk(s, s.d_attn, t, s.hidden, L.sh)) return false;
+    if (!copy_dev(s.d_post8, in, static_cast<size_t>(n) * s.hidden)) return false;
+    if (!rms_inv_batch_cuda(s.d_post8, s.hidden, s.eps, s.d_inv8, n, s.hidden)) return false;
+    if (!hadamard_fold_q8_scaled_batch_cuda(s.d_post8, s.hidden, L.sh, L.an, s.d_inv8,
+                                            s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
+        return false;
     }
     if (!matvec_ptq1_gemm8_cuda(L.wq, s.hidden, L.q_out, s.d_aq8, s.d_ad8, s.d_p8)) return false;
     if (!matvec_ptq1_gemm8_cuda(L.wk, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_r8)) return false;
     if (!matvec_ptq1_gemm8_cuda(L.wv, s.hidden, L.kv_out, s.d_aq8, s.d_ad8, s.d_s8)) return false;
-    for (uint32_t t = 0; t < n; ++t) {
-        const uint32_t* tp = s.d_chunk_pos + t;
-        float* qg = s.d_p8 + static_cast<uint64_t>(t) * L.q_out;
-        float* kb = s.d_r8 + static_cast<uint64_t>(t) * L.kv_out;
-        float* qt = s.d_q8 + static_cast<uint64_t>(t) * heads;
-        float* gt = s.d_gate8 + static_cast<uint64_t>(t) * heads;
-        if (!split_qgate_cuda(qg, L.n_head, L.head, qt, gt)) return false;
-        if (!rms_norm_heads_cuda(qt, L.n_head, L.head, L.qn, s.eps)) return false;
-        if (!rope_cuda(qt, L.n_head, L.head, L.n_rot, tp, s.rope_base)) return false;
-        if (!rms_norm_heads_cuda(kb, L.n_kv, L.head, L.kn, s.eps)) return false;
-        if (!rope_cuda(kb, L.n_kv, L.head, L.n_rot, tp, s.rope_base)) return false;
-        if (s.kv_q) {
-            if (!kv_store_q_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv, L.head,
-                                 kvq, L.kv_stride, tp, s.context)) {
-                return false;
-            }
-        } else if (!kv_store_cuda(kb, s.d_s8 + static_cast<uint64_t>(t) * L.kv_out, L.n_kv,
-                                  L.head, kc, vc, tp, s.context)) {
+    if (!split_qgate_batch_cuda(s.d_p8, L.n_head, L.head, s.d_q8, s.d_gate8, n)) return false;
+    if (!rms_norm_heads_batch_cuda(s.d_q8, L.n_head, L.head, L.qn, s.eps, n, heads)) return false;
+    if (!rope_batch_cuda(s.d_q8, L.n_head, L.head, L.n_rot, s.d_chunk_pos, s.rope_base, n, heads))
+        return false;
+    if (!rms_norm_heads_batch_cuda(s.d_r8, L.n_kv, L.head, L.kn, s.eps, n, L.kv_out)) return false;
+    if (!rope_batch_cuda(s.d_r8, L.n_kv, L.head, L.n_rot, s.d_chunk_pos, s.rope_base, n, L.kv_out))
+        return false;
+    if (s.kv_q) {
+        if (!kv_store_q_batch_cuda(s.d_r8, s.d_s8, L.n_kv, L.head, kvq, L.kv_stride, 0,
+                                   s.d_chunk_pos, s.context, n)) {
             return false;
         }
+    } else if (!kv_store_batch_cuda(s.d_r8, s.d_s8, L.n_kv, L.head, kc, vc, 0, s.d_chunk_pos,
+                                    s.context, n)) {
+        return false;
     }
-    // Один запуск на 8 запросов: KV уже записан, каждая пара (голова, запрос) - блок.
     if (s.kv_q) {
         if (!attention_q_batch_cuda(s.d_q8, kvq, L.n_head, L.n_kv, L.head, L.kv_stride, pos0,
                                     s.d_chunk_pos, n, s.context, s.context, s.d_gate8,
@@ -2297,17 +2284,13 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
                                      s.d_obuf8, s.d_scores8)) {
         return false;
     }
-    for (uint32_t t = 0; t < n; ++t) {
-        if (!fold_chunk(s, s.d_obuf8 + static_cast<uint64_t>(t) * heads, t, heads, L.so)) {
-            return false;
-        }
+    if (!hadamard_fold_q8_batch_cuda(s.d_obuf8, heads, L.so, s.hm.block_size, s.d_aq8, s.d_ad8,
+                                     n)) {
+        return false;
     }
     if (!matvec_ptq1_gemm8_cuda(L.wo_attn, heads, s.hidden, s.d_aq8, s.d_ad8, s.d_dn8))
         return false;
-    for (uint32_t t = 0; t < n; ++t) {
-        const uint64_t off = static_cast<uint64_t>(t) * s.hidden;
-        if (!add_cuda(in + off, s.d_dn8 + off, out + off, s.hidden)) return false;
-    }
+    if (!add_batch_cuda(in, s.d_dn8, out, s.hidden, n)) return false;
     return chunk_ffn(s, L, out, n);
 }
 

@@ -1073,11 +1073,15 @@ bool split_qgate_batch_cuda(const float* d_qg, uint32_t n_head, uint32_t head, f
     return cudaGetLastError() == cudaSuccess;
 }
 
+// kv_batch_elems = 0: все токены чанка пишут в один KV одного префикса
+// (позиции приходят из d_pos); иначе блок на последовательность.
 bool kv_store_batch_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
                          uint16_t* d_kcache, uint16_t* d_vcache, uint64_t kv_batch_elems,
                          const uint32_t* d_pos, uint32_t cap, uint32_t n_batch) {
     if (!d_k || !d_v || !d_kcache || !d_vcache || !d_pos || n_kv == 0 || head == 0 ||
-        n_batch == 0 || kv_batch_elems < static_cast<uint64_t>(n_kv) * cap * head) {
+        n_batch == 0 ||
+        (kv_batch_elems != 0 &&
+         kv_batch_elems < static_cast<uint64_t>(n_kv) * cap * head)) {
         return false;
     }
     const uint32_t total = n_kv * head;
@@ -1091,7 +1095,8 @@ bool kv_store_q_batch_cuda(const float* d_k, const float* d_v, uint32_t n_kv, ui
                            const uint32_t* d_pos, uint32_t cap, uint32_t n_batch) {
     if (!d_k || !d_v || !d_cache || !d_pos || n_kv == 0 || head == 0 || head > 256 ||
         n_batch == 0 || stride < 8 + head + (head + 1) / 2 ||
-        kvq_batch_bytes < static_cast<uint64_t>(n_kv) * cap * stride) {
+        (kvq_batch_bytes != 0 &&
+         kvq_batch_bytes < static_cast<uint64_t>(n_kv) * cap * stride)) {
         return false;
     }
     kv_store_q_batch_kernel<<<dim3(n_kv, n_batch), 256, 0, rt_stream()>>>(
