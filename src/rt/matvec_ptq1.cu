@@ -347,7 +347,10 @@ __device__ __forceinline__ uint32_t trit_word(uint32_t word, uint32_t stage) {
 }
 
 template <uint32_t RB>
-__global__ void matvec_ptq1_gemm8_row2_kernel(const uint8_t* __restrict__ blocks, uint32_t cols,
+// 4 блока/SM: ptxas укладывается в 64 регистра без спиллов, rb64 0,070
+// против 0,078 при 80 регистрах и 3 блоках.
+__global__ __launch_bounds__(256, 4) void matvec_ptq1_gemm8_row2_kernel(
+    const uint8_t* __restrict__ blocks, uint32_t cols,
                                               uint32_t rows, const int8_t* __restrict__ aq,
                                               const float* __restrict__ ad,
                                               float* __restrict__ out) {
