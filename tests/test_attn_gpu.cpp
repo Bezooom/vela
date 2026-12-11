@@ -323,7 +323,7 @@ int main() {
                   cudaSuccess);
             const double md = max_rel(ob, ot);
             std::printf("tile parity pos=%u maxdiff %.2e\n", p, md);
-            CHECK(md < 2e-5);
+            CHECK(md < 1e-4);
         }
         // Чанк 16: один вызов tile против 16 блоков batch, числа те же.
         {
@@ -355,7 +355,7 @@ int main() {
                                  cudaMemcpyDeviceToHost) == cudaSuccess);
                 const double md16 = max_rel(ob16, ot16);
                 std::printf("tile16 parity pos0=%u maxdiff %.2e\n", p0, md16);
-                CHECK(md16 < 2e-5);
+                CHECK(md16 < 1e-4);
             }
             cudaFree(dq16);
             cudaFree(dg16);

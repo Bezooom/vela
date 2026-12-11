@@ -4,6 +4,7 @@
 #include <rt/stream.hpp>
 
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <cuda_runtime.h>
 
 namespace vela::rt {
@@ -309,26 +310,23 @@ __global__ void attention_merge_kernel(const float* num_all, const float* max_al
 // своей полосы и числитель; merge пересчитывает вклады от глобального max.
 constexpr uint32_t kTileQ = 16;
 constexpr uint32_t kTileK = 32;
-// Строка с паддингом 260 float: шаг не кратен 32 банкам, иначе 32 lane читают
-// K из одного банка (32-way conflict). 260 кратно 4, float4 остаётся выровнен.
-constexpr uint32_t kTileStride = 260;
-// qs (16*stride float) + ks (32*stride float) + ws + rmx/rsm/fac. V читается из
-// global в регистры: shared меньше 48 КБ, блоков на SM больше.
-constexpr uint32_t kTileSharedBytes = (kTileQ * kTileStride + kTileK * kTileStride) * 4 +
-                                      kTileQ * kTileK * 4 + 3 * kTileQ * 4;
+// Q (16*head half) + K (32*head half) + ws + sc (16x32 float) + rmx/rsm/fac.
+// Score считается тензорными ядрами, поэтому Q и K лежат в f16 без конверсии.
+constexpr uint32_t kTileSharedMax = (kTileQ + kTileK) * 256u * 2 + kTileQ * kTileK * 2 +
+                                    4u * kTileQ * kTileK * 4 + 3u * kTileQ * 4;
 
 __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
                                             const uint16_t* vc, uint32_t n_head, uint32_t n_kv,
                                             uint32_t head, uint32_t pos0, const uint32_t* d_pos,
                                             uint32_t n_q, uint32_t cap, float* num_all,
                                             float* max_all, float* sum_all) {
-    extern __shared__ __align__(16) unsigned char smem[];
-    float* qs = reinterpret_cast<float*>(smem);
-    float* ks = qs + kTileQ * kTileStride;
-    float* ws = reinterpret_cast<float*>(ks + kTileK * kTileStride);
-    float* rmx = ws + kTileQ * kTileK;
+    extern __shared__ __align__(32) unsigned char smem[];
+    half* qhs = reinterpret_cast<half*>(smem);
+    half* khs = qhs + kTileQ * head;              // K, затем V на той же памяти
+    half* wf16 = khs + kTileK * head;             // веса softmax для wmma
+    float* psc = reinterpret_cast<float*>(wf16 + kTileQ * kTileK);
+    float* rmx = psc + 4u * kTileQ * kTileK;
     float* rsm = rmx + kTileQ;
-    float* fac = rsm + kTileQ;
     const uint32_t h = blockIdx.x;
     const uint32_t sp = blockIdx.y;
     const uint32_t splits = gridDim.y;
@@ -337,115 +335,178 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
     const uint32_t kh = h / group;
     const uint32_t qi = t >> 5;
     const uint32_t kj = t & 31u;
+    const uint32_t warp = t >> 5;
+    const uint32_t colspan = warp * 16u;
     for (uint32_t a = 0; a < n_q; ++a) {
-        const float* qh = q + static_cast<uint64_t>(a) * n_head * head +
-                          static_cast<uint64_t>(h) * head;
-        float* qd = qs + a * kTileStride;
-        for (uint32_t i = t; i < head; i += blockDim.x) qd[i] = d_round_f16(qh[i]);
+        const float* qsrc = q + static_cast<uint64_t>(a) * n_head * head +
+                            static_cast<uint64_t>(h) * head;
+        half* qd = qhs + a * head;
+        for (uint32_t i = t; i < head; i += blockDim.x) qd[i] = __float2half(qsrc[i]);
     }
     if (t < n_q) {
         rmx[t] = -INFINITY;
         rsm[t] = 0.0f;
-        fac[t] = 1.0f;
     }
     __syncthreads();
-    float acc[16];
-#pragma unroll
-    for (uint32_t a = 0; a < kTileQ; ++a) acc[a] = 0.0f;
     const uint32_t pos_last = d_pos ? d_pos[n_q - 1] : pos0 + n_q - 1;
     const uint32_t qpos = (qi < n_q && d_pos) ? d_pos[qi] : pos0 + qi;
     const uint64_t nkeys = static_cast<uint64_t>(pos_last) + 1;
     const uint64_t start = nkeys * sp / splits;
     const uint64_t end = nkeys * (sp + 1) / splits;
     const float scale = 1.0f / sqrtf(static_cast<float>(head));
-    const uint32_t vec = head / 4;  // голова кратна 4: float4 по 4 значения
+    const uint32_t kstep = head / 4u;
+    // Проход 1: только max/sum полосы. Score - wmma, k делится на 4 части.
     for (uint64_t t0 = start; t0 < end; t0 += kTileK) {
-        // K конвертируется в float один раз на плитку: его читают все 8 запросов.
         for (uint32_t e = t; e < kTileK * head; e += blockDim.x) {
             const uint32_t kk = e / head;
             const uint32_t i = e % head;
             const uint32_t kp = static_cast<uint32_t>(t0 + kk);
-            // Плитка последнего блока заходит за end: без этой границы ключи
-            // соседней полосы считались бы дважды.
             if (kp <= pos_last && kp < cap && static_cast<uint64_t>(kp) < end) {
-                const uint64_t off = (static_cast<uint64_t>(kp) * n_kv + kh) * head + i;
-                ks[kk * kTileStride + i] = d_f16_to_f32(kc[off]);
+                khs[kk * head + i] = __ushort_as_half(kc[(static_cast<uint64_t>(kp) * n_kv + kh) * head + i]);
             } else {
-                ks[kk * kTileStride + i] = 0.0f;
+                khs[kk * head + i] = __ushort_as_half(0);
             }
         }
         __syncthreads();
-        float sc = -INFINITY;
+        if (t < 256) {
+            const uint32_t kp0 = (warp & 1u) * 16u;
+            const uint32_t kpart = warp >> 1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half,
+                                   nvcuda::wmma::row_major>
+                fa;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half,
+                                   nvcuda::wmma::col_major>
+                fb;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc;
+            nvcuda::wmma::fill_fragment(fc, 0.0f);
+            for (uint32_t k0 = kpart * kstep; k0 < (kpart + 1) * kstep; k0 += 16) {
+                nvcuda::wmma::load_matrix_sync(fa, qhs + k0, head);
+                nvcuda::wmma::load_matrix_sync(fb, khs + kp0 * head + k0, head);
+                nvcuda::wmma::mma_sync(fc, fa, fb, fc);
+            }
+            nvcuda::wmma::store_matrix_sync(psc + kpart * kTileQ * kTileK + kp0, fc, kTileK,
+                                            nvcuda::wmma::mem_row_major);
+        }
+        __syncthreads();
+        float sval = -INFINITY;
         if (qi < n_q) {
             const uint32_t kp = static_cast<uint32_t>(t0 + kj);
             if (kp <= qpos && kp < cap && static_cast<uint64_t>(kp) < end) {
-                const float4* qv = reinterpret_cast<const float4*>(qs + qi * kTileStride);
-                const float4* kv = reinterpret_cast<const float4*>(ks + kj * kTileStride);
-                float a = 0.0f;
-                for (uint32_t i = 0; i < vec; ++i) {
-                    const float4 x = qv[i];
-                    const float4 y = kv[i];
-                    a += x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
-                }
-                sc = a * scale;
+                float d = psc[qi * kTileK + kj];
+                d += psc[kTileQ * kTileK + qi * kTileK + kj];
+                d += psc[2u * kTileQ * kTileK + qi * kTileK + kj];
+                d += psc[3u * kTileQ * kTileK + qi * kTileK + kj];
+                sval = d * scale;
             }
         }
-        float m = sc;
+        float m = sval;
         for (uint32_t off = 16; off > 0; off >>= 1)
             m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
         m = __shfl_sync(0xffffffffu, m, 0);
         if ((t & 31u) == 0 && qi < n_q) {
             const float old = rmx[qi];
             const float nm = fmaxf(old, m);
-            float f = 1.0f;
-            if (nm != old) f = (old == -INFINITY) ? 0.0f : expf(old - nm);
-            fac[qi] = f;
+            const float f = (nm == old) ? 1.0f : ((old == -INFINITY) ? 0.0f : expf(old - nm));
             rmx[qi] = nm;
             rsm[qi] *= f;
         }
         __syncthreads();
-#pragma unroll
-        for (uint32_t a = 0; a < kTileQ; ++a) acc[a] *= fac[a < n_q ? a : 0];
-        float w = 0.0f;
-        if (qi < n_q) {
-            w = expf(sc - rmx[qi]);
-            if (sc == -INFINITY) w = 0.0f;
-            ws[qi * kTileK + kj] = w;
-        }
-        float s = w;
-        for (uint32_t off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
-        s = __shfl_sync(0xffffffffu, s, 0);
-        if ((t & 31u) == 0 && qi < n_q) rsm[qi] += s;
+        float wsum = 0.0f;
+        if (qi < n_q && sval != -INFINITY) wsum = expf(sval - rmx[qi]);
+        for (uint32_t off = 16; off > 0; off >>= 1)
+            wsum += __shfl_down_sync(0xffffffffu, wsum, off);
+        wsum = __shfl_sync(0xffffffffu, wsum, 0);
+        if ((t & 31u) == 0 && qi < n_q) rsm[qi] += wsum;
         __syncthreads();
-        if (t < head) {
-            float vr[kTileK];
-#pragma unroll
-            for (uint32_t kk = 0; kk < kTileK; ++kk) {
-                const uint32_t kp = static_cast<uint32_t>(t0 + kk);
-                vr[kk] = (kp <= pos_last && kp < cap && static_cast<uint64_t>(kp) < end)
-                             ? d_f16_to_f32(vc[(static_cast<uint64_t>(kp) * n_kv + kh) * head + t])
-                             : 0.0f;
-            }
-            for (uint32_t a = 0; a < n_q; ++a) {
-                float add = 0.0f;
-#pragma unroll
-                for (uint32_t kk = 0; kk < kTileK; ++kk)
-                    add += ws[a * kTileK + kk] * vr[kk];
-                acc[a] += add;
-            }
-        }
-        __syncthreads();
-    }
-    if (t < head) {
-        for (uint32_t a = 0; a < n_q; ++a) {
-            num_all[((static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h) * head + t] = acc[a];
-        }
     }
     if (t == 0) {
         for (uint32_t a = 0; a < n_q; ++a) {
             max_all[(static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h] = rmx[a];
             sum_all[(static_cast<uint64_t>(sp) * kTileQ + a) * n_head + h] = rsm[a];
         }
+    }
+    __syncthreads();
+    // Проход 2: веса от финального max полосы и numerator на wmma; K и V идут
+    // через одну буферную память, аккумулятор warp живёт между плитками.
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> facc;
+    nvcuda::wmma::fill_fragment(facc, 0.0f);
+    for (uint64_t t0 = start; t0 < end; t0 += kTileK) {
+        for (uint32_t e = t; e < kTileK * head; e += blockDim.x) {
+            const uint32_t kk = e / head;
+            const uint32_t i = e % head;
+            const uint32_t kp = static_cast<uint32_t>(t0 + kk);
+            if (kp <= pos_last && kp < cap && static_cast<uint64_t>(kp) < end) {
+                khs[kk * head + i] = __ushort_as_half(kc[(static_cast<uint64_t>(kp) * n_kv + kh) * head + i]);
+            } else {
+                khs[kk * head + i] = __ushort_as_half(0);
+            }
+        }
+        __syncthreads();
+        if (t < 256) {
+            const uint32_t kp0 = (warp & 1u) * 16u;
+            const uint32_t kpart = warp >> 1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half,
+                                   nvcuda::wmma::row_major>
+                fa;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half,
+                                   nvcuda::wmma::col_major>
+                fb;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc;
+            nvcuda::wmma::fill_fragment(fc, 0.0f);
+            for (uint32_t k0 = kpart * kstep; k0 < (kpart + 1) * kstep; k0 += 16) {
+                nvcuda::wmma::load_matrix_sync(fa, qhs + k0, head);
+                nvcuda::wmma::load_matrix_sync(fb, khs + kp0 * head + k0, head);
+                nvcuda::wmma::mma_sync(fc, fa, fb, fc);
+            }
+            nvcuda::wmma::store_matrix_sync(psc + kpart * kTileQ * kTileK + kp0, fc, kTileK,
+                                            nvcuda::wmma::mem_row_major);
+        }
+        __syncthreads();
+        float sval = -INFINITY;
+        if (qi < n_q) {
+            const uint32_t kp = static_cast<uint32_t>(t0 + kj);
+            if (kp <= qpos && kp < cap && static_cast<uint64_t>(kp) < end) {
+                float d = psc[qi * kTileK + kj];
+                d += psc[kTileQ * kTileK + qi * kTileK + kj];
+                d += psc[2u * kTileQ * kTileK + qi * kTileK + kj];
+                d += psc[3u * kTileQ * kTileK + qi * kTileK + kj];
+                sval = d * scale;
+            }
+        }
+        float w = 0.0f;
+        if (qi < n_q && sval != -INFINITY) w = expf(sval - rmx[qi]);
+        if (qi < n_q) wf16[qi * kTileK + kj] = __float2half(w);
+        __syncthreads();
+        for (uint32_t e = t; e < kTileK * head; e += blockDim.x) {
+            const uint32_t kk = e / head;
+            const uint32_t i = e % head;
+            const uint32_t kp = static_cast<uint32_t>(t0 + kk);
+            if (kp <= pos_last && kp < cap && static_cast<uint64_t>(kp) < end) {
+                khs[kk * head + i] = __ushort_as_half(vc[(static_cast<uint64_t>(kp) * n_kv + kh) * head + i]);
+            } else {
+                khs[kk * head + i] = __ushort_as_half(0);
+            }
+        }
+        __syncthreads();
+        if (colspan < head) {
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half,
+                                   nvcuda::wmma::row_major>
+                fa;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half,
+                                   nvcuda::wmma::row_major>
+                fb;
+            for (uint32_t ks = 0; ks < kTileK; ks += 16) {
+                nvcuda::wmma::load_matrix_sync(fa, wf16 + ks, kTileK);
+                nvcuda::wmma::load_matrix_sync(fb, khs + ks * head + colspan, head);
+                nvcuda::wmma::mma_sync(facc, fa, fb, facc);
+            }
+        }
+        __syncthreads();
+    }
+    if (colspan < head) {
+        nvcuda::wmma::store_matrix_sync(
+            num_all + (static_cast<uint64_t>(sp) * kTileQ * n_head + h) * head + colspan, facc,
+            n_head * head, nvcuda::wmma::mem_row_major);
     }
 }
 
@@ -973,7 +1034,7 @@ bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint1
                          float* d_out) {
     if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_pos || !d_num || !d_max ||
         !d_sum || n_q == 0 || n_q > kTileQ || n_head == 0 || n_kv == 0 || head == 0 ||
-        head > 256 || splits == 0 || splits > 32 ||
+        head > 256 || head % 64 != 0 || splits == 0 || splits > 32 ||
         n_head % n_kv != 0) {
         return false;
     }
@@ -985,12 +1046,14 @@ bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint1
     if ((attr_devices & (1ull << dev)) == 0) {
         if (cudaFuncSetAttribute(attention_tile_split_kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 kTileSharedBytes) != cudaSuccess) {
+                                 kTileSharedMax) != cudaSuccess) {
             return false;
         }
         attr_devices |= (1ull << dev);
     }
-    attention_tile_split_kernel<<<dim3(n_head, splits), 512, kTileSharedBytes, rt_stream()>>>(
+    const uint32_t shared_bytes = (kTileQ + kTileK) * head * 2 + kTileQ * kTileK * 2 +
+                                  4u * kTileQ * kTileK * 4 + 3u * kTileQ * 4;
+    attention_tile_split_kernel<<<dim3(n_head, splits), 512, shared_bytes, rt_stream()>>>(
         d_q, d_kcache, d_vcache, n_head, n_kv, head, pos0, d_pos, n_q, cap, d_num, d_max, d_sum);
     if (cudaGetLastError() != cudaSuccess) return false;
     attention_tile_merge_kernel<<<n_head, 256, 0, rt_stream()>>>(
