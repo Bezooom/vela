@@ -28,7 +28,8 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out);
 // один раз, состояние каждой последовательности живёт в своём отрезке арены.
 struct GpuBatchParams {
     std::vector<std::vector<int>> prompts;
-    int max_new = 8;
+    int max_new = 8;  // потолок для ctx
+    std::vector<int> max_new_per;  // per-slot длины; повторяется по кругу
     int last_layer = -1;
     uint32_t ctx = 0;        // 0 – max(prompt) + max_new + 8
     bool arena = false;

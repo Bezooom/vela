@@ -82,8 +82,28 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (f == "--max-new" && k + 1 < argc) {
-            gp.max_new = std::atoi(argv[++k]);
+            const char* v = argv[++k];
+            gp.max_new = std::atoi(v);
             bp.max_new = gp.max_new;
+            bp.max_new_per.clear();
+            // batch: "16,32,128" - свои длины слотов, для смешанной нагрузки.
+            if (batch && std::strchr(v, ',')) {
+                const char* q = v;
+                int mx = 0;
+                while (*q) {
+                    char* end = nullptr;
+                    const long n = std::strtol(q, &end, 10);
+                    if (end == q || n < 1) {
+                        usage();
+                        return 2;
+                    }
+                    bp.max_new_per.push_back(static_cast<int>(n));
+                    mx = std::max(mx, static_cast<int>(n));
+                    q = end;
+                    if (*q == ',') ++q;
+                }
+                bp.max_new = mx;
+            }
         } else if (f == "--last" && k + 1 < argc) {
             gp.last_layer = std::atoi(argv[++k]);
             bp.last_layer = gp.last_layer;

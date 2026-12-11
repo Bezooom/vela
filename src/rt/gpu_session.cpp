@@ -3786,9 +3786,17 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
 
     std::vector<uint32_t> gen(B, 1);
     std::vector<char> done(B, 0);
+    // Idle-slot Step 1a: у каждого слота своя длина; завершённый слот
+    // замораживает pos и считается вхолостую, пока живы остальные.
+    std::vector<int> mmax(B, p.max_new);
+    if (!p.max_new_per.empty())
+        for (uint32_t b = 0; b < B; ++b)
+            mmax[b] = p.max_new_per[b % p.max_new_per.size()];
+    int max_steps = 0;
+    for (int v : mmax) max_steps = std::max(max_steps, v);
     uint32_t active = B;
     for (uint32_t b = 0; b < B; ++b) {
-        if (gen[b] >= static_cast<uint32_t>(p.max_new) || (eos >= 0 && ids[b] == eos)) {
+        if (gen[b] >= static_cast<uint32_t>(mmax[b]) || (eos >= 0 && ids[b] == eos)) {
             done[b] = 1;
             --active;
         }
@@ -3801,7 +3809,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
 
     if (!tail) {
         const std::vector<uint32_t>* arg_src = &s.host_arg;
-        while (active > 0 && steps < p.max_new) {
+        while (active > 0 && steps < max_steps) {
             const double st0 = now_ms();
             if (!decode_batch(s, ids.data(), pos.data(), B)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
@@ -3817,7 +3825,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                 if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
                     text = tk->strs[ids[b]];
                 std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
-                if (gen[b] >= static_cast<uint32_t>(p.max_new) || (eos >= 0 && ids[b] == eos)) {
+                if (gen[b] >= static_cast<uint32_t>(mmax[b]) || (eos >= 0 && ids[b] == eos)) {
                     done[b] = 1;
                     --active;
                 }
