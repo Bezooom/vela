@@ -1060,7 +1060,7 @@ __global__ void attention_split_q_kernel(const float* q, const uint8_t* cache, u
     const uint32_t nwarp = blockDim.x / 32u;
     float lmax = -INFINITY;
     float mx = 0.0f;
-    if (head % 8u == 0u) {
+    if (head % 8u == 0u && stride % 8u == 0u) {
         for (uint32_t j = start + warp; j < end; j += nwarp) {
             const uint8_t* ep = cache + (static_cast<uint64_t>(j) * n_kv + kh) * stride;
             const int8_t* kp = reinterpret_cast<const int8_t*>(ep + 8);
@@ -1091,7 +1091,7 @@ __global__ void attention_split_q_kernel(const float* q, const uint8_t* cache, u
             lmax = fmaxf(lmax, sc[j]);
         }
     }
-    if (head % 8u == 0u) {
+    if (head % 8u == 0u && stride % 8u == 0u) {
         if (lane == 0) red[warp] = lmax;
         __syncthreads();
         if (t == 0) {
