@@ -2916,7 +2916,12 @@ bool capture_chunk_graph(Session& s, uint32_t n) {
         return false;
     }
     float* hidden = nullptr;
+    // Verify-чанки идут тем же tile-вниманием, что и prefill: иначе на длинном
+    // контексте верификация скатывается в несплитовый batch-скан по всему KV.
+    const bool saved_tile = s.prefill_tile;
+    s.prefill_tile = s.tile_enabled;
     const bool ok = chunk_stack(s, n, 0, 0, &hidden);
+    s.prefill_tile = saved_tile;
     const cudaError_t end = cudaStreamEndCapture(s.stream, &raw);
     if (!ok) return false;
     if (end != cudaSuccess || !raw) {
