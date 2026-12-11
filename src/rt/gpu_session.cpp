@@ -3523,15 +3523,14 @@ bool prefill_slot(Session& s, const std::vector<int>& pr, uint32_t b,
 
 int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out) {
     const uint32_t total = static_cast<uint32_t>(p.prompts.size());
-    const uint32_t B = p.max_batch ? p.max_batch : total;
-    if (total < 2 || B < 2 || B > kChunk || p.max_new < 1) {
+    const uint32_t cap = p.max_batch ? p.max_batch : total;
+    const uint32_t B = std::min(cap, total);
+    if (total < 2 || cap < 2 || cap > kChunk || p.max_new < 1) {
         std::fprintf(stderr, "velart_gpu: batch needs 2..%u prompts and max_new >= 1\n", kChunk);
         return 2;
     }
-    if (total != B) {
-        std::fprintf(stderr,
-                     "velart_gpu: --max-batch < prompts is not implemented yet "
-                     "(admission queue lands in 1b-4)\n");
+    if (p.pp2 && total > B) {
+        std::fprintf(stderr, "velart_gpu: admission queue is not supported with pp2\n");
         return 2;
     }
     if (!p.max_new_per.empty() && p.pp2) {
@@ -3743,6 +3742,9 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     const double t0 = now_ms();
     std::vector<int> ids(B, 0);
     std::vector<uint32_t> pos(B, 0);
+    std::vector<uint32_t> slot_req(B);
+    for (uint32_t b = 0; b < B; ++b) slot_req[b] = b;
+    uint32_t next_req = B;
     for (uint32_t b = 0; b < B; ++b) {
         const auto& pr = p.prompts[b];
         // Все не-pp2 случаи (с кэшем и без) идут через prefill_slot.
@@ -3756,7 +3758,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
             std::string text;
             if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
                 text = tk->strs[ids[b]];
-            std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
+            std::fprintf(out, "req%u slot%u token %d \"%s\"\n", b, b, ids[b], text.c_str());
             continue;
         }
         // Чистое состояние слота строго до lookup/restore: при cache-miss
@@ -3895,7 +3897,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         ids[b] = static_cast<int>(argmax(tail ? tail->host_logits : s.host_logits));
         std::string text;
         if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size()) text = tk->strs[ids[b]];
-        std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
+        std::fprintf(out, "req%u slot%u token %d \"%s\"\n", b, b, ids[b], text.c_str());
     }
     std::fflush(out);
     const double t1 = now_ms();
@@ -3908,8 +3910,10 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     if (!p.max_new_per.empty())
         for (uint32_t b = 0; b < B; ++b)
             mmax[b] = p.max_new_per[b % p.max_new_per.size()];
-    int max_steps = 0;
-    for (int v : mmax) max_steps = std::max(max_steps, v);
+    uint32_t max_all = static_cast<uint32_t>(p.max_new);
+    if (!p.max_new_per.empty())
+        for (int v : p.max_new_per) max_all = std::max(max_all, static_cast<uint32_t>(v));
+    const int step_cap = static_cast<int>(total * max_all) + 2;
     uint32_t active = B;
     for (uint32_t b = 0; b < B; ++b) {
         if (gen[b] >= static_cast<uint32_t>(mmax[b]) || (eos >= 0 && ids[b] == eos)) {
@@ -3925,27 +3929,54 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
 
     if (!tail) {
         const std::vector<uint32_t>* arg_src = &s.host_arg;
-        while (active > 0 && steps < max_steps) {
+        while ((active > 0 || next_req < total) && steps < step_cap) {
             const double st0 = now_ms();
             if (!decode_batch(s, ids.data(), pos.data(), B)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                 return 1;
             }
-            if (trace_steps) step_ms.push_back(now_ms() - st0);
             for (uint32_t b = 0; b < B; ++b) {
                 if (done[b]) continue;
+                const uint32_t req = slot_req[b];
                 ids[b] = static_cast<int>((*arg_src)[b]);
                 ++pos[b];
                 ++gen[b];
                 std::string text;
                 if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
                     text = tk->strs[ids[b]];
-                std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
+                std::fprintf(out, "req%u slot%u token %d \"%s\"\n", req, b, ids[b], text.c_str());
                 if (gen[b] >= static_cast<uint32_t>(mmax[b]) || (eos >= 0 && ids[b] == eos)) {
                     done[b] = 1;
                     --active;
                 }
             }
+            for (uint32_t b = 0; b < B; ++b) {
+                if (!done[b] || next_req >= total) continue;
+                const uint32_t req = next_req++;
+                slot_req[b] = req;
+                int first_id = 0;
+                if (!prefill_slot(s, p.prompts[req], b, cache.get(), p.ckpt_stride,
+                                  &pos[b], &first_id)) {
+                    std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                    return 1;
+                }
+                ids[b] = first_id;
+                gen[b] = 1;
+                done[b] = 0;
+                ++active;
+                mmax[b] = p.max_new_per.empty()
+                              ? p.max_new
+                              : p.max_new_per[req % p.max_new_per.size()];
+                std::string text;
+                if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
+                    text = tk->strs[ids[b]];
+                std::fprintf(out, "req%u slot%u token %d \"%s\"\n", req, b, ids[b], text.c_str());
+                if (gen[b] >= static_cast<uint32_t>(mmax[b]) || (eos >= 0 && ids[b] == eos)) {
+                    done[b] = 1;
+                    --active;
+                }
+            }
+            if (trace_steps) step_ms.push_back(now_ms() - st0);
             std::fflush(out);
             ++steps;
         }
@@ -4031,7 +4062,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                         std::string text;
                         if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
                             text = tk->strs[ids[b]];
-                        std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
+                        std::fprintf(out, "req%u slot%u token %d \"%s\"\n", b, b, ids[b], text.c_str());
                         if (gen[b] >= static_cast<uint32_t>(p.max_new) ||
                             (eos >= 0 && ids[b] == eos)) {
                             done[b] = 1;
