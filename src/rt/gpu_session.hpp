@@ -30,6 +30,7 @@ struct GpuBatchParams {
     std::vector<std::vector<int>> prompts;
     int max_new = 8;  // потолок для ctx
     std::vector<int> max_new_per;  // per-slot длины; повторяется по кругу
+    uint32_t max_batch = 0;        // ёмкость слотов; 0 = prompts.size()
     int last_layer = -1;
     uint32_t ctx = 0;        // 0 – max(prompt) + max_new + 8
     bool arena = false;

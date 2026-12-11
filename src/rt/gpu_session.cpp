@@ -3414,9 +3414,16 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
 }
 
 int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out) {
-    const uint32_t B = static_cast<uint32_t>(p.prompts.size());
-    if (B < 2 || B > kChunk || p.max_new < 1) {
+    const uint32_t total = static_cast<uint32_t>(p.prompts.size());
+    const uint32_t B = p.max_batch ? p.max_batch : total;
+    if (total < 2 || B < 2 || B > kChunk || p.max_new < 1) {
         std::fprintf(stderr, "velart_gpu: batch needs 2..%u prompts and max_new >= 1\n", kChunk);
+        return 2;
+    }
+    if (total != B) {
+        std::fprintf(stderr,
+                     "velart_gpu: --max-batch < prompts is not implemented yet "
+                     "(admission queue lands in 1b-4)\n");
         return 2;
     }
     if (!p.max_new_per.empty() && p.pp2) {

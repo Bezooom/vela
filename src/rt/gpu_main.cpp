@@ -107,6 +107,12 @@ int main(int argc, char** argv) {
         } else if (f == "--last" && k + 1 < argc) {
             gp.last_layer = std::atoi(argv[++k]);
             bp.last_layer = gp.last_layer;
+        } else if (f == "--max-batch" && k + 1 < argc) {
+            if (!batch) {
+                usage();
+                return 2;
+            }
+            bp.max_batch = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
         } else if (f == "--ctx" && k + 1 < argc) {
             gp.ctx = static_cast<uint32_t>(std::strtoul(argv[++k], nullptr, 10));
             bp.ctx = gp.ctx;
