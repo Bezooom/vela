@@ -3740,6 +3740,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     // Prefill каждой последовательности. PP=2: стек половин с пересылкой скрытого
     // вектора через pinned; логиты считает вторая половина на последнем чанке.
     const double t0 = now_ms();
+    size_t emitted = 0;  // все строки токенов, включая первые токены prefill
     std::vector<int> ids(B, 0);
     std::vector<uint32_t> pos(B, 0);
     std::vector<uint32_t> slot_req(B);
@@ -3759,6 +3760,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
             if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
                 text = tk->strs[ids[b]];
             std::fprintf(out, "req%u slot%u token %d \"%s\"\n", b, b, ids[b], text.c_str());
+            ++emitted;
             continue;
         }
         // Чистое состояние слота строго до lookup/restore: при cache-miss
@@ -3898,6 +3900,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         std::string text;
         if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size()) text = tk->strs[ids[b]];
         std::fprintf(out, "req%u slot%u token %d \"%s\"\n", b, b, ids[b], text.c_str());
+            ++emitted;
     }
     std::fflush(out);
     const double t1 = now_ms();
@@ -3945,6 +3948,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                 if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
                     text = tk->strs[ids[b]];
                 std::fprintf(out, "req%u slot%u token %d \"%s\"\n", req, b, ids[b], text.c_str());
+            ++emitted;
                 if (gen[b] >= static_cast<uint32_t>(mmax[b]) || (eos >= 0 && ids[b] == eos)) {
                     done[b] = 1;
                     --active;
@@ -3971,6 +3975,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                 if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
                     text = tk->strs[ids[b]];
                 std::fprintf(out, "req%u slot%u token %d \"%s\"\n", req, b, ids[b], text.c_str());
+            ++emitted;
                 if (gen[b] >= static_cast<uint32_t>(mmax[b]) || (eos >= 0 && ids[b] == eos)) {
                     done[b] = 1;
                     --active;
@@ -4063,6 +4068,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                         if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
                             text = tk->strs[ids[b]];
                         std::fprintf(out, "req%u slot%u token %d \"%s\"\n", b, b, ids[b], text.c_str());
+            ++emitted;
                         if (gen[b] >= static_cast<uint32_t>(p.max_new) ||
                             (eos >= 0 && ids[b] == eos)) {
                             done[b] = 1;
@@ -4082,9 +4088,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     }
 
     const double t2 = now_ms();
-    size_t decoded = 0;
-    for (uint32_t b = 0; b < B; ++b) decoded += gen[b];
-    decoded -= B;  // первые токены посчитаны prefill-ом
+    size_t decoded = emitted;  // считать по выводу, а не по gen: при допуске gen сбрасывается
     const double ttft = t1 - t0;
     const double decode = t2 - t1;
     const double tps = decode > 0.0 ? static_cast<double>(decoded) * 1000.0 / decode : 0.0;
