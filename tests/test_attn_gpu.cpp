@@ -306,17 +306,17 @@ int main() {
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_scores),
                          static_cast<size_t>(n_head) * ctx2 * 4) == cudaSuccess);
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_num),
-                         static_cast<size_t>(8) * 16 * n_head * head * 4) == cudaSuccess);
+                         static_cast<size_t>(16) * 16 * n_head * head * 4) == cudaSuccess);
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_max),
-                         static_cast<size_t>(8) * 16 * n_head * 4) == cudaSuccess);
+                         static_cast<size_t>(16) * 16 * n_head * 4) == cudaSuccess);
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_sum),
-                         static_cast<size_t>(8) * 16 * n_head * 4) == cudaSuccess);
+                         static_cast<size_t>(16) * 16 * n_head * 4) == cudaSuccess);
         std::vector<float> ob(q2.size()), ot(q2.size());
         for (uint32_t p : poss) {
             CHECK(attention_batch_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, p, pos_dev(p), 1,
                                        cap2, ctx2, d_g, d_ob, d_scores));
             CHECK(attention_tile_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, p, pos_dev(p), 1,
-                                      cap2, d_num, d_max, d_sum, d_g, d_ot));
+                                      cap2, 16, d_num, d_max, d_sum, d_g, d_ot));
             CHECK(cudaMemcpy(ob.data(), d_ob, ob.size() * 4, cudaMemcpyDeviceToHost) ==
                   cudaSuccess);
             CHECK(cudaMemcpy(ot.data(), d_ot, ot.size() * 4, cudaMemcpyDeviceToHost) ==
@@ -348,7 +348,7 @@ int main() {
                 CHECK(attention_batch_cuda(dq16, d_kc, d_vc, n_head, n_kv, head, p0, dpos16, 16,
                                            cap2, ctx2, dg16, dob16, dsc16));
                 CHECK(attention_tile_cuda(dq16, d_kc, d_vc, n_head, n_kv, head, p0, dpos16, 16,
-                                          cap2, d_num, d_max, d_sum, dg16, dot16));
+                                          cap2, 16, d_num, d_max, d_sum, dg16, dot16));
                 CHECK(cudaMemcpy(ob16.data(), dob16, ob16.size() * 4,
                                  cudaMemcpyDeviceToHost) == cudaSuccess);
                 CHECK(cudaMemcpy(ot16.data(), dot16, ot16.size() * 4,

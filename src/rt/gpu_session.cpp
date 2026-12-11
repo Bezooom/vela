@@ -42,6 +42,8 @@ namespace {
 constexpr uint32_t kChunk = 16;
 // Срез 7: split-K decode. До порога одноблочное ядро дешевле; дальше полосы.
 constexpr uint32_t kSplitWays = 8;
+// Prefill tile: 16 полос быстрее 8 на длинном контексте (3,35 против 3,93 мс).
+constexpr uint32_t kTileSplits = 16;
 constexpr uint32_t kSplitMinPos = 1024;
 
 std::string tn(int il, const char* s) {
@@ -885,10 +887,10 @@ bool alloc_state(Session& s, uint32_t ctx) {
         s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max * 256);
     s.d_split_max = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max);
     s.d_split_sum = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max);
-    s.d_tile_num =
-        s.dev.alloc<float>(static_cast<size_t>(8) * kChunk * s.n_head_max * 256);
-    s.d_tile_max = s.dev.alloc<float>(static_cast<size_t>(8) * kChunk * s.n_head_max);
-    s.d_tile_sum = s.dev.alloc<float>(static_cast<size_t>(8) * kChunk * s.n_head_max);
+    s.d_tile_num = s.dev.alloc<float>(
+        static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max * 256);
+    s.d_tile_max = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max);
+    s.d_tile_sum = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max);
     if (!s.d_split_num || !s.d_split_max || !s.d_split_sum) {
         // Split - ускоряющий путь, не условие корректности; без буферов идём старым ядром.
         s.d_split_num = nullptr;
@@ -2282,7 +2284,8 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
         }
     } else if (s.prefill_tile && s.tile_enabled && L.head % 4 == 0) {
         if (!attention_tile_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0, s.d_chunk_pos,
-                                 n, s.context, s.d_tile_num, s.d_tile_max, s.d_tile_sum,
+                                 n, s.context, kTileSplits, s.d_tile_num, s.d_tile_max,
+                                 s.d_tile_sum,
                                  s.d_gate8, s.d_obuf8)) {
             return false;
         }

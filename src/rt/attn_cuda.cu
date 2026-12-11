@@ -968,15 +968,15 @@ bool attention_split_cuda(const float* d_q, const uint16_t* d_kcache, const uint
 
 bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                          uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
-                         const uint32_t* d_pos, uint32_t n_q, uint32_t cap, float* d_num,
-                         float* d_max, float* d_sum, const float* d_gate, float* d_out) {
+                         const uint32_t* d_pos, uint32_t n_q, uint32_t cap, uint32_t splits,
+                         float* d_num, float* d_max, float* d_sum, const float* d_gate,
+                         float* d_out) {
     if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_pos || !d_num || !d_max ||
         !d_sum || n_q == 0 || n_q > kTileQ || n_head == 0 || n_kv == 0 || head == 0 ||
-        head > 256 ||
+        head > 256 || splits == 0 || splits > 32 ||
         n_head % n_kv != 0) {
         return false;
     }
-    constexpr uint32_t kSplits = 8;
     // Атрибут shared памяти задаётся на устройство, не на процесс: PP=2
     // выставляет его отдельно для каждой карты.
     static uint64_t attr_devices = 0;
@@ -990,11 +990,11 @@ bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint1
         }
         attr_devices |= (1ull << dev);
     }
-    attention_tile_split_kernel<<<dim3(n_head, kSplits), 512, kTileSharedBytes, rt_stream()>>>(
+    attention_tile_split_kernel<<<dim3(n_head, splits), 512, kTileSharedBytes, rt_stream()>>>(
         d_q, d_kcache, d_vcache, n_head, n_kv, head, pos0, d_pos, n_q, cap, d_num, d_max, d_sum);
     if (cudaGetLastError() != cudaSuccess) return false;
     attention_tile_merge_kernel<<<n_head, 256, 0, rt_stream()>>>(
-        d_num, d_max, d_sum, n_head, head, n_q, kSplits, d_gate, d_out);
+        d_num, d_max, d_sum, n_head, head, n_q, splits, d_gate, d_out);
     return cudaGetLastError() == cudaSuccess;
 }
 
