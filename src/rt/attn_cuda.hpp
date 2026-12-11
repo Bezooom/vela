@@ -41,8 +41,8 @@ bool attention_split_cuda(const float* d_q, const uint16_t* d_kcache, const uint
 bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                          uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
                          const uint32_t* d_pos, uint32_t n_q, uint32_t cap, uint32_t splits,
-                         float* d_num, float* d_max, float* d_sum, const float* d_gate,
-                         float* d_out);
+                         float* d_num, float* d_max, float* d_sum, float* d_scores,
+                         const float* d_gate, float* d_out);
 
 bool attention_q_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head, uint32_t n_kv,
                       uint32_t head, uint32_t stride, const uint32_t* d_pos, uint32_t cap,

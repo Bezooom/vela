@@ -43,7 +43,7 @@ constexpr uint32_t kChunk = 16;
 // Срез 7: split-K decode. До порога одноблочное ядро дешевле; дальше полосы.
 constexpr uint32_t kSplitWays = 8;
 // Prefill tile: 16 полос быстрее 8 на длинном контексте (3,35 против 3,93 мс).
-constexpr uint32_t kTileSplits = 16;
+constexpr uint32_t kTileSplits = 32;
 constexpr uint32_t kSplitMinPos = 1024;
 
 std::string tn(int il, const char* s) {
@@ -276,6 +276,7 @@ struct Session {
     float* d_tile_num = nullptr;  // [8 split][8 query][head][head_dim]
     float* d_tile_max = nullptr;
     float* d_tile_sum = nullptr;
+    float* d_tile_sc = nullptr;
     bool prefill_tile = false;    // true только на prefill-чанках, не на проверке спеков
     int8_t* d_aq = nullptr;
     float* d_ad = nullptr;
@@ -892,6 +893,8 @@ bool alloc_state(Session& s, uint32_t ctx) {
         static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max * 256);
     s.d_tile_max = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max);
     s.d_tile_sum = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max);
+    s.d_tile_sc = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max *
+                                     (ctx / kTileSplits + 2));
     if (!s.d_split_num || !s.d_split_max || !s.d_split_sum) {
         // Split - ускоряющий путь, не условие корректности; без буферов идём старым ядром.
         s.d_split_num = nullptr;
@@ -899,10 +902,11 @@ bool alloc_state(Session& s, uint32_t ctx) {
         s.d_split_sum = nullptr;
         s.split_enabled = false;
     }
-    if (!s.d_tile_num || !s.d_tile_max || !s.d_tile_sum) {
+    if (!s.d_tile_num || !s.d_tile_max || !s.d_tile_sum || !s.d_tile_sc) {
         s.d_tile_num = nullptr;
         s.d_tile_max = nullptr;
         s.d_tile_sum = nullptr;
+        s.d_tile_sc = nullptr;
         s.tile_enabled = false;
     }
     {
@@ -2320,8 +2324,7 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
     } else if (s.prefill_tile && s.tile_enabled && L.head % 4 == 0) {
         if (!attention_tile_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0, s.d_chunk_pos,
                                  n, s.context, kTileSplits, s.d_tile_num, s.d_tile_max,
-                                 s.d_tile_sum,
-                                 s.d_gate8, s.d_obuf8)) {
+                                 s.d_tile_sum, s.d_tile_sc, s.d_gate8, s.d_obuf8)) {
             return false;
         }
     } else if (!attention_batch_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0,

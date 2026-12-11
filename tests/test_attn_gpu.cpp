@@ -311,12 +311,16 @@ int main() {
                          static_cast<size_t>(16) * 16 * n_head * 4) == cudaSuccess);
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_sum),
                          static_cast<size_t>(16) * 16 * n_head * 4) == cudaSuccess);
+        float* d_sct = nullptr;
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_sct),
+                         static_cast<size_t>(16) * 16 * n_head * (cap2 / 16 + 2) * 4) ==
+              cudaSuccess);
         std::vector<float> ob(q2.size()), ot(q2.size());
         for (uint32_t p : poss) {
             CHECK(attention_batch_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, p, pos_dev(p), 1,
                                        cap2, ctx2, d_g, d_ob, d_scores));
             CHECK(attention_tile_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, p, pos_dev(p), 1,
-                                      cap2, 16, d_num, d_max, d_sum, d_g, d_ot));
+                                      cap2, 16, d_num, d_max, d_sum, d_sct, d_g, d_ot));
             CHECK(cudaMemcpy(ob.data(), d_ob, ob.size() * 4, cudaMemcpyDeviceToHost) ==
                   cudaSuccess);
             CHECK(cudaMemcpy(ot.data(), d_ot, ot.size() * 4, cudaMemcpyDeviceToHost) ==
@@ -348,7 +352,7 @@ int main() {
                 CHECK(attention_batch_cuda(dq16, d_kc, d_vc, n_head, n_kv, head, p0, dpos16, 16,
                                            cap2, ctx2, dg16, dob16, dsc16));
                 CHECK(attention_tile_cuda(dq16, d_kc, d_vc, n_head, n_kv, head, p0, dpos16, 16,
-                                          cap2, 16, d_num, d_max, d_sum, dg16, dot16));
+                                          cap2, 16, d_num, d_max, d_sum, d_sct, dg16, dot16));
                 CHECK(cudaMemcpy(ob16.data(), dob16, ob16.size() * 4,
                                  cudaMemcpyDeviceToHost) == cudaSuccess);
                 CHECK(cudaMemcpy(ot16.data(), dot16, ot16.size() * 4,
@@ -371,6 +375,7 @@ int main() {
         cudaFree(d_scores);
         cudaFree(d_kc);
         cudaFree(d_vc);
+        cudaFree(d_sct);
         cudaFree(d_num);
         cudaFree(d_max);
         cudaFree(d_sum);
