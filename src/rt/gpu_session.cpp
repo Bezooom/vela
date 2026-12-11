@@ -41,7 +41,7 @@ namespace {
 // Срез 2b: чанк prefill. Размер выбран по регистрам аккумуляторов GEMM-ядра (8 токенов).
 constexpr uint32_t kChunk = 16;
 // Срез 7: split-K decode. До порога одноблочное ядро дешевле; дальше полосы.
-constexpr uint32_t kSplitWays = 8;
+constexpr uint32_t kSplitWays = 64;
 // Prefill tile: 16 полос быстрее 8 на длинном контексте (3,35 против 3,93 мс).
 constexpr uint32_t kTileSplits = 32;
 constexpr uint32_t kSplitMinPos = 1024;
