@@ -187,7 +187,8 @@ __global__ void gdn_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv, c
 // --- Срез 5: батч независимых последовательностей. blockIdx.y = b. --------------
 __global__ void conv_silu_ring_batch_kernel(const float* qkv, const float* cw, float* hist,
                                             const uint32_t* d_pos, float* sil, uint32_t ch,
-                                            uint64_t hist_stride) {
+                                            uint64_t hist_stride, uint32_t active_mask) {
+    if (!(active_mask & (1u << blockIdx.y))) return;
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     const uint32_t b = blockIdx.y;
@@ -277,7 +278,8 @@ __global__ void gdn_gate_batch_kernel(const float* y, const float* z, const floa
 
 __global__ void gdn_batch_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv,
                                  const float* qkv, const float* decay, const float* beta,
-                                 float* out, uint64_t state_stride, uint64_t qkv_stride) {
+                                 float* out, uint64_t state_stride, uint64_t qkv_stride, uint32_t active_mask) {
+    if (!(active_mask & (1u << blockIdx.y))) return;
     const uint32_t h = blockIdx.x;
     if (h >= hv) return;
     const uint32_t b = blockIdx.y;
@@ -553,13 +555,13 @@ bool gdn_step_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const f
 
 bool conv_silu_batch_cuda(const float* d_qkv, const float* d_cw, float* d_hist,
                           const uint32_t* d_pos, float* d_sil, uint32_t channels,
-                          uint32_t n_batch, uint64_t hist_stride) {
+                          uint32_t n_batch, uint64_t hist_stride, uint32_t active_mask) {
     if (!d_qkv || !d_cw || !d_hist || !d_pos || !d_sil || channels == 0 || n_batch == 0 ||
         hist_stride < 3ull * channels) {
         return false;
     }
     conv_silu_ring_batch_kernel<<<dim3((channels + 255) / 256, n_batch), 256, 0, rt_stream()>>>(
-        d_qkv, d_cw, d_hist, d_pos, d_sil, channels, hist_stride);
+        d_qkv, d_cw, d_hist, d_pos, d_sil, channels, hist_stride, active_mask);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -601,7 +603,7 @@ bool gdn_gate_batch_cuda(const float* d_y, const float* d_z, const float* d_weig
 bool gdn_step_batch_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv,
                          const float* d_qkv, const float* d_decay, const float* d_beta,
                          float* d_out, uint32_t n_batch, uint64_t state_stride,
-                         uint64_t qkv_stride) {
+                         uint64_t qkv_stride, uint32_t active_mask) {
     if (!d_state || !d_qkv || !d_decay || !d_beta || !d_out || s == 0 || hv == 0 ||
         hk == 0 || n_batch == 0 ||
         state_stride < static_cast<uint64_t>(hv) * s * s ||
@@ -609,7 +611,7 @@ bool gdn_step_batch_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv,
         return false;
     }
     gdn_batch_kernel<<<dim3(hv, n_batch), 128, 0, rt_stream()>>>(
-        d_state, s, hk, hv, d_qkv, d_decay, d_beta, d_out, state_stride, qkv_stride);
+        d_state, s, hk, hv, d_qkv, d_decay, d_beta, d_out, state_stride, qkv_stride, active_mask);
     return cudaGetLastError() == cudaSuccess;
 }
 

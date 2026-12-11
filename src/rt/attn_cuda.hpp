@@ -73,10 +73,10 @@ bool split_qgate_batch_cuda(const float* d_qg, uint32_t n_head, uint32_t head, f
 // kv_batch_elems – элементов f16 на последовательность в kc/vc (kc и vc – соседние блоки).
 bool kv_store_batch_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
                          uint16_t* d_kcache, uint16_t* d_vcache, uint64_t kv_batch_elems,
-                         const uint32_t* d_pos, uint32_t cap, uint32_t n_batch);
+                         const uint32_t* d_pos, uint32_t cap, uint32_t n_batch, uint32_t active_mask = ~0u);
 bool kv_store_q_batch_cuda(const float* d_k, const float* d_v, uint32_t n_kv, uint32_t head,
                            uint8_t* d_cache, uint32_t stride, uint64_t kvq_batch_bytes,
-                           const uint32_t* d_pos, uint32_t cap, uint32_t n_batch);
+                           const uint32_t* d_pos, uint32_t cap, uint32_t n_batch, uint32_t active_mask = ~0u);
 bool attention_seq_batch_cuda(const float* d_q, const uint16_t* d_kcache,
                               const uint16_t* d_vcache, uint32_t n_head, uint32_t n_kv,
                               uint32_t head, uint64_t kv_batch_elems, const uint32_t* d_pos,
