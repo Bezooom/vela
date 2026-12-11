@@ -350,7 +350,7 @@ template <uint32_t RB>
 // 4 блока/SM: ptxas укладывается в 64 регистра без спиллов, rb64 0,070
 // против 0,078 при 80 регистрах и 3 блоках.
 __global__ __launch_bounds__(256, 4) void matvec_ptq1_gemm8_row2_kernel(
-    const uint8_t* __restrict__ blocks, uint32_t cols,
+    const uint8_t* __restrict__ blocks, uint32_t cols, uint32_t col_chunk,
                                               uint32_t rows, const int8_t* __restrict__ aq,
                                               const float* __restrict__ ad,
                                               float* __restrict__ out) {
@@ -362,11 +362,17 @@ __global__ __launch_bounds__(256, 4) void matvec_ptq1_gemm8_row2_kernel(
     const uint32_t rp = tid >> 3;
     const uint32_t r0 = blockIdx.x * RB + rp * 2u;
     const uint32_t r1 = r0 + 1u;
-    const uint32_t nblk = cols / kPtq1Group;
+    const uint32_t sp = blockIdx.y;
+    const uint32_t col_lo = sp * col_chunk;
+    const uint32_t nblk = col_chunk / kPtq1Group;
+    const uint32_t nblk_all = cols / kPtq1Group;
     const uint32_t ng = cols / 32u;
     // rows кратен RB, cols кратен 512 (проверка в обёртке): все 4 блока группы валидны.
-    const uint8_t* row0 = blocks + static_cast<uint64_t>(r0) * nblk * kPtq1BlockBytes;
-    const uint8_t* row1 = blocks + static_cast<uint64_t>(r1) * nblk * kPtq1BlockBytes;
+    const uint8_t* row0 = blocks + static_cast<uint64_t>(r0) * nblk_all * kPtq1BlockBytes +
+                          static_cast<uint64_t>(col_lo / kPtq1Group) * kPtq1BlockBytes;
+    const uint8_t* row1 = blocks + static_cast<uint64_t>(r1) * nblk_all * kPtq1BlockBytes +
+                          static_cast<uint64_t>(col_lo / kPtq1Group) * kPtq1BlockBytes;
+    float* obase = out + static_cast<uint64_t>(sp) * 8ull * rows;
     __shared__ __align__(16) int8_t saq[4][N][kPtq1Group + 4];
     __shared__ float sad[4][N][5];
     float acc[2][4] = {};
@@ -379,8 +385,8 @@ __global__ __launch_bounds__(256, 4) void matvec_ptq1_gemm8_row2_kernel(
             const uint32_t t = rem / (kPtq1Group / 4u);
             const uint32_t j = rem % (kPtq1Group / 4u);
             const uint32_t pb = pbase + b;
-            const int8_t* ap =
-                aq + static_cast<uint64_t>(t) * cols + static_cast<uint64_t>(pb) * kPtq1Group;
+            const int8_t* ap = aq + static_cast<uint64_t>(t) * cols +
+                               static_cast<uint64_t>(col_lo / kPtq1Group + pb) * kPtq1Group;
             const int32_t v = *reinterpret_cast<const int32_t*>(ap + 4u * j);
             *reinterpret_cast<int32_t*>(&saq[b][t][4u * j]) = v;
         }
@@ -389,7 +395,8 @@ __global__ __launch_bounds__(256, 4) void matvec_ptq1_gemm8_row2_kernel(
             const uint32_t t = (u >> 2) % N;
             const uint32_t g = u & 3u;
             const uint32_t pb = pbase + b;
-            sad[b][t][g] = ad[static_cast<uint64_t>(t) * ng + static_cast<uint64_t>(pb) * 4u + g];
+            sad[b][t][g] = ad[static_cast<uint64_t>(t) * ng +
+                              static_cast<uint64_t>(col_lo / kPtq1Group + pb) * 4u + g];
         }
         __syncthreads();
         const uint32_t pb = pbase + lane;
@@ -494,7 +501,7 @@ __global__ __launch_bounds__(256, 4) void matvec_ptq1_gemm8_row2_kernel(
             const float b2 = __shfl_down_sync(mask, v, 2);
             const float b3 = __shfl_down_sync(mask, v, 3);
             if (lane == 0) {
-                out[static_cast<uint64_t>(sub * 4u + u) * rows + row] = ((v + b1) + b2) + b3;
+                obase[static_cast<uint64_t>(sub * 4u + u) * rows + row] = ((v + b1) + b2) + b3;
             }
         }
     }
@@ -580,7 +587,7 @@ bool matvec_ptq1_gemm_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows
         // 2 строки x 4 токена, SWAR-декод: rb64 0,126 на паре 16 токенов
         // против 0,130 у rb32 и 0,146 у прежнего скалярного декода.
         matvec_ptq1_gemm8_row2_kernel<64><<<rows / 64, 256, 0, rt_stream()>>>(
-            d_blocks, cols, rows, d_aq, d_ad, d_out);
+            d_blocks, cols, cols, rows, d_aq, d_ad, d_out);
     } else {
         matvec_ptq1_gemm_kernel<8, 64><<<(rows + 63) / 64, 256, 0, rt_stream()>>>(
             d_blocks, cols, rows, d_aq, d_ad, d_out);
@@ -598,12 +605,41 @@ bool matvec_ptq1_gemm8_row2_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_
     }
     const uint32_t blocks = rows / rb;
     if (rb == 32) {
-        matvec_ptq1_gemm8_row2_kernel<32><<<blocks, 128, 0, rt_stream()>>>(d_blocks, cols, rows,
-                                                                           d_aq, d_ad, d_out);
+        matvec_ptq1_gemm8_row2_kernel<32><<<blocks, 128, 0, rt_stream()>>>(
+            d_blocks, cols, cols, rows, d_aq, d_ad, d_out);
     } else {
-        matvec_ptq1_gemm8_row2_kernel<64><<<blocks, 256, 0, rt_stream()>>>(d_blocks, cols, rows,
-                                                                           d_aq, d_ad, d_out);
+        matvec_ptq1_gemm8_row2_kernel<64><<<blocks, 256, 0, rt_stream()>>>(
+            d_blocks, cols, cols, rows, d_aq, d_ad, d_out);
     }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+__global__ void gemm8_reduce_kernel(const float* __restrict__ part, float* __restrict__ out,
+                                   uint32_t rows, uint32_t n, uint32_t splits) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * rows) return;
+    const uint32_t t = i / rows;
+    const uint32_t r = i % rows;
+    float sum = 0.0f;
+    for (uint32_t s = 0; s < splits; ++s)
+        sum += part[(static_cast<size_t>(s) * n + t) * rows + r];
+    out[i] = sum;
+}
+
+bool matvec_ptq1_gemm8_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                   const int8_t* d_aq, const float* d_ad, float* d_out,
+                                   float* d_partial, uint32_t splits) {
+    if (!d_blocks || !d_aq || !d_ad || !d_out || !d_partial || rows == 0 || cols == 0 ||
+        cols % 512 != 0 || rows % 64 != 0 || splits < 2 || splits > 16 ||
+        (cols / 512) % splits != 0) {
+        return false;
+    }
+    const uint32_t chunk = cols / splits;
+    matvec_ptq1_gemm8_row2_kernel<64><<<dim3(rows / 64, splits), 256, 0, rt_stream()>>>(
+        d_blocks, cols, chunk, rows, d_aq, d_ad, d_partial);
+    const uint32_t total = 8u * rows;
+    gemm8_reduce_kernel<<<(total + 255) / 256, 256, 0, rt_stream()>>>(d_partial, d_out, rows, 8,
+                                                                      splits);
     return cudaGetLastError() == cudaSuccess;
 }
 

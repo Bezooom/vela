@@ -30,6 +30,13 @@ bool matvec_ptq1_gemm_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows
 bool matvec_ptq1_gemm8_row2_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
                                  const int8_t* d_aq, const float* d_ad, float* d_out, uint32_t rb);
 
+// Split-K по столбцам для n=8: одна сетка (rows/64, splits), частичные суммы
+// в d_partial [splits][8][rows], затем редукция. cols % 512 == 0,
+// (cols/512) % splits == 0, rows % 64 == 0.
+bool matvec_ptq1_gemm8_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                   const int8_t* d_aq, const float* d_ad, float* d_out,
+                                   float* d_partial, uint32_t splits);
+
 // Q8_0-квантование активации на GPU: d_q – cols байт, d_scale – cols/32 float.
 bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols);
 

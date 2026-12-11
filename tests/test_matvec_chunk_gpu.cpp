@@ -116,6 +116,25 @@ int main() {
     }
     std::printf("gemm buckets N=1/2/4/8 match split4 bitwise\n");
 
+    // Split-K одной сеткой: сумма частей сходится с gemm8 (порядок другой).
+    {
+        float* d_part = nullptr;
+        CHECK(cudaMalloc(reinterpret_cast<void**>(&d_part),
+                         static_cast<size_t>(2) * n * rows * sizeof(float)) == cudaSuccess);
+        CHECK(matvec_ptq1_gemm8_splitk_cuda(d_w, cols, rows, d_aq, d_ad, d_chunk, d_part, 2));
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<float> sk(chunk.size());
+        CHECK(cudaMemcpy(sk.data(), d_chunk, sk.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost) == cudaSuccess);
+        double smd = 0.0;
+        for (size_t i = 0; i < sk.size(); ++i)
+            smd = std::max(smd, std::fabs(static_cast<double>(sk[i]) -
+                                          static_cast<double>(chunk[i])));
+        std::printf("splitk2 maxdiff %.3e (vs gemm8)\n", smd);
+        CHECK(smd < 1e-5);
+        cudaFree(d_part);
+    }
+
     // Скорость на реальной форме FFN: один токен против восьми.
     const uint32_t C = 5120, R = 17408;
     const uint64_t rb2 = static_cast<uint64_t>(C / kPtq1Group) * kPtq1BlockBytes;

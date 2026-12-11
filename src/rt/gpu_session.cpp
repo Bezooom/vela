@@ -296,6 +296,7 @@ struct Session {
     float* d_bet8 = nullptr;
     int8_t* d_aq8 = nullptr;
     float* d_ad8 = nullptr;
+    float* d_gpk = nullptr;
     float* d_q8 = nullptr;
     float* d_gate8 = nullptr;
     float* d_obuf8 = nullptr;
@@ -927,6 +928,7 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_bet8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_hv);
     s.d_aq8 = s.dev.alloc<int8_t>(static_cast<size_t>(kChunk) * s.act_pad);
     s.d_ad8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * (s.act_pad / 32));
+    s.d_gpk = s.dev.alloc<float>(2ull * 16ull * 8ull * s.act_pad);
     s.d_q8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_heads);
     s.d_gate8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * s.max_heads);
     s.d_obuf8 = s.dev.alloc<float>(static_cast<size_t>(kChunk) * std::max(s.max_heads, s.act_pad));
@@ -2174,17 +2176,48 @@ bool aux_join(Session& s);
 // GEMM чанка: до 8 токенов - один gemm8; 9..16 - две половины на двух потоках.
 // Вес читается дважды, но полоса одного gemm8 не насыщается: 16 токенов идут
 // 0,116 мс против 0,179 последовательно.
+// Мелкая сетка row2 (fdn 80 блоков на 82 SM) не добирает войн: split-K
+// одной сеткой (rows/64, splits) и редукция; порог - 3 блока на SM.
+uint32_t gemm_split_count(uint32_t cols, uint32_t rows) {
+    if (rows % 64 != 0 || cols % 512 != 0 || rows / 64 >= 246) return 1;
+    const uint32_t need = (246u + rows / 64 - 1) / (rows / 64);
+    uint32_t best = 1;
+    for (uint32_t sp = 2; sp <= 16; ++sp) {
+        if ((cols / 512) % sp != 0) continue;
+        if (sp >= need) return sp;
+        best = sp;
+    }
+    return best;
+}
+
 bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
                 uint32_t n) {
+    // Split-K только в полном 16-токенном prefill-чанке: в верификации
+    // спекулятивного декода порядок сумм должен совпадать с greedy-шагом.
+    const uint32_t splits = n == 16 ? gemm_split_count(cols, rows) : 1;
     if (n <= 8) {
+        if (splits > 1 &&
+            matvec_ptq1_gemm8_splitk_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, s.d_gpk, splits))
+            return true;
         return matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, 8);
     }
     if (!aux_fork(s)) return false;
-    const bool a = matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, 8);
+    bool a = false;
+    if (splits > 1)
+        a = matvec_ptq1_gemm8_splitk_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, s.d_gpk, splits);
+    if (!a) a = matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, 8);
     rt_set_stream(s.aux);
-    const bool b = matvec_ptq1_gemm_cuda(
-        w, cols, rows, s.d_aq8 + static_cast<size_t>(8) * cols,
-        s.d_ad8 + static_cast<size_t>(8) * (cols / 32), out + static_cast<size_t>(8) * rows, 8);
+    float* pk2 = s.d_gpk + 16ull * 8ull * s.act_pad;
+    bool b = false;
+    if (splits > 1)
+        b = matvec_ptq1_gemm8_splitk_cuda(
+            w, cols, rows, s.d_aq8 + static_cast<size_t>(8) * cols,
+            s.d_ad8 + static_cast<size_t>(8) * (cols / 32), out + static_cast<size_t>(8) * rows, pk2,
+            splits);
+    if (!b)
+        b = matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8 + static_cast<size_t>(8) * cols,
+                                  s.d_ad8 + static_cast<size_t>(8) * (cols / 32),
+                                  out + static_cast<size_t>(8) * rows, 8);
     rt_set_stream(s.stream);
     if (!a || !b) return false;
     return aux_join(s);
