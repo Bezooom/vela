@@ -3413,6 +3413,26 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     return 0;
 }
 
+// Prefill одного слота b (без prefix-cache и без pp2): общий путь начальной
+// волны и будущего допуска. Состояние слота пишется prefill-ом; очистка -
+// reset_slot_state перед допуском.
+bool prefill_slot_plain(Session& s, const std::vector<int>& pr, uint32_t b,
+                        uint32_t* pos_out, int* id_out) {
+    uint32_t at = 0;
+    while (at < pr.size()) {
+        const size_t take = std::min<size_t>(kChunk, pr.size() - at);
+        const bool last = at + take == pr.size();
+        std::vector<int> part(pr.begin() + static_cast<std::ptrdiff_t>(at),
+                              pr.begin() + static_cast<std::ptrdiff_t>(at + take));
+        uint32_t next = at;
+        if (!prefill_chunk(s, part, at, &next, last, b)) return false;
+        at = next;
+    }
+    *pos_out = static_cast<uint32_t>(pr.size());
+    *id_out = static_cast<int>(argmax(s.host_logits));
+    return true;
+}
+
 int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out) {
     const uint32_t total = static_cast<uint32_t>(p.prompts.size());
     const uint32_t B = p.max_batch ? p.max_batch : total;
@@ -3637,6 +3657,20 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     std::vector<uint32_t> pos(B, 0);
     for (uint32_t b = 0; b < B; ++b) {
         const auto& pr = p.prompts[b];
+        // 1b-2a: кэш и pp2 идут старым путём; простой prefill вынесен.
+        if (!tail && !cache) {
+            int first_id = 0;
+            if (!prefill_slot_plain(s, pr, b, &pos[b], &first_id)) {
+                std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                return 1;
+            }
+            ids[b] = first_id;
+            std::string text;
+            if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
+                text = tk->strs[ids[b]];
+            std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
+            continue;
+        }
         uint32_t at = 0;
         uint32_t cache_hit = 0;
         const double pb_t0 = now_ms();
