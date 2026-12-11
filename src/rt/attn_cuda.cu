@@ -220,21 +220,74 @@ __global__ void attention_split_kernel(const float* q, const uint16_t* kc, const
     const uint32_t start = static_cast<uint32_t>(n * sp / splits);
     const uint32_t end = static_cast<uint32_t>(n * (sp + 1) / splits);
     const float scale = 1.0f / sqrtf(static_cast<float>(head));
+    const uint32_t warp = t >> 5;
+    const uint32_t lane = t & 31u;
+    const uint32_t nwarp = blockDim.x / 32u;
     float lmax = -INFINITY;
-    for (uint32_t j = start + t; j < end; j += blockDim.x) {
-        const uint16_t* kp = kc + (static_cast<uint64_t>(j) * n_kv + kh) * head;
-        float acc = 0.0f;
-        for (uint32_t i = 0; i < head; ++i) acc += qr[i] * d_f16_to_f32(kp[i]);
-        sc[j] = acc * scale;
-        lmax = fmaxf(lmax, sc[j]);
+    float mx = 0.0f;
+    // Score: warp на ключ, lane читает 8 половин через uint4; ключи идут с шагом
+    // nwarp, поэтому соседние lane читают соседние half, а не разные ключи.
+    if (head % 8u == 0u) {
+        for (uint32_t j = start + warp; j < end; j += nwarp) {
+            const uint16_t* kp = kc + (static_cast<uint64_t>(j) * n_kv + kh) * head;
+            float acc = 0.0f;
+            for (uint32_t base = lane * 8u; base < head; base += 32u * 8u) {
+                const uint4 v = *reinterpret_cast<const uint4*>(kp + base);
+                const uint16_t* hp = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+                for (uint32_t m = 0; m < 8; ++m) acc += qr[base + m] * d_f16_to_f32(hp[m]);
+            }
+            for (int off = 16; off > 0; off >>= 1)
+                acc += __shfl_down_sync(0xffffffffu, acc, off);
+            if (lane == 0) {
+                sc[j] = acc * scale;
+                lmax = fmaxf(lmax, sc[j]);
+            }
+        }
+    } else {
+        for (uint32_t j = start + t; j < end; j += blockDim.x) {
+            const uint16_t* kp = kc + (static_cast<uint64_t>(j) * n_kv + kh) * head;
+            float acc = 0.0f;
+            for (uint32_t i = 0; i < head; ++i) acc += qr[i] * d_f16_to_f32(kp[i]);
+            sc[j] = acc * scale;
+            lmax = fmaxf(lmax, sc[j]);
+        }
     }
+    if (head % 8u == 0u) {
+        if (lane == 0) red[warp] = lmax;
+        __syncthreads();
+        if (t == 0) {
+            float m = -INFINITY;
+            for (uint32_t w = 0; w < nwarp; ++w) m = fmaxf(m, red[w]);
+            red[0] = m;
+        }
+        __syncthreads();
+        mx = red[0];
+        __syncthreads();
+        float lsum = 0.0f;
+        for (uint32_t j = start + warp; j < end; j += nwarp) {
+            if (lane == 0) {
+                const float e = expf(sc[j] - mx);
+                sc[j] = e;
+                lsum += e;
+            }
+        }
+        if (lane == 0) red[warp] = lsum;
+        __syncthreads();
+        if (t == 0) {
+            float sm = 0.0f;
+            for (uint32_t w = 0; w < nwarp; ++w) sm += red[w];
+            red[0] = sm;
+        }
+        __syncthreads();
+    } else {
     red[t] = lmax;
     __syncthreads();
     for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
         if (t < stride) red[t] = fmaxf(red[t], red[t + stride]);
         __syncthreads();
     }
-    const float mx = red[0];
+    mx = red[0];
     __syncthreads();
     float lsum = 0.0f;
     for (uint32_t j = start + t; j < end; j += blockDim.x) {
@@ -246,6 +299,7 @@ __global__ void attention_split_kernel(const float* q, const uint16_t* kc, const
     for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
         if (t < stride) red[t] += red[t + stride];
         __syncthreads();
+    }
     }
     float* num = num_all + (static_cast<uint64_t>(sp) * n_head + h) * head;
     for (uint32_t i = t; i < head; i += blockDim.x) {
