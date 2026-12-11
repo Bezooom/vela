@@ -10,13 +10,16 @@ trap 'rm -rf "$TMP"' EXIT
 check_prompt() {
     local tokens=$1
     local tag=$2
-    if ! "$BIN" generate "$MODEL" --tokens "$tokens" --max-new 32 --ctx 64 \
+    local spec=${3:-7}
+    local ctx=${4:-64}
+    local maxnew=${5:-32}
+    if ! "$BIN" generate "$MODEL" --tokens "$tokens" --max-new "$maxnew" --ctx "$ctx" \
             > "$TMP/$tag.base" 2> /dev/null; then
         echo "FAIL: baseline generate failed ($tag)"
         exit 1
     fi
-    if ! "$BIN" generate "$MODEL" --tokens "$tokens" --max-new 32 --ctx 64 --spec 7 \
-            > "$TMP/$tag.spec" 2> "$TMP/$tag.err"; then
+    if ! "$BIN" generate "$MODEL" --tokens "$tokens" --max-new "$maxnew" --ctx "$ctx" \
+            --spec "$spec" > "$TMP/$tag.spec" 2> "$TMP/$tag.err"; then
         echo "FAIL: speculative generate failed ($tag)"
         exit 1
     fi
@@ -33,4 +36,8 @@ check_prompt() {
 
 check_prompt "1,2,3,4" p1
 check_prompt "5,6,7,8" p2
+P4=""
+for _ in $(seq 1 300); do P4+="1,2,3,4,"; done
+P4=${P4%,}
+check_prompt "$P4" p4 4 2048 24
 echo "OK: speculative tokens match greedy on two prompts, drafts accepted"
