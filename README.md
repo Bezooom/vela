@@ -13,12 +13,12 @@
 ![C++20](https://img.shields.io/badge/c%2B%2B-20-00599C)
 ![CUDA sm_86](https://img.shields.io/badge/CUDA-sm__86-76B900)
 ![Ubuntu 26.04](https://img.shields.io/badge/Ubuntu-26.04-E95420)
-![tests 27/27](https://img.shields.io/badge/tests-27%2F27%20host%2C%2046%2F46%20CUDA-2EA44F)
-![private repository](https://img.shields.io/badge/repository-private-6E7781)
+![tests 27/27](https://img.shields.io/badge/tests-27%2F27%20host%2C%2049%2F49%20CUDA-2EA44F)
+![public repository](https://img.shields.io/badge/repository-public-2EA44F)
 
 <br/>
 
-[Статус](STATUS.md) · [Дорожная карта](ROADMAP.md) · [Документация](docs/README.md) · [Контракт](docs/contract.md) · [Решения](docs/adr/README.md)
+[github.com/Bezooom/vela](https://github.com/Bezooom/vela) · [Статус](STATUS.md) · [Дорожная карта](ROADMAP.md) · [Документация](docs/README.md) · [Контракт](docs/contract.md) · [Решения](docs/adr/README.md)
 
 </div>
 
@@ -34,6 +34,19 @@
 Свой рантайм здесь не самоцель. Пейджер нельзя доказать на чужом движке: чтобы утверждать «страница
 доехала и посчитана», нужен собственный деквант и собственный forward, сверенный с эталоном по узлам и
 логитам. Это и есть содержание репозитория.
+
+## Сейчас, в числах
+
+Замеры 2026-12-11 на одной 3090, Bonsai 27B PTQ1_0 (5,99 ГБ), f16 KV если не указано иное:
+
+| Метрика | Значение |
+| --- | --- |
+| TTFT 12k | 39,8–40,9 с (f16), 40,6–41,2 с (k8v4) |
+| Decode 12k, один агент | 38,4–39,0 tok/s (шаг ~26 мс) |
+| Decode 4k, один агент | 45,8–46,9 tok/s |
+| B=8, 12k | 84,7 tok/s (f16), 90,7–91,8 tok/s (k8v4) |
+| B=8, TTFT 12k | 335 с (k8v4, tile-префилл) |
+| KV на агента, 12k | 786 МБ (f16), 301 МБ (k8v4) |
 
 ## Как устроено
 
@@ -106,8 +119,10 @@ tools/logits_parity.sh MODEL "Hello world"
 
 - Арена подключена к `velart_gpu` (KV/SSM, вытеснение в pinned RAM), но не к бюджету демона: `velad`
   арену агента не выдаёт, вытеснение экспертов и `io_uring`-подкачка состояния не сделаны.
-- Нет батчевого decode, Overlap Scheduler, prefix cache и P2P (на стенде PHB); нет арены экспертов
-  Nemotron, MTP-головы и forward Inkling.
+- Батчевый decode (B=2..16), prefix cache и k8v4 сделаны; P2P на стенде PHB нет.
+- Сессионное вытеснение не сделано: при превышении бюджета сессия отказывает, а не вытесняется.
+- Профиль картинок (Nemotron) выведен из ближайшего MVP; Ideogram рассматривается как внешний
+  API-кандидат. Локальная генерация и MTP-головы в план не входят без отдельной просьбы.
 - Хостовый forward около 40 с на токен: это проверочный путь, а не продуктовая скорость.
 - В streaming-режиме арены CUDA graph отключён: подъём run меняет адреса между шагами.
 
