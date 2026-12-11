@@ -3562,6 +3562,13 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         uint32_t at = 0;
         uint32_t cache_hit = 0;
         const double pb_t0 = now_ms();
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr;
+        if (cache) {
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+            cudaEventCreate(&ev2);
+            cudaEventRecord(ev0, s.stream);
+        }
         if (cache) {
             PrefixCkpt* ck = cache->get(pr, &cache_hit);
             bool restored = false;
@@ -3603,6 +3610,8 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                 }
             }
         }
+        const uint32_t tail_tokens = static_cast<uint32_t>(pr.size() - at);
+        if (cache) cudaEventRecord(ev1, s.stream);
         while (at < pr.size()) {
             const size_t take = std::min<size_t>(kChunk, pr.size() - at);
             const bool last = at + take == pr.size();
@@ -3680,8 +3689,19 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
             }
         }
         if (cache) {
-            std::fprintf(stderr, "b%u prefill_ms=%.1f cache_hit=%u\n", b,
-                         now_ms() - pb_t0, cache_hit);
+            cudaEventRecord(ev2, s.stream);
+            cudaEventSynchronize(ev2);
+            float cms = 0.0f, tms = 0.0f;
+            cudaEventElapsedTime(&cms, ev0, ev1);
+            cudaEventElapsedTime(&tms, ev1, ev2);
+            const float resume = cache_hit > 0 ? cms + tms : 0.0f;
+            std::fprintf(stderr,
+                         "b%u prefill_ms=%.1f cache_hit=%u cache_ms=%.1f tail_tokens=%u "
+                         "tail_ms=%.1f resume_ms=%.1f\n",
+                         b, now_ms() - pb_t0, cache_hit, cms, tail_tokens, tms, resume);
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+            cudaEventDestroy(ev2);
         }
         pos[b] = static_cast<uint32_t>(pr.size());
         ids[b] = static_cast<int>(argmax(tail ? tail->host_logits : s.host_logits));
