@@ -159,6 +159,7 @@ struct KvVmm {
 };
 
 struct Session {
+    uint32_t active_mask = ~0u;
     ~Session() {
         cudaSetDevice(device);  // PP=2: два сеанса на разных картах, освобождать на своей
         if (graph) cudaGraphExecDestroy(graph);
@@ -2318,11 +2319,11 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
         return false;
     if (s.kv_q) {
         if (!kv_store_q_batch_cuda(s.d_r8, s.d_s8, L.n_kv, L.head, kvq, L.kv_stride, 0,
-                                   s.d_chunk_pos, s.context, n)) {
+                                   s.d_chunk_pos, s.context, n, s.active_mask)) {
             return false;
         }
     } else if (!kv_store_batch_cuda(s.d_r8, s.d_s8, L.n_kv, L.head, kc, vc, 0, s.d_chunk_pos,
-                                    s.context, n)) {
+                                    s.context, n, s.active_mask)) {
         return false;
     }
     if (s.kv_q) {
@@ -2503,12 +2504,12 @@ bool batch_ssm(Session& s, Layer& L, float* x, uint32_t n) {
         return false;
     if (!aux_join(s)) return false;
     if (!conv_silu_batch_cuda(s.d_p8, L.cw, hist_of(L, 0), s.d_pos_b, s.d_s8, L.conv_out, n,
-                              L.state_floats + L.hist_floats)) {
+                              L.state_floats + L.hist_floats, s.active_mask)) {
         return false;
     }
     if (!l2_norm_batch_cuda(s.d_s8, 2 * L.hk, L.s, n, L.conv_out)) return false;
     if (!gdn_step_batch_cuda(state_of(L, 0), L.s, L.hk, L.hv, s.d_s8, s.d_dec8, s.d_bet8,
-                             s.d_obuf8, n, L.state_floats + L.hist_floats, L.conv_out)) {
+                             s.d_obuf8, n, L.state_floats + L.hist_floats, L.conv_out, s.active_mask)) {
         return false;
     }
     if (!gdn_gate_batch_cuda(s.d_obuf8, s.d_r8, L.gn, s.d_s8, L.hv, L.hk, L.s, s.eps, n))
@@ -2549,7 +2550,7 @@ bool batch_attn(Session& s, Layer& L, float* x, uint32_t n) {
         return false;
     if (s.kv_q) {
         if (!kv_store_q_batch_cuda(s.d_r8, s.d_s8, L.n_kv, L.head, L.kvq, L.kv_stride,
-                                   L.kvq_bytes, s.d_pos_b, s.context, n)) {
+                                   L.kvq_bytes, s.d_pos_b, s.context, n, s.active_mask)) {
             return false;
         }
         if (s.split_enabled && s.d_split_num) {
@@ -2571,7 +2572,7 @@ bool batch_attn(Session& s, Layer& L, float* x, uint32_t n) {
         }
     } else {
         if (!kv_store_batch_cuda(s.d_r8, s.d_s8, L.n_kv, L.head, L.kc, L.vc, L.kv_elems,
-                                 s.d_pos_b, s.context, n)) {
+                                 s.d_pos_b, s.context, n, s.active_mask)) {
             return false;
         }
         if (s.split_enabled && s.d_split_num) {
@@ -2745,7 +2746,15 @@ bool batch_step(Session& s, uint32_t n) {
     return batch_layers(s, n);
 }
 
-bool decode_batch(Session& s, const int* toks, const uint32_t* poss, uint32_t n) {
+struct MaskRestore {
+    Session& s;
+    ~MaskRestore() { s.active_mask = ~0u; }
+};
+
+bool decode_batch(Session& s, const int* toks, const uint32_t* poss, uint32_t n,
+                  uint32_t active_mask = ~0u) {
+    s.active_mask = active_mask;
+    MaskRestore mask_restore{s};
     if (n == 0 || n > s.batch || n > kChunk) {
         s.err = "bad batch size";
         return false;
