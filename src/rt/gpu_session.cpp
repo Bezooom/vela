@@ -2232,7 +2232,9 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
     if (!conv_silu_chunk_cuda(s.d_p8, L.cw, hist, s.d_chunk_pos, s.d_s8, L.conv_out, n))
         return false;
     if (!l2_norm_batch_cuda(s.d_s8, 2 * L.hk, L.s, n, L.conv_out)) return false;
-    if (!gdn_chunk_cuda(state, L.s, L.hk, L.hv, s.d_s8, s.d_dec8, s.d_bet8, s.d_obuf8, n,
+    if (!gdn_chunk_reg_cuda(state, L.s, L.hk, L.hv, s.d_s8, s.d_dec8, s.d_bet8, s.d_obuf8, n,
+                            L.conv_out) &&
+        !gdn_chunk_cuda(state, L.s, L.hk, L.hv, s.d_s8, s.d_dec8, s.d_bet8, s.d_obuf8, n,
                         L.conv_out))
         return false;
     if (!gdn_gate_batch_cuda(s.d_obuf8, s.d_r8, L.gn, s.d_s8, L.hv, L.hk, L.s, s.eps, n))

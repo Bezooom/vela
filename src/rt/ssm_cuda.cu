@@ -363,6 +363,68 @@ __global__ void conv_silu_chunk_kernel(const float* qkv, const float* cw, float*
     hist[static_cast<size_t>(2) * ch + c] = h2;
 }
 
+// GDN-чанк с состоянием в регистрах: поток владеет столбцом j (128 float),
+// читает state один раз на чанк и пишет один раз. s=128, блок 64, grid.y=2.
+__global__ void gdn_chunk_reg_kernel(float* state, uint32_t hk, uint32_t hv,
+                                     const float* qkv, const float* decay, const float* beta,
+                                     float* out, uint32_t n, uint64_t qkv_stride) {
+    constexpr uint32_t S = 128;
+    const uint32_t h = blockIdx.x;
+    const uint32_t j = blockIdx.y * blockDim.x + threadIdx.x;
+    if (j >= S) return;
+    const uint32_t kh = h % hk;
+    __shared__ float sq[S];
+    __shared__ float skk[S];
+    float st[S];
+    float* base = state + static_cast<size_t>(h) * S * S;
+#pragma unroll
+    for (uint32_t i = 0; i < S; ++i) st[i] = base[static_cast<size_t>(i) * S + j];
+    const float inv = 1.0f / sqrtf(static_cast<float>(S));
+    for (uint32_t t = 0; t < n; ++t) {
+        const float* qb = qkv + static_cast<size_t>(t) * qkv_stride;
+        const float* qh = qb + static_cast<size_t>(kh) * S;
+        const float* kk = qb + static_cast<size_t>(hk) * S + static_cast<size_t>(kh) * S;
+        const float* vh = qb + 2ull * hk * S + static_cast<size_t>(h) * S;
+        for (uint32_t i = threadIdx.x; i < S; i += blockDim.x) {
+            sq[i] = qh[i];
+            skk[i] = kk[i];
+        }
+        __syncthreads();
+        const float g = decay[static_cast<size_t>(t) * hv + h];
+        const float bt = beta[static_cast<size_t>(t) * hv + h];
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < S; i += 4) {
+            a0 += st[i] * skk[i];
+            a1 += st[i + 1] * skk[i + 1];
+            a2 += st[i + 2] * skk[i + 2];
+            a3 += st[i + 3] * skk[i + 3];
+        }
+        const float delta = (vh[j] - g * ((a0 + a1) + (a2 + a3))) * bt;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < S; i += 4) {
+            const float x0 = fmaf(skk[i], delta, g * st[i]);
+            const float x1 = fmaf(skk[i + 1], delta, g * st[i + 1]);
+            const float x2 = fmaf(skk[i + 2], delta, g * st[i + 2]);
+            const float x3 = fmaf(skk[i + 3], delta, g * st[i + 3]);
+            st[i] = x0;
+            st[i + 1] = x1;
+            st[i + 2] = x2;
+            st[i + 3] = x3;
+            b0 += x0 * sq[i];
+            b1 += x1 * sq[i + 1];
+            b2 += x2 * sq[i + 2];
+            b3 += x3 * sq[i + 3];
+        }
+        out[static_cast<size_t>(t) * hv * S + static_cast<size_t>(h) * S + j] =
+            ((b0 + b1) + (b2 + b3)) * inv;
+        __syncthreads();
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < S; ++i) base[static_cast<size_t>(i) * S + j] = st[i];
+}
+
 // Чанк GDN: токены последовательны внутри блока, состояние в global как у шага.
 __global__ void gdn_chunk_kernel(float* state, uint32_t s, uint32_t hk, uint32_t hv,
                                  const float* qkv, const float* decay, const float* beta,
@@ -569,6 +631,19 @@ bool gdn_chunk_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const 
     }
     gdn_chunk_kernel<<<hv, 128, 0, rt_stream()>>>(d_state, s, hk, hv, d_qkv, d_decay, d_beta,
                                                   d_out, n, qkv_stride);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool gdn_chunk_reg_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const float* d_qkv,
+                        const float* d_decay, const float* d_beta, float* d_out, uint32_t n,
+                        uint64_t qkv_stride) {
+    if (!d_state || !d_qkv || !d_decay || !d_beta || !d_out || s != 128 || hv == 0 || hk == 0 ||
+        n == 0 || qkv_stride < 3ull * hk * s) {
+        return false;
+    }
+    gdn_chunk_reg_kernel<<<dim3(hv, s / 64), 64, 0, rt_stream()>>>(d_state, hk, hv, d_qkv,
+                                                                  d_decay, d_beta, d_out, n,
+                                                                  qkv_stride);
     return cudaGetLastError() == cudaSuccess;
 }
 }  // namespace vela::rt

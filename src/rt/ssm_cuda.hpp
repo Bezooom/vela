@@ -13,6 +13,10 @@ bool conv_silu_chunk_cuda(const float* d_qkv, const float* d_cw, float* d_hist,
 bool gdn_chunk_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const float* d_qkv,
                     const float* d_decay, const float* d_beta, float* d_out, uint32_t n,
                     uint64_t qkv_stride);
+// s=128: состояние столбца j живёт в регистрах на весь чанк.
+bool gdn_chunk_reg_cuda(float* d_state, uint32_t s, uint32_t hk, uint32_t hv, const float* d_qkv,
+                        const float* d_decay, const float* d_beta, float* d_out, uint32_t n,
+                        uint64_t qkv_stride);
 bool l2_norm_cuda(float* d_x, uint32_t groups, uint32_t s);
 bool matvec_f32_cuda(const float* d_w, uint32_t cols, uint32_t rows, const float* d_a,
                      float* d_out);
