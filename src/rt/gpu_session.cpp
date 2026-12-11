@@ -3419,6 +3419,10 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         std::fprintf(stderr, "velart_gpu: batch needs 2..%u prompts and max_new >= 1\n", kChunk);
         return 2;
     }
+    if (!p.max_new_per.empty() && p.pp2) {
+        std::fprintf(stderr, "velart_gpu: per-slot max_new is not supported with pp2\n");
+        return 2;
+    }
     uint32_t max_prompt = 0;
     for (const auto& pr : p.prompts) {
         if (pr.empty()) {
