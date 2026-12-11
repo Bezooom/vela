@@ -1587,7 +1587,7 @@ public:
             node = next;
             i += n;
             if (n < next->tok.size()) break;  // промпт кончился внутри узла
-            if (node->ck) {
+            if (node->ck && i < prompt.size()) {
                 best = node->ck.get();
                 best_len = static_cast<uint32_t>(i);
             }
@@ -3631,7 +3631,8 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                     return 1;
                 }
                 at = next;
-                if (cache && at > 0 && at < pr.size() && at % p.ckpt_stride == 0) {
+                if (cache && at > 0 && at < pr.size() &&
+                    (at % p.ckpt_stride == 0 || at + kChunk >= pr.size())) {
                     PrefixCkpt c;
                     if (!checkpoint_state(s, b, at, c, s.err)) {
                         std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());

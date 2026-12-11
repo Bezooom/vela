@@ -189,13 +189,13 @@ fi
 BS="$(seq 400 463 | paste -sd,)"
 BS2="$(seq 500 563 | paste -sd,)"
 BC="$TMP/boundary"
-if ! VELA_XPROC=0 VELA_CACHE_DIR="$BC" "$BIN" batch "$MODEL" \
+if ! VELA_CACHE_DIR="$BC" "$BIN" batch "$MODEL" \
         --prompts "$PREFIX,$BS|$PREFIX,$BS2" --max-new 4 --ctx 512 --prefix-cache --ckpt-stride 128 \
-        > /dev/null 2>&1; then
+        > /dev/null 2> "$TMP/bd-warm.err"; then
     echo "FAIL: boundary warm run failed"
     exit 1
 fi
-if ! VELA_XPROC=0 VELA_CACHE_DIR="$BC" "$BIN" batch "$MODEL" --prompts "$PREFIX|$PREFIX" \
+if ! VELA_CACHE_DIR="$BC" "$BIN" batch "$MODEL" --prompts "$PREFIX|$PREFIX" \
         --max-new 4 --ctx 512 --prefix-cache --ckpt-stride 128 \
         > "$TMP/bd.out" 2> "$TMP/bd.err"; then
     echo "FAIL: boundary probe run failed"
@@ -214,5 +214,7 @@ if ! diff -q "$TMP/bd.tok" "$TMP/bd-cold.tok" > /dev/null; then
     diff "$TMP/bd.tok" "$TMP/bd-cold.tok" | head
     exit 1
 fi
-echo "OK: boundary-length prompt matches cold prefill"
+grep -Eq 'xproc_pub=[1-9]' "$TMP/bd-warm.err" || { echo "FAIL: boundary warm published nothing to xproc"; exit 1; }
+grep -q 'cache_hit=0' "$TMP/bd.err" || { echo "FAIL: boundary probe must not take full hit"; exit 1; }
+echo "OK: boundary-length prompt matches cold prefill (xproc path)"
 echo "OK: cross-process cache published and reused by a new process, tokens match cold prefill"
