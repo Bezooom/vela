@@ -3413,11 +3413,30 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     return 0;
 }
 
+// Сброс рекуррентного состояния слота перед допуском нового агента:
+// SSM/GDN state и conv-история. KV не чистим: attention маскирует kp > qpos,
+// prefill перезаписывает [0,len), хвост старого KV не читается.
+bool reset_slot_state(Session& s, uint32_t b) {
+    for (size_t i = 0; i < s.layers.size(); ++i) {
+        Layer& L = s.layers[i];
+        if (L.attn) continue;
+        if (s.streaming && !layer_acquire(s, i)) return false;
+        const size_t bytes = (L.state_floats + L.hist_floats) * sizeof(float);
+        if (cudaMemsetAsync(state_of(L, b), 0, bytes, s.stream) != cudaSuccess) {
+            s.err = "reset_slot_state: memset failed";
+            return false;
+        }
+        if (s.streaming) layer_dirty(s, i);
+    }
+    return true;
+}
+
 // Prefill одного слота b (без prefix-cache и без pp2): общий путь начальной
 // волны и будущего допуска. Состояние слота пишется prefill-ом; очистка -
 // reset_slot_state перед допуском.
 bool prefill_slot_plain(Session& s, const std::vector<int>& pr, uint32_t b,
                         uint32_t* pos_out, int* id_out) {
+    if (!reset_slot_state(s, b)) return false;
     uint32_t at = 0;
     while (at < pr.size()) {
         const size_t take = std::min<size_t>(kChunk, pr.size() - at);
