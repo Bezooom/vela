@@ -3249,6 +3249,26 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     const size_t snap_bytes = spec_k ? ssm_snapshot_bytes(s) : 0;
     uint8_t* snap = snap_bytes ? s.dev.alloc<uint8_t>(snap_bytes) : nullptr;
     std::vector<uint32_t> arg;
+    // Профиль spec-раунда: propose/snapshot/verify/restore/advance. Только под env.
+    const bool spec_prof = spec_k != 0 && std::getenv("VELA_SPEC_PROF") != nullptr;
+    cudaEvent_t spe0 = nullptr, spe1 = nullptr;
+    if (spec_prof) {
+        cudaEventCreate(&spe0);
+        cudaEventCreate(&spe1);
+    }
+    double t_prop = 0.0, t_snap = 0.0, t_ver = 0.0, t_res = 0.0, t_adv = 0.0;
+    size_t n_ver = 0;
+    auto timed = [&](auto&& fn, double& acc) -> bool {
+        if (!spec_prof) return fn();
+        cudaEventRecord(spe0, s.stream);
+        const bool ok = fn();
+        cudaEventRecord(spe1, s.stream);
+        cudaEventSynchronize(spe1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, spe0, spe1);
+        acc += ms;
+        return ok;
+    };
     const char* trace_env = std::getenv("VELA_TRACE_STEPS");
     const bool trace_steps = trace_env && *trace_env && std::strcmp(trace_env, "0") != 0;
     std::vector<double> step_ms;
@@ -3271,7 +3291,12 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
             stop = emit(id);
             continue;
         }
-        std::vector<int> prop = propose_lookup(hist, spec_k);
+        std::vector<int> prop;
+        auto do_prop = [&]() {
+            prop = propose_lookup(hist, spec_k);
+            return true;
+        };
+        timed(do_prop, t_prop);
         if (prop.empty() || pos + 1 + prop.size() > ctx || !snap) {
             if (!run_token(s, static_cast<int>(id), pos++)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
@@ -3286,10 +3311,13 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         draft.reserve(1 + prop.size());
         draft.push_back(static_cast<int>(id));
         draft.insert(draft.end(), prop.begin(), prop.end());
-        if (!ssm_snapshot(s, snap) || !verify_many(s, draft, pos0, arg)) {
+        auto do_snap = [&]() { return ssm_snapshot(s, snap); };
+        auto do_ver = [&]() { return verify_many(s, draft, pos0, arg); };
+        if (!timed(do_snap, t_snap) || !timed(do_ver, t_ver)) {
             std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
             return 1;
         }
+        n_ver += draft.size();
         ++spec_rounds;
         spec_prop += prop.size();
         uint32_t acc = 0;
@@ -3297,7 +3325,8 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         spec_acc += acc;
         if (acc == 0) {
             ++spec_fb;
-            if (!ssm_restore(s, snap)) {
+            auto do_res = [&]() { return ssm_restore(s, snap); };
+            if (!timed(do_res, t_res)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                 return 1;
             }
@@ -3311,13 +3340,15 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
             continue;
         }
         if (acc < prop.size()) {
-            if (!ssm_restore(s, snap)) {
+            auto do_res2 = [&]() { return ssm_restore(s, snap); };
+            if (!timed(do_res2, t_res)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                 return 1;
             }
             std::vector<int> commit(draft.begin(),
                                     draft.begin() + static_cast<std::ptrdiff_t>(acc + 1));
-            if (!advance_many(s, commit, pos0)) {
+            auto do_adv = [&]() { return advance_many(s, commit, pos0); };
+            if (!timed(do_adv, t_adv)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                 return 1;
             }
@@ -3339,6 +3370,15 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     const double ttft = t1 - t0;
     const double decode = t2 - t1;
     const double tps = gen > 1 && decode > 0.0 ? (gen - 1) * 1000.0 / decode : 0.0;
+    if (spec_prof) {
+        const double sum = t_prop + t_snap + t_ver + t_res + t_adv;
+        std::fprintf(stderr,
+                     "spec_timing propose=%.1f snapshot=%.1f verify=%.1f restore=%.1f "
+                     "advance=%.1f total=%.1f ms rounds=%zu verify_tokens=%zu\n",
+                     t_prop, t_snap, t_ver, t_res, t_adv, sum, spec_rounds, n_ver);
+        cudaEventDestroy(spe0);
+        cudaEventDestroy(spe1);
+    }
     if (spec_k) {
         std::fprintf(stderr, "spec rounds=%zu proposed=%zu accepted=%zu fallback=%zu k=%u\n",
                      spec_rounds, spec_prop, spec_acc, spec_fb, spec_k);
