@@ -304,15 +304,15 @@ __global__ void attention_merge_kernel(const float* num_all, const float* max_al
     }
 }
 
-// Prefill-внимание: 8 запросов чанка делят плитки K/V, ключи разрезаны на
+// Prefill-внимание: 16 запросов чанка делят плитки K/V, ключи разрезаны на
 // 8 полос (блок на голову и полосу). Частичный блок считает online-softmax
 // своей полосы и числитель; merge пересчитывает вклады от глобального max.
-constexpr uint32_t kTileQ = 8;
+constexpr uint32_t kTileQ = 16;
 constexpr uint32_t kTileK = 32;
 // Строка с паддингом 260 float: шаг не кратен 32 банкам, иначе 32 lane читают
 // K из одного банка (32-way conflict). 260 кратно 4, float4 остаётся выровнен.
 constexpr uint32_t kTileStride = 260;
-// qs (8*stride float) + ks (32*stride float) + ws + rmx/rsm/fac. V читается из
+// qs (16*stride float) + ks (32*stride float) + ws + rmx/rsm/fac. V читается из
 // global в регистры: shared меньше 48 КБ, блоков на SM больше.
 constexpr uint32_t kTileSharedBytes = (kTileQ * kTileStride + kTileK * kTileStride) * 4 +
                                       kTileQ * kTileK * 4 + 3 * kTileQ * 4;
@@ -349,9 +349,9 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
         fac[t] = 1.0f;
     }
     __syncthreads();
-    float acc[8];
+    float acc[16];
 #pragma unroll
-    for (uint32_t a = 0; a < 8; ++a) acc[a] = 0.0f;
+    for (uint32_t a = 0; a < kTileQ; ++a) acc[a] = 0.0f;
     const uint32_t pos_last = d_pos ? d_pos[n_q - 1] : pos0 + n_q - 1;
     const uint32_t qpos = (qi < n_q && d_pos) ? d_pos[qi] : pos0 + qi;
     const uint64_t nkeys = static_cast<uint64_t>(pos_last) + 1;
@@ -405,7 +405,7 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
         }
         __syncthreads();
 #pragma unroll
-        for (uint32_t a = 0; a < 8; ++a) acc[a] *= fac[a < n_q ? a : 0];
+        for (uint32_t a = 0; a < kTileQ; ++a) acc[a] *= fac[a < n_q ? a : 0];
         float w = 0.0f;
         if (qi < n_q) {
             w = expf(sc - rmx[qi]);
@@ -971,7 +971,8 @@ bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint1
                          const uint32_t* d_pos, uint32_t n_q, uint32_t cap, float* d_num,
                          float* d_max, float* d_sum, const float* d_gate, float* d_out) {
     if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_pos || !d_num || !d_max ||
-        !d_sum || n_q == 0 || n_q > 8 || n_head == 0 || n_kv == 0 || head == 0 || head > 256 ||
+        !d_sum || n_q == 0 || n_q > kTileQ || n_head == 0 || n_kv == 0 || head == 0 ||
+        head > 256 ||
         n_head % n_kv != 0) {
         return false;
     }
@@ -989,7 +990,7 @@ bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint1
         }
         attr_devices |= (1ull << dev);
     }
-    attention_tile_split_kernel<<<dim3(n_head, kSplits), 256, kTileSharedBytes, rt_stream()>>>(
+    attention_tile_split_kernel<<<dim3(n_head, kSplits), 512, kTileSharedBytes, rt_stream()>>>(
         d_q, d_kcache, d_vcache, n_head, n_kv, head, pos0, d_pos, n_q, cap, d_num, d_max, d_sum);
     if (cudaGetLastError() != cudaSuccess) return false;
     attention_tile_merge_kernel<<<n_head, 256, 0, rt_stream()>>>(

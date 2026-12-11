@@ -2281,22 +2281,10 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
             return false;
         }
     } else if (s.prefill_tile && s.tile_enabled && L.head % 4 == 0) {
-        // Tile принимает до 8 запросов: чанк 16 идёт двумя вызовами.
-        const uint32_t first = n < 8 ? n : 8;
         if (!attention_tile_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0, s.d_chunk_pos,
-                                 first, s.context, s.d_tile_num, s.d_tile_max, s.d_tile_sum,
+                                 n, s.context, s.d_tile_num, s.d_tile_max, s.d_tile_sum,
                                  s.d_gate8, s.d_obuf8)) {
             return false;
-        }
-        if (n > 8) {
-            const uint32_t rest = n - 8;
-            if (!attention_tile_cuda(s.d_q8 + static_cast<uint64_t>(8) * heads, kc, vc,
-                                     L.n_head, L.n_kv, L.head, pos0 + 8, s.d_chunk_pos + 8,
-                                     rest, s.context, s.d_tile_num, s.d_tile_max, s.d_tile_sum,
-                                     s.d_gate8 + static_cast<uint64_t>(8) * heads,
-                                     s.d_obuf8 + static_cast<uint64_t>(8) * heads)) {
-                return false;
-            }
         }
     } else if (!attention_batch_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0,
                                      s.d_chunk_pos, n, s.context, s.context, s.d_gate8,

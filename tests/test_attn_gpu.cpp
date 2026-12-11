@@ -306,11 +306,11 @@ int main() {
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_scores),
                          static_cast<size_t>(n_head) * ctx2 * 4) == cudaSuccess);
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_num),
-                         static_cast<size_t>(8) * 8 * n_head * head * 4) == cudaSuccess);
+                         static_cast<size_t>(8) * 16 * n_head * head * 4) == cudaSuccess);
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_max),
-                         static_cast<size_t>(8) * 8 * n_head * 4) == cudaSuccess);
+                         static_cast<size_t>(8) * 16 * n_head * 4) == cudaSuccess);
         CHECK(cudaMalloc(reinterpret_cast<void**>(&d_sum),
-                         static_cast<size_t>(8) * 8 * n_head * 4) == cudaSuccess);
+                         static_cast<size_t>(8) * 16 * n_head * 4) == cudaSuccess);
         std::vector<float> ob(q2.size()), ot(q2.size());
         for (uint32_t p : poss) {
             CHECK(attention_batch_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, p, pos_dev(p), 1,
@@ -324,6 +324,45 @@ int main() {
             const double md = max_rel(ob, ot);
             std::printf("tile parity pos=%u maxdiff %.2e\n", p, md);
             CHECK(md < 2e-5);
+        }
+        // Чанк 16: один вызов tile против 16 блоков batch, числа те же.
+        {
+            std::vector<float> q16(static_cast<size_t>(16) * n_head * head);
+            std::vector<float> g16(q16.size());
+            for (auto& e : q16) e = rnd(x, -1.0f, 1.0f);
+            for (auto& e : g16) e = rnd(x, -1.0f, 1.0f);
+            float *dq16 = nullptr, *dg16 = nullptr, *dob16 = nullptr, *dot16 = nullptr,
+                  *dsc16 = nullptr;
+            uint32_t* dpos16 = nullptr;
+            CHECK(to_dev(q16.data(), q16.size() * 4, reinterpret_cast<void**>(&dq16)));
+            CHECK(to_dev(g16.data(), g16.size() * 4, reinterpret_cast<void**>(&dg16)));
+            CHECK(cudaMalloc(reinterpret_cast<void**>(&dob16), q16.size() * 4) == cudaSuccess);
+            CHECK(cudaMalloc(reinterpret_cast<void**>(&dot16), q16.size() * 4) == cudaSuccess);
+            CHECK(cudaMalloc(reinterpret_cast<void**>(&dsc16),
+                             static_cast<size_t>(16) * n_head * ctx2 * 4) == cudaSuccess);
+            std::vector<uint32_t> pp(16);
+            std::vector<float> ob16(q16.size()), ot16(q16.size());
+            for (uint32_t p0 : {100u, 1030u}) {
+                for (uint32_t i = 0; i < 16; ++i) pp[i] = p0 + i;
+                CHECK(to_dev(pp.data(), pp.size() * 4, reinterpret_cast<void**>(&dpos16)));
+                CHECK(attention_batch_cuda(dq16, d_kc, d_vc, n_head, n_kv, head, p0, dpos16, 16,
+                                           cap2, ctx2, dg16, dob16, dsc16));
+                CHECK(attention_tile_cuda(dq16, d_kc, d_vc, n_head, n_kv, head, p0, dpos16, 16,
+                                          cap2, d_num, d_max, d_sum, dg16, dot16));
+                CHECK(cudaMemcpy(ob16.data(), dob16, ob16.size() * 4,
+                                 cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(cudaMemcpy(ot16.data(), dot16, ot16.size() * 4,
+                                 cudaMemcpyDeviceToHost) == cudaSuccess);
+                const double md16 = max_rel(ob16, ot16);
+                std::printf("tile16 parity pos0=%u maxdiff %.2e\n", p0, md16);
+                CHECK(md16 < 2e-5);
+            }
+            cudaFree(dq16);
+            cudaFree(dg16);
+            cudaFree(dob16);
+            cudaFree(dot16);
+            cudaFree(dsc16);
+            cudaFree(dpos16);
         }
         cudaFree(d_q);
         cudaFree(d_g);
