@@ -3242,6 +3242,9 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         ++gen;
         return ((eos >= 0 && static_cast<int>(tid) == eos) || gen >= p.max_new);
     };
+    uint32_t spec_cool = 0;  // после серии нулевых принятий - обычный greedy
+    uint32_t spec_bad = 0;
+    bool spec_off = false;   // низкий acceptance: дальше не тратим verify
     size_t spec_rounds = 0;
     size_t spec_prop = 0;
     size_t spec_acc = 0;
@@ -3250,7 +3253,9 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     uint8_t* snap = snap_bytes ? s.dev.alloc<uint8_t>(snap_bytes) : nullptr;
     std::vector<uint32_t> arg;
     // Профиль spec-раунда: propose/snapshot/verify/restore/advance. Только под env.
-    const bool spec_prof = spec_k != 0 && std::getenv("VELA_SPEC_PROF") != nullptr;
+    const char* prof_env = std::getenv("VELA_SPEC_PROF");
+    const bool spec_prof =
+        spec_k != 0 && prof_env && *prof_env && std::strcmp(prof_env, "0") != 0;
     cudaEvent_t spe0 = nullptr, spe1 = nullptr;
     if (spec_prof) {
         cudaEventCreate(&spe0);
@@ -3292,11 +3297,17 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
             continue;
         }
         std::vector<int> prop;
-        auto do_prop = [&]() {
-            prop = propose_lookup(hist, spec_k);
-            return true;
-        };
-        timed(do_prop, t_prop);
+        if (spec_off || spec_cool) {
+            --spec_cool;
+        } else {
+            auto do_prop = [&]() {
+                prop = propose_lookup(hist, spec_k);
+                return true;
+            };
+            timed(do_prop, t_prop);
+            // Драфт из одного токена не окупает verify: шаг и так один токен.
+            if (prop.size() < 2) prop.clear();
+        }
         if (prop.empty() || pos + 1 + prop.size() > ctx || !snap) {
             if (!run_token(s, static_cast<int>(id), pos++)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
@@ -3323,6 +3334,15 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         uint32_t acc = 0;
         while (acc < prop.size() && prop[acc] == static_cast<int>(arg[acc])) ++acc;
         spec_acc += acc;
+        if (spec_rounds >= 3 && spec_acc * 2 < spec_prop) spec_off = true;
+        if (acc == 0) {
+            if (++spec_bad >= 2) {
+                spec_cool = 8;
+                spec_bad = 0;
+            }
+        } else {
+            spec_bad = 0;
+        }
         if (acc == 0) {
             ++spec_fb;
             auto do_res = [&]() { return ssm_restore(s, snap); };
