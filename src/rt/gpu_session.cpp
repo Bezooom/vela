@@ -3431,13 +3431,56 @@ bool reset_slot_state(Session& s, uint32_t b) {
     return true;
 }
 
-// Prefill одного слота b (без prefix-cache и без pp2): общий путь начальной
-// волны и будущего допуска. Состояние слота пишется prefill-ом; очистка -
-// reset_slot_state перед допуском.
-bool prefill_slot_plain(Session& s, const std::vector<int>& pr, uint32_t b,
-                        uint32_t* pos_out, int* id_out) {
+// Prefill одного слота b с prefix-cache (не-pp2): сброс состояния до lookup,
+// restore/xproc, при miss - свой KV-лейаут для shared_kv, чанковый tail и
+// публикация чекпойнтов. Возвращает pos и id первого токена.
+bool prefill_slot(Session& s, const std::vector<int>& pr, uint32_t b,
+                  PrefixCache* cache, uint32_t ckpt_stride,
+                  uint32_t* pos_out, int* id_out) {
     if (!reset_slot_state(s, b)) return false;
     uint32_t at = 0;
+    uint32_t cache_hit = 0;
+    const double pb_t0 = now_ms();
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr;
+    if (cache) {
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        cudaEventCreate(&ev2);
+        cudaEventRecord(ev0, s.stream);
+    }
+    if (cache) {
+        PrefixCkpt* ck = cache->get(pr, &cache_hit);
+        if (cache_hit >= pr.size()) cache_hit = 0;
+        bool restored = false;
+        PrefixCkpt remote;
+        uint32_t rpos = 0;
+        const bool have_remote = cache->xproc_enabled() && cache_hit < pr.size() &&
+                                 xproc_find(*cache, s, pr, remote, &rpos, cache_hit, s.err);
+        if (have_remote && (cache_hit == 0 || rpos > cache_hit)) {
+            if (!restore_state(s, b, remote, s.err)) return false;
+            std::vector<int> pre(pr.begin(), pr.begin() + static_cast<std::ptrdiff_t>(rpos));
+            cache->put(pre, std::move(remote));
+            cache_hit = rpos;
+            restored = true;
+        } else if (ck && cache_hit > 0 && cache_hit < pr.size()) {
+            if (!cache->ensure(*ck)) {
+                s.err = "ckpt: L3 prefetch failed";
+                return false;
+            }
+            if (!restore_state(s, b, *ck, s.err)) return false;
+            restored = true;
+        } else {
+            cache_hit = 0;
+        }
+        if (restored && cache_hit > 0) at = cache_hit;
+        if (!restored && s.shared_kv) {
+            for (size_t li = 0; li < s.layers.size(); ++li) {
+                if (s.layers[li].attn && !kv_layout_own(s, li, b)) return false;
+            }
+        }
+    }
+    const uint32_t tail_tokens = static_cast<uint32_t>(pr.size() - at);
+    if (cache) cudaEventRecord(ev1, s.stream);
     while (at < pr.size()) {
         const size_t take = std::min<size_t>(kChunk, pr.size() - at);
         const bool last = at + take == pr.size();
@@ -3446,6 +3489,32 @@ bool prefill_slot_plain(Session& s, const std::vector<int>& pr, uint32_t b,
         uint32_t next = at;
         if (!prefill_chunk(s, part, at, &next, last, b)) return false;
         at = next;
+        if (cache && at > 0 && at < pr.size() &&
+            (at % ckpt_stride == 0 || at + kChunk >= pr.size())) {
+            PrefixCkpt c;
+            if (!checkpoint_state(s, b, at, c, s.err)) return false;
+            std::vector<int> pre(pr.begin(), pr.begin() + static_cast<std::ptrdiff_t>(at));
+            cache->put(pre, std::move(c));
+            if (cache->xproc_enabled() &&
+                !xproc_publish(*cache, s, b, at, pre, s.err)) {
+                std::fprintf(stderr, "velart_gpu: xproc publish: %s\n", s.err.c_str());
+            }
+        }
+    }
+    if (cache) {
+        cudaEventRecord(ev2, s.stream);
+        cudaEventSynchronize(ev2);
+        float cms = 0.0f, tms = 0.0f;
+        cudaEventElapsedTime(&cms, ev0, ev1);
+        cudaEventElapsedTime(&tms, ev1, ev2);
+        const float resume = cache_hit > 0 ? cms + tms : 0.0f;
+        std::fprintf(stderr,
+                     "b%u prefill_ms=%.1f cache_hit=%u cache_ms=%.1f tail_tokens=%u "
+                     "tail_ms=%.1f resume_ms=%.1f\n",
+                     b, now_ms() - pb_t0, cache_hit, cms, tail_tokens, tms, resume);
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+        cudaEventDestroy(ev2);
     }
     *pos_out = static_cast<uint32_t>(pr.size());
     *id_out = static_cast<int>(argmax(s.host_logits));
@@ -3676,10 +3745,10 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     std::vector<uint32_t> pos(B, 0);
     for (uint32_t b = 0; b < B; ++b) {
         const auto& pr = p.prompts[b];
-        // 1b-2a: кэш и pp2 идут старым путём; простой prefill вынесен.
-        if (!tail && !cache) {
+        // Все не-pp2 случаи (с кэшем и без) идут через prefill_slot.
+        if (!tail) {
             int first_id = 0;
-            if (!prefill_slot_plain(s, pr, b, &pos[b], &first_id)) {
+            if (!prefill_slot(s, pr, b, cache.get(), p.ckpt_stride, &pos[b], &first_id)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                 return 1;
             }
@@ -3758,31 +3827,7 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
             const size_t take = std::min<size_t>(kChunk, pr.size() - at);
             const bool last = at + take == pr.size();
             const uint32_t n = static_cast<uint32_t>(take);
-            if (!tail) {
-                std::vector<int> part(pr.begin() + static_cast<std::ptrdiff_t>(at),
-                                      pr.begin() + static_cast<std::ptrdiff_t>(at + take));
-                uint32_t next = at;
-                if (!prefill_chunk(s, part, at, &next, last, b)) {
-                    std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
-                    return 1;
-                }
-                at = next;
-                if (cache && at > 0 && at < pr.size() &&
-                    (at % p.ckpt_stride == 0 || at + kChunk >= pr.size())) {
-                    PrefixCkpt c;
-                    if (!checkpoint_state(s, b, at, c, s.err)) {
-                        std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
-                        return 1;
-                    }
-                    std::vector<int> pre(pr.begin(),
-                                         pr.begin() + static_cast<std::ptrdiff_t>(at));
-                    cache->put(pre, std::move(c));
-                    if (cache->xproc_enabled() &&
-                        !xproc_publish(*cache, s, b, at, pre, s.err)) {
-                        std::fprintf(stderr, "velart_gpu: xproc publish: %s\n", s.err.c_str());
-                    }
-                }
-            } else {
+            {
                 Session* halves[2] = {&s, &s2};
                 for (int h = 0; h < 2; ++h) {
                     Session* x = halves[h];
