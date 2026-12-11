@@ -2324,15 +2324,23 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
         return false;
     }
     if (s.kv_q) {
-        if (!attention_q_batch_cuda(s.d_q8, kvq, L.n_head, L.n_kv, L.head, L.kv_stride, pos0,
-                                    s.d_chunk_pos, n, s.context, s.context, s.d_gate8,
-                                    s.d_obuf8, s.d_scores8)) {
+        if (s.prefill_tile && s.tile_enabled && L.head % 64 == 0 && pos0 + n >= kSplitMinPos) {
+            // k8v4-плитка: те же WMMA/softmax/merge, K/V де-квантуются в half на загрузке.
+            if (!attention_tile_cuda(s.d_q8, nullptr, nullptr, kvq, L.kv_stride, L.n_head, L.n_kv,
+                                     L.head, pos0, s.d_chunk_pos, n, s.context, kTileSplits,
+                                     s.d_tile_num, s.d_tile_max, s.d_tile_sum, s.d_tile_sc,
+                                     s.d_gate8, s.d_obuf8))
+                return false;
+        } else if (!attention_q_batch_cuda(s.d_q8, kvq, L.n_head, L.n_kv, L.head, L.kv_stride,
+                                           pos0, s.d_chunk_pos, n, s.context, s.context,
+                                           s.d_gate8, s.d_obuf8, s.d_scores8)) {
             return false;
         }
     } else if (s.prefill_tile && s.tile_enabled && L.head % 4 == 0) {
-        if (!attention_tile_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0, s.d_chunk_pos,
-                                 n, s.context, kTileSplits, s.d_tile_num, s.d_tile_max,
-                                 s.d_tile_sum, s.d_tile_sc, s.d_gate8, s.d_obuf8)) {
+        if (!attention_tile_cuda(s.d_q8, kc, vc, nullptr, 0, L.n_head, L.n_kv, L.head, pos0,
+                                 s.d_chunk_pos, n, s.context, kTileSplits, s.d_tile_num,
+                                 s.d_tile_max, s.d_tile_sum, s.d_tile_sc, s.d_gate8,
+                                 s.d_obuf8)) {
             return false;
         }
     } else if (!attention_batch_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0,

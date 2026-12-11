@@ -369,8 +369,10 @@ constexpr uint32_t kTileK = 32;
 constexpr uint32_t kTileSharedMax = (kTileQ + kTileK) * 256u * 2 + kTileQ * kTileK * 2 +
                                     4u * kTileQ * kTileK * 4 + 3u * kTileQ * 4;
 
+template <bool QuantKV>
 __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
-                                            const uint16_t* vc, uint32_t n_head, uint32_t n_kv,
+                                            const uint16_t* vc, const uint8_t* qc,
+                                            uint32_t qstride, uint32_t n_head, uint32_t n_kv,
                                             uint32_t head, uint32_t pos0, const uint32_t* d_pos,
                                             uint32_t n_q, uint32_t cap, float* num_all,
                                             float* max_all, float* sum_all, float* sc_all,
@@ -417,7 +419,15 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
             const uint32_t i = e % head;
             const uint32_t kp = static_cast<uint32_t>(t0 + kk);
             if (kp <= pos_last && kp < cap && static_cast<uint64_t>(kp) < end) {
-                khs[kk * head + i] = __ushort_as_half(kc[(static_cast<uint64_t>(kp) * n_kv + kh) * head + i]);
+                if (QuantKV) {
+                    const uint8_t* ep = qc + (static_cast<uint64_t>(kp) * n_kv + kh) * qstride;
+                    const float ks = *reinterpret_cast<const float*>(ep);
+                    khs[kk * head + i] = __float2half(
+                        static_cast<float>(reinterpret_cast<const int8_t*>(ep + 8)[i]) * ks);
+                } else {
+                    khs[kk * head + i] = __ushort_as_half(
+                        kc[(static_cast<uint64_t>(kp) * n_kv + kh) * head + i]);
+                }
             } else {
                 khs[kk * head + i] = __ushort_as_half(0);
             }
@@ -505,7 +515,16 @@ __global__ void attention_tile_split_kernel(const float* q, const uint16_t* kc,
             const uint32_t i = e % head;
             const uint32_t kp = static_cast<uint32_t>(t0 + kk);
             if (kp <= pos_last && kp < cap && static_cast<uint64_t>(kp) < end) {
-                khs[kk * head + i] = __ushort_as_half(vc[(static_cast<uint64_t>(kp) * n_kv + kh) * head + i]);
+                if (QuantKV) {
+                    const uint8_t* ep = qc + (static_cast<uint64_t>(kp) * n_kv + kh) * qstride;
+                    const float vs = *reinterpret_cast<const float*>(ep + 4);
+                    const uint8_t b = ep[8 + head + (i >> 1)];
+                    const int nib = (b >> (4 * (i & 1))) & 0xF;
+                    khs[kk * head + i] = __float2half(static_cast<float>((nib ^ 8) - 8) * vs);
+                } else {
+                    khs[kk * head + i] = __ushort_as_half(
+                        vc[(static_cast<uint64_t>(kp) * n_kv + kh) * head + i]);
+                }
             } else {
                 khs[kk * head + i] = __ushort_as_half(0);
             }
@@ -1196,35 +1215,47 @@ bool attention_split_cuda(const float* d_q, const uint16_t* d_kcache, const uint
 }
 
 bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
-                         uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
-                         const uint32_t* d_pos, uint32_t n_q, uint32_t cap, uint32_t splits,
-                         float* d_num, float* d_max, float* d_sum, float* d_scores,
-                         const float* d_gate, float* d_out) {
-    if (!d_q || !d_kcache || !d_vcache || !d_gate || !d_out || !d_pos || !d_num || !d_max ||
+                         const uint8_t* d_qcache, uint32_t qstride, uint32_t n_head,
+                         uint32_t n_kv, uint32_t head, uint32_t pos0, const uint32_t* d_pos,
+                         uint32_t n_q, uint32_t cap, uint32_t splits, float* d_num, float* d_max,
+                         float* d_sum, float* d_scores, const float* d_gate, float* d_out) {
+    if (!d_q || (!d_qcache && (!d_kcache || !d_vcache)) || !d_gate || !d_out || !d_pos ||
+        !d_num || !d_max ||
         !d_sum || !d_scores || n_q == 0 || n_q > kTileQ || n_head == 0 || n_kv == 0 || head == 0 ||
         head > 256 || head % 64 != 0 || splits == 0 || splits > 32 ||
-        n_head % n_kv != 0) {
+        n_head % n_kv != 0 || (d_qcache && qstride < 8 + head + (head + 1) / 2)) {
         return false;
     }
     // Атрибут shared памяти задаётся на устройство, не на процесс: PP=2
     // выставляет его отдельно для каждой карты.
     static uint64_t attr_devices = 0;
+    static uint64_t attr_devices_q = 0;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if ((attr_devices & (1ull << dev)) == 0) {
-        if (cudaFuncSetAttribute(attention_tile_split_kernel,
+    uint64_t& mask = d_qcache ? attr_devices_q : attr_devices;
+    if ((mask & (1ull << dev)) == 0) {
+        if (cudaFuncSetAttribute(d_qcache ? attention_tile_split_kernel<true>
+                                          : attention_tile_split_kernel<false>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  kTileSharedMax) != cudaSuccess) {
             return false;
         }
-        attr_devices |= (1ull << dev);
+        mask |= (1ull << dev);
     }
     const uint32_t shared_bytes = (kTileQ + kTileK) * head * 2 + kTileQ * kTileK * 2 +
                                   4u * kTileQ * kTileK * 4 + 3u * kTileQ * 4;
     const uint32_t stripe_cap = cap / splits + 2;
-    attention_tile_split_kernel<<<dim3(n_head, splits), 512, shared_bytes, rt_stream()>>>(
-        d_q, d_kcache, d_vcache, n_head, n_kv, head, pos0, d_pos, n_q, cap, d_num, d_max, d_sum,
-        d_scores, stripe_cap);
+    if (d_qcache) {
+        attention_tile_split_kernel<true><<<dim3(n_head, splits), 512, shared_bytes,
+                                           rt_stream()>>>(
+            d_q, d_kcache, d_vcache, d_qcache, qstride, n_head, n_kv, head, pos0, d_pos, n_q, cap,
+            d_num, d_max, d_sum, d_scores, stripe_cap);
+    } else {
+        attention_tile_split_kernel<false><<<dim3(n_head, splits), 512, shared_bytes,
+                                            rt_stream()>>>(
+            d_q, d_kcache, d_vcache, nullptr, 0, n_head, n_kv, head, pos0, d_pos, n_q, cap,
+            d_num, d_max, d_sum, d_scores, stripe_cap);
+    }
     if (cudaGetLastError() != cudaSuccess) return false;
     attention_tile_merge_kernel<<<n_head, 256, 0, rt_stream()>>>(
         d_num, d_max, d_sum, n_head, head, n_q, splits, d_gate, d_out);

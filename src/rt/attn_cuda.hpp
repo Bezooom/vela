@@ -39,10 +39,10 @@ bool attention_split_cuda(const float* d_q, const uint16_t* d_kcache, const uint
 
 // Prefill: до 8 запросов чанка делят плитки K/V в shared; одна голова - блок.
 bool attention_tile_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
-                         uint32_t n_head, uint32_t n_kv, uint32_t head, uint32_t pos0,
-                         const uint32_t* d_pos, uint32_t n_q, uint32_t cap, uint32_t splits,
-                         float* d_num, float* d_max, float* d_sum, float* d_scores,
-                         const float* d_gate, float* d_out);
+                         const uint8_t* d_qcache, uint32_t qstride, uint32_t n_head,
+                         uint32_t n_kv, uint32_t head, uint32_t pos0, const uint32_t* d_pos,
+                         uint32_t n_q, uint32_t cap, uint32_t splits, float* d_num, float* d_max,
+                         float* d_sum, float* d_scores, const float* d_gate, float* d_out);
 
 // k8v4 decode со сплитами: K coalesced (warp на ключ), V nibble, merge общий.
 bool attention_split_q_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head,

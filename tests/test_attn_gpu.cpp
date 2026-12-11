@@ -319,7 +319,7 @@ int main() {
         for (uint32_t p : poss) {
             CHECK(attention_batch_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, p, pos_dev(p), 1,
                                        cap2, ctx2, d_g, d_ob, d_scores));
-            CHECK(attention_tile_cuda(d_q, d_kc, d_vc, n_head, n_kv, head, p, pos_dev(p), 1,
+            CHECK(attention_tile_cuda(d_q, d_kc, d_vc, nullptr, 0, n_head, n_kv, head, p, pos_dev(p), 1,
                                       cap2, 16, d_num, d_max, d_sum, d_sct, d_g, d_ot));
             CHECK(cudaMemcpy(ob.data(), d_ob, ob.size() * 4, cudaMemcpyDeviceToHost) ==
                   cudaSuccess);
@@ -351,7 +351,7 @@ int main() {
                 CHECK(to_dev(pp.data(), pp.size() * 4, reinterpret_cast<void**>(&dpos16)));
                 CHECK(attention_batch_cuda(dq16, d_kc, d_vc, n_head, n_kv, head, p0, dpos16, 16,
                                            cap2, ctx2, dg16, dob16, dsc16));
-                CHECK(attention_tile_cuda(dq16, d_kc, d_vc, n_head, n_kv, head, p0, dpos16, 16,
+                CHECK(attention_tile_cuda(dq16, d_kc, d_vc, nullptr, 0, n_head, n_kv, head, p0, dpos16, 16,
                                           cap2, 16, d_num, d_max, d_sum, d_sct, dg16, dot16));
                 CHECK(cudaMemcpy(ob16.data(), dob16, ob16.size() * 4,
                                  cudaMemcpyDeviceToHost) == cudaSuccess);
