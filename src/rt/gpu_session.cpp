@@ -2108,8 +2108,16 @@ bool run_attn(Session& s, Layer& L, const float* in, float* out) {
                              s.context)) {
             return false;
         }
-        if (!attention_q_cuda(s.d_qh, L.kvq, L.n_head, L.n_kv, L.head, L.kv_stride, s.d_pos,
-                              s.context, s.context, s.d_gate, s.d_obuf, s.d_scores)) {
+        const bool splitq = s.split_enabled && s.d_split_num &&
+                            (s.split_force || s.host_pos >= kSplitMinPos);
+        if (splitq) {
+            if (!attention_split_q_cuda(s.d_qh, L.kvq, L.n_head, L.n_kv, L.head, L.kv_stride,
+                                        s.d_pos, s.context, s.context, kSplitWays, s.d_scores,
+                                        s.d_split_num, s.d_split_max, s.d_split_sum, s.d_gate,
+                                        s.d_obuf))
+                return false;
+        } else if (!attention_q_cuda(s.d_qh, L.kvq, L.n_head, L.n_kv, L.head, L.kv_stride, s.d_pos,
+                                     s.context, s.context, s.d_gate, s.d_obuf, s.d_scores)) {
             return false;
         }
     } else {
@@ -2534,9 +2542,21 @@ bool batch_attn(Session& s, Layer& L, float* x, uint32_t n) {
                                    L.kvq_bytes, s.d_pos_b, s.context, n)) {
             return false;
         }
-        if (!attention_q_seq_batch_cuda(s.d_q8, L.kvq, L.n_head, L.n_kv, L.head, L.kv_stride,
-                                        L.kvq_bytes, s.d_pos_b, s.context, s.context, s.d_gate8,
-                                        s.d_obuf8, s.d_scores8, n)) {
+        if (s.split_enabled && s.d_split_num) {
+            for (uint32_t b = 0; b < n; ++b) {
+                const size_t hh = static_cast<size_t>(b) * L.n_head * L.head;
+                const uint64_t cb = static_cast<uint64_t>(b) * L.kvq_bytes;
+                if (!attention_split_q_cuda(
+                        s.d_q8 + hh, L.kvq + cb, L.n_head, L.n_kv, L.head, L.kv_stride,
+                        s.d_pos_b + b, s.context, s.context, kSplitWays,
+                        s.d_scores8 + static_cast<size_t>(b) * s.n_head_max * s.context,
+                        s.d_split_num, s.d_split_max, s.d_split_sum, s.d_gate8 + hh,
+                        s.d_obuf8 + hh))
+                    return false;
+            }
+        } else if (!attention_q_seq_batch_cuda(s.d_q8, L.kvq, L.n_head, L.n_kv, L.head,
+                                               L.kv_stride, L.kvq_bytes, s.d_pos_b, s.context,
+                                               s.context, s.d_gate8, s.d_obuf8, s.d_scores8, n)) {
             return false;
         }
     } else {
@@ -3149,7 +3169,7 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
     } else if (!capture_step_graph(s, false)) {
         std::fprintf(stderr, "velart_gpu: graph capture skipped (%s)\n", s.err.c_str());
         s.err.clear();
-    } else if (!s.kv_q && s.split_enabled && !capture_step_graph(s, true)) {
+    } else if (s.split_enabled && !capture_step_graph(s, true)) {
         std::fprintf(stderr, "velart_gpu: split graph skipped (%s)\n", s.err.c_str());
         s.err.clear();
     }

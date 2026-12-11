@@ -1031,6 +1031,151 @@ bool attention_batch_cuda(const float* d_q, const uint16_t* d_kcache, const uint
     return cudaGetLastError() == cudaSuccess;
 }
 
+// K8/V4 decode со сплитами: K читается warp-на-ключ (8 int8 на lane, uint2),
+// V - nibble по измерениям головы. Переиспользует attention_merge_kernel.
+__global__ void attention_split_q_kernel(const float* q, const uint8_t* cache, uint32_t n_head,
+                                         uint32_t n_kv, uint32_t head, uint32_t stride,
+                                         const uint32_t* d_pos, uint32_t cap, uint32_t ctx,
+                                         float* scores, float* num_all, float* max_all,
+                                         float* sum_all) {
+    const uint32_t pos = d_pos ? d_pos[0] : 0;
+    const uint32_t h = blockIdx.x;
+    const uint32_t sp = blockIdx.y;
+    const uint32_t splits = gridDim.y;
+    const uint32_t t = threadIdx.x;
+    const uint32_t group = n_head / n_kv;
+    const uint32_t kh = h / group;
+    const float* qh = q + static_cast<uint64_t>(h) * head;
+    float* sc = scores + static_cast<uint64_t>(h) * ctx;
+    __shared__ float red[256];
+    __shared__ float qr[256];
+    for (uint32_t i = t; i < head; i += blockDim.x) qr[i] = d_round_f16(qh[i]);
+    __syncthreads();
+    const uint64_t n = static_cast<uint64_t>(pos) + 1;
+    const uint32_t start = static_cast<uint32_t>(n * sp / splits);
+    const uint32_t end = static_cast<uint32_t>(n * (sp + 1) / splits);
+    const float scale = 1.0f / sqrtf(static_cast<float>(head));
+    const uint32_t warp = t >> 5;
+    const uint32_t lane = t & 31u;
+    const uint32_t nwarp = blockDim.x / 32u;
+    float lmax = -INFINITY;
+    float mx = 0.0f;
+    if (head % 8u == 0u) {
+        for (uint32_t j = start + warp; j < end; j += nwarp) {
+            const uint8_t* ep = cache + (static_cast<uint64_t>(j) * n_kv + kh) * stride;
+            const int8_t* kp = reinterpret_cast<const int8_t*>(ep + 8);
+            const float ks = *reinterpret_cast<const float*>(ep);
+            float acc = 0.0f;
+            for (uint32_t base = lane * 8u; base < head; base += 32u * 8u) {
+                const uint2 v = *reinterpret_cast<const uint2*>(kp + base);
+                const int8_t* hp = reinterpret_cast<const int8_t*>(&v);
+#pragma unroll
+                for (uint32_t m = 0; m < 8; ++m)
+                    acc += qr[base + m] * static_cast<float>(hp[m]);
+            }
+            for (int off = 16; off > 0; off >>= 1)
+                acc += __shfl_down_sync(0xffffffffu, acc, off);
+            if (lane == 0) {
+                sc[j] = acc * ks * scale;
+                lmax = fmaxf(lmax, sc[j]);
+            }
+        }
+    } else {
+        for (uint32_t j = start + t; j < end; j += blockDim.x) {
+            const uint8_t* ep = cache + (static_cast<uint64_t>(j) * n_kv + kh) * stride;
+            const int8_t* kp = reinterpret_cast<const int8_t*>(ep + 8);
+            const float ks = *reinterpret_cast<const float*>(ep);
+            float acc = 0.0f;
+            for (uint32_t i = 0; i < head; ++i) acc += qr[i] * static_cast<float>(kp[i]);
+            sc[j] = acc * ks * scale;
+            lmax = fmaxf(lmax, sc[j]);
+        }
+    }
+    if (head % 8u == 0u) {
+        if (lane == 0) red[warp] = lmax;
+        __syncthreads();
+        if (t == 0) {
+            float m = -INFINITY;
+            for (uint32_t w = 0; w < nwarp; ++w) m = fmaxf(m, red[w]);
+            red[0] = m;
+        }
+        __syncthreads();
+        mx = red[0];
+        __syncthreads();
+        float lsum = 0.0f;
+        for (uint32_t j = start + warp; j < end; j += nwarp) {
+            if (lane == 0) {
+                const float e = expf(sc[j] - mx);
+                sc[j] = e;
+                lsum += e;
+            }
+        }
+        if (lane == 0) red[warp] = lsum;
+        __syncthreads();
+        if (t == 0) {
+            float sm = 0.0f;
+            for (uint32_t w = 0; w < nwarp; ++w) sm += red[w];
+            red[0] = sm;
+        }
+        __syncthreads();
+    } else {
+        red[t] = lmax;
+        __syncthreads();
+        for (uint32_t stride2 = blockDim.x / 2; stride2 > 0; stride2 >>= 1) {
+            if (t < stride2) red[t] = fmaxf(red[t], red[t + stride2]);
+            __syncthreads();
+        }
+        mx = red[0];
+        __syncthreads();
+        float lsum = 0.0f;
+        for (uint32_t j = start + t; j < end; j += blockDim.x) {
+            sc[j] = expf(sc[j] - mx);
+            lsum += sc[j];
+        }
+        red[t] = lsum;
+        __syncthreads();
+        for (uint32_t stride2 = blockDim.x / 2; stride2 > 0; stride2 >>= 1) {
+            if (t < stride2) red[t] += red[t + stride2];
+            __syncthreads();
+        }
+    }
+    float* num = num_all + (static_cast<uint64_t>(sp) * n_head + h) * head;
+    for (uint32_t i = t; i < head; i += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t j = start; j < end; ++j) {
+            const uint8_t* ep = cache + (static_cast<uint64_t>(j) * n_kv + kh) * stride;
+            const float vs = *reinterpret_cast<const float*>(ep + 4);
+            const uint8_t b = ep[8 + head + (i >> 1)];
+            const int nib = (b >> (4 * (i & 1))) & 0xF;
+            const int val = (nib ^ 8) - 8;
+            acc += sc[j] * (static_cast<float>(val) * vs);
+        }
+        num[i] = acc;
+    }
+    if (t == 0) {
+        max_all[static_cast<uint64_t>(sp) * n_head + h] = mx;
+        sum_all[static_cast<uint64_t>(sp) * n_head + h] = red[0];
+    }
+}
+
+bool attention_split_q_cuda(const float* d_q, const uint8_t* d_cache, uint32_t n_head,
+                            uint32_t n_kv, uint32_t head, uint32_t stride, const uint32_t* d_pos,
+                            uint32_t cap, uint32_t ctx, uint32_t splits, float* d_scores,
+                            float* d_num, float* d_max, float* d_sum, const float* d_gate,
+                            float* d_out) {
+    if (!d_q || !d_cache || !d_gate || !d_out || !d_scores || !d_num || !d_max || !d_sum ||
+        !d_pos || splits == 0 || n_head == 0 || n_kv == 0 || head == 0 || n_head % n_kv != 0 ||
+        head > 256 || ctx == 0 || stride < 8 + head + (head + 1) / 2) {
+        return false;
+    }
+    attention_split_q_kernel<<<dim3(n_head, splits), 256, 0, rt_stream()>>>(
+        d_q, d_cache, n_head, n_kv, head, stride, d_pos, cap, ctx, d_scores, d_num, d_max, d_sum);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    attention_merge_kernel<<<n_head, 256, 0, rt_stream()>>>(d_num, d_max, d_sum, n_head, head,
+                                                            splits, d_gate, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool attention_split_cuda(const float* d_q, const uint16_t* d_kcache, const uint16_t* d_vcache,
                           uint32_t n_head, uint32_t n_kv, uint32_t head, const uint32_t* d_pos,
                           uint32_t cap, uint32_t ctx, uint32_t splits, float* d_scores,
