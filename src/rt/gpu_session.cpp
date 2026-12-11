@@ -3690,6 +3690,13 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
             std::fprintf(out, "b%u token %d \"%s\"\n", b, ids[b], text.c_str());
             continue;
         }
+        // Чистое состояние слота строго до lookup/restore: при cache-miss
+        // новый агент не должен унаследовать GDN/conv прошлого. pp2 идёт
+        // старым путём до появления поддержки очереди.
+        if (!tail && !reset_slot_state(s, b)) {
+            std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+            return 1;
+        }
         uint32_t at = 0;
         uint32_t cache_hit = 0;
         const double pb_t0 = now_ms();
