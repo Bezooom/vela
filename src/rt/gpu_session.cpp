@@ -1872,6 +1872,7 @@ uint64_t xproc_geom(const Session& s) {
         h ^= v;
         h *= 1099511628211ull;
     };
+    mix(2);  // версия формата xproc-кэша: старые артефакты не подмешиваются
     mix(s.hidden);
     mix(s.kv_q ? 1 : 0);
     mix(s.layers.size());
@@ -1991,7 +1992,7 @@ bool xproc_publish(PrefixCache& cache, Session& s, uint32_t b, uint32_t pos,
 }
 
 bool xproc_find(PrefixCache& cache, Session& s, const std::vector<int>& prompt, PrefixCkpt& out,
-                uint32_t* matched, std::string& err) {
+                uint32_t* matched, uint32_t min_pos, std::string& err) {
     if (!cache.xproc_enabled()) return false;
     const std::string root = xproc_root(cache);
     const uint64_t geom = xproc_geom(s);
@@ -2004,7 +2005,8 @@ bool xproc_find(PrefixCache& cache, Session& s, const std::vector<int>& prompt, 
             XMeta m{};
             std::vector<int> toks;
             if (!xproc_read_meta(dir, &m, &toks)) continue;
-            if (m.geom != geom || m.pos == 0 || m.pos > prompt.size() || m.pos > s.context ||
+            if (m.geom != geom || m.pos == 0 || m.pos >= prompt.size() || m.pos <= min_pos ||
+                m.pos > s.context ||
                 static_cast<uint32_t>(m.hidden) != s.hidden ||
                 (m.kv_q != 0) != s.kv_q ||
                 m.layers != s.layers.size() || toks.size() != m.pos ||
@@ -3571,13 +3573,17 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
         }
         if (cache) {
             PrefixCkpt* ck = cache->get(pr, &cache_hit);
+            // Промпт, равный длине чекпойнта, нельзя восстанавливать целиком: без
+            // прогона последнего токена host_logits остаются от предыдущей
+            // последовательности. Полный hit отбрасываем, хвост идёт холодным.
+            if (cache_hit >= pr.size()) cache_hit = 0;
             bool restored = false;
             // Межпроцессный кэш может знать более длинный префикс, чем локальный:
             // выбираем самое длинное совпадение, при равенстве - локальное (дешевле).
             PrefixCkpt remote;
             uint32_t rpos = 0;
             const bool have_remote = cache->xproc_enabled() && cache_hit < pr.size() &&
-                                     xproc_find(*cache, s, pr, remote, &rpos, s.err);
+                                     xproc_find(*cache, s, pr, remote, &rpos, cache_hit, s.err);
             if (have_remote && (cache_hit == 0 || rpos > cache_hit)) {
                 if (!restore_state(s, b, remote, s.err)) {
                     std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());

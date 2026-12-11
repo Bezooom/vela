@@ -182,4 +182,37 @@ if ! diff -q "$TMP/xr.tok" "$TMP/xc.tok" > /dev/null; then
     diff "$TMP/xr.tok" "$TMP/xc.tok" | head
     exit 1
 fi
+# Регрессия: промпт ровно по границе чекпойнта. Холодный прогон длинного
+# промпта публикует чекпойнт на 128; затем короткий промпт ровно в 128 токенов
+# не должен восстановиться целиком (иначе host_logits остались бы от прошлой
+# последовательности). Токены обязаны совпасть с холодным прогоном.
+BS="$(seq 400 463 | paste -sd,)"
+BS2="$(seq 500 563 | paste -sd,)"
+BC="$TMP/boundary"
+if ! VELA_XPROC=0 VELA_CACHE_DIR="$BC" "$BIN" batch "$MODEL" \
+        --prompts "$PREFIX,$BS|$PREFIX,$BS2" --max-new 4 --ctx 512 --prefix-cache --ckpt-stride 128 \
+        > /dev/null 2>&1; then
+    echo "FAIL: boundary warm run failed"
+    exit 1
+fi
+if ! VELA_XPROC=0 VELA_CACHE_DIR="$BC" "$BIN" batch "$MODEL" --prompts "$PREFIX|$PREFIX" \
+        --max-new 4 --ctx 512 --prefix-cache --ckpt-stride 128 \
+        > "$TMP/bd.out" 2> "$TMP/bd.err"; then
+    echo "FAIL: boundary probe run failed"
+    tail -3 "$TMP/bd.err"
+    exit 1
+fi
+if ! VELA_XPROC=0 VELA_CACHE_DIR="$TMP/bd-cold" "$BIN" batch "$MODEL" --prompts "$PREFIX|$PREFIX" \
+        --max-new 4 --ctx 512 > "$TMP/bd-cold.out" 2> /dev/null; then
+    echo "FAIL: boundary cold run failed"
+    exit 1
+fi
+awk '{print $1, $3}' "$TMP/bd.out" | sort > "$TMP/bd.tok"
+awk '{print $1, $3}' "$TMP/bd-cold.out" | sort > "$TMP/bd-cold.tok"
+if ! diff -q "$TMP/bd.tok" "$TMP/bd-cold.tok" > /dev/null; then
+    echo "FAIL: prompt at checkpoint boundary differs from cold prefill (stale logits)"
+    diff "$TMP/bd.tok" "$TMP/bd-cold.tok" | head
+    exit 1
+fi
+echo "OK: boundary-length prompt matches cold prefill"
 echo "OK: cross-process cache published and reused by a new process, tokens match cold prefill"
