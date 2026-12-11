@@ -2544,9 +2544,24 @@ bool batch_attn(Session& s, Layer& L, float* x, uint32_t n) {
                                  s.d_pos_b, s.context, n)) {
             return false;
         }
-        if (!attention_seq_batch_cuda(s.d_q8, L.kc, L.vc, L.n_head, L.n_kv, L.head, L.kv_elems,
-                                      s.d_pos_b, s.context, s.context, s.d_gate8, s.d_obuf8,
-                                      s.d_scores8, n)) {
+        if (s.split_enabled && s.d_split_num) {
+            // В пакете граф захватывается один раз, host_pos на replay не меняется:
+            // выбираем coalesced split-K по доступности буферов, иначе длинный
+            // контекст replay пойдёт через несплитовое ядро.
+            for (uint32_t b = 0; b < n; ++b) {
+                const size_t hh = static_cast<size_t>(b) * L.n_head * L.head;
+                if (!attention_split_cuda(
+                        s.d_q8 + hh, L.kc + static_cast<uint64_t>(b) * L.kv_elems,
+                        L.vc + static_cast<uint64_t>(b) * L.kv_elems, L.n_head, L.n_kv, L.head,
+                        s.d_pos_b + b, s.context, s.context, kSplitWays,
+                        s.d_scores8 + static_cast<size_t>(b) * s.n_head_max * s.context,
+                        s.d_split_num, s.d_split_max, s.d_split_sum, s.d_gate8 + hh,
+                        s.d_obuf8 + hh))
+                    return false;
+            }
+        } else if (!attention_seq_batch_cuda(s.d_q8, L.kc, L.vc, L.n_head, L.n_kv, L.head,
+                                             L.kv_elems, s.d_pos_b, s.context, s.context,
+                                             s.d_gate8, s.d_obuf8, s.d_scores8, n)) {
             return false;
         }
     }
