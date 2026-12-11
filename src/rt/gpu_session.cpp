@@ -3298,7 +3298,7 @@ int gpu_generate(const char* path, const GpuGenerateParams& p, std::FILE* out) {
         }
         std::vector<int> prop;
         if (spec_off || spec_cool) {
-            --spec_cool;
+            if (spec_cool) --spec_cool;
         } else {
             auto do_prop = [&]() {
                 prop = propose_lookup(hist, spec_k);
