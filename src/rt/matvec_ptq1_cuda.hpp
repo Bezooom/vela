@@ -37,6 +37,13 @@ bool matvec_ptq1_gemm8_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint3
                                    const int8_t* d_aq, const float* d_ad, float* d_out,
                                    float* d_partial, uint32_t splits);
 
+// 16 токенов за одно чтение весов (две группы по 8 в одном проходе, sub=0..3).
+bool matvec_ptq1_gemm16_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                             const int8_t* d_aq, const float* d_ad, float* d_out);
+// Split-K по столбцам для n=16: частичные [splits][16][rows] + редукция.
+bool matvec_ptq1_gemm16_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                    const int8_t* d_aq, const float* d_ad, float* d_out,
+                                    float* d_partial, uint32_t splits);
 // Q8_0-квантование активации на GPU: d_q – cols байт, d_scale – cols/32 float.
 bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols);
 

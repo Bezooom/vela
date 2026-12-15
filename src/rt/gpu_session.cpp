@@ -2363,6 +2363,14 @@ bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, floa
         const int8_t* aq = s.d_aq8 + static_cast<size_t>(off) * cols;
         const float* ad = s.d_ad8 + static_cast<size_t>(off) * (cols / 32);
         float* o = out + static_cast<size_t>(off) * rows;
+        if (sub_n == 16 && cols % 512 == 0 && rows % 32 == 0) {
+            bool ok = false;
+            if (splits > 1)
+                ok = matvec_ptq1_gemm16_splitk_cuda(w, cols, rows, aq, ad, o, s.d_gpk, splits);
+            else
+                ok = matvec_ptq1_gemm16_cuda(w, cols, rows, aq, ad, o);
+            if (ok) continue;
+        }
         if (!aux_fork(s)) return false;
         bool a = false;
         if (splits > 1)
