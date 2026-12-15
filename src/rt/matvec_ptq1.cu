@@ -538,9 +538,6 @@ __global__ __launch_bounds__(256, 3) void matvec_ptq1_gemm16_row2_kernel(
     __shared__ float sad[4][N][5];
     float acc[2][4] = {};
     const uint32_t groups = nblk / 4u;
-    const uint32_t shfl_base = (tid & 31u) & ~15u;
-    const uint32_t src0 = shfl_base + lane;
-    const uint32_t src1 = shfl_base + 4u + lane;
     for (uint32_t k = 0; k < groups; ++k) {
         const uint32_t pbase = k * 4u;
         for (uint32_t u = tid; u < 4u * N * (kPtq1Group / 4u); u += blockDim.x) {
@@ -575,11 +572,10 @@ __global__ __launch_bounds__(256, 3) void matvec_ptq1_gemm16_row2_kernel(
             for (uint32_t i = 0; i < 4; ++i) {
                 const uint32_t o = 16 * n + 4 * i;
                 const uint32_t g = o >> 5;
-                uint32_t xo = 0;
-                if (sub < 2u)
-                    xo = trit_word(__ldg(&((sub & 1u) ? w1 : w0)[i]), n);
-                const uint32_t x0 = __shfl_sync(mask, xo, src0);
-                const uint32_t x1 = __shfl_sync(mask, xo, src1);
+                const uint32_t xo = trit_word(__ldg(&((sub & 1u) ? w1 : w0)[i]), n);
+                const uint32_t xm = __shfl_xor_sync(mask, xo, 4);
+                const uint32_t x0 = (sub & 1u) ? xm : xo;
+                const uint32_t x1 = (sub & 1u) ? xo : xm;
 #pragma unroll
                 for (uint32_t u = 0; u < 4; ++u) {
                     const int32_t av =
@@ -595,11 +591,10 @@ __global__ __launch_bounds__(256, 3) void matvec_ptq1_gemm16_row2_kernel(
             for (uint32_t i = 0; i < 2; ++i) {
                 const uint32_t o = 80 + 8 * n + 4 * i;
                 const uint32_t g = o >> 5;
-                uint32_t xo = 0;
-                if (sub < 2u)
-                    xo = trit_word(__ldg(&((sub & 1u) ? w1 : w0)[4 + i]), n);
-                const uint32_t x0 = __shfl_sync(mask, xo, src0);
-                const uint32_t x1 = __shfl_sync(mask, xo, src1);
+                const uint32_t xo = trit_word(__ldg(&((sub & 1u) ? w1 : w0)[4 + i]), n);
+                const uint32_t xm = __shfl_xor_sync(mask, xo, 4);
+                const uint32_t x0 = (sub & 1u) ? xm : xo;
+                const uint32_t x1 = (sub & 1u) ? xo : xm;
 #pragma unroll
                 for (uint32_t u = 0; u < 4; ++u) {
                     const int32_t av =
@@ -610,19 +605,21 @@ __global__ __launch_bounds__(256, 3) void matvec_ptq1_gemm16_row2_kernel(
             }
         }
         {
-            uint32_t w6 = 0;
-            if (sub < 2u) w6 = __ldg(&((sub & 1u) ? w1 : w0)[6]);
+            const uint32_t w6 = __ldg(&((sub & 1u) ? w1 : w0)[6]);
             const uint32_t qh0 = w6 & 0xFF, qh1 = (w6 >> 8) & 0xFF;
             const uint32_t a0 = pack4(trit(qh0, 0), trit(qh1, 0), trit(qh0, 1), trit(qh1, 1));
             const uint32_t a1 = pack4(trit(qh0, 2), trit(qh1, 2), trit(qh0, 3), trit(qh1, 3));
             const uint16_t hb = static_cast<uint16_t>(w6 >> 16);
             const float ds = __half2float(*reinterpret_cast<const __half*>(&hb));
-            const uint32_t x00 = __shfl_sync(mask, a0, src0);
-            const uint32_t x01 = __shfl_sync(mask, a1, src0);
-            const uint32_t x10 = __shfl_sync(mask, a0, src1);
-            const uint32_t x11 = __shfl_sync(mask, a1, src1);
-            const float d0 = __shfl_sync(mask, ds, src0);
-            const float d1 = __shfl_sync(mask, ds, src1);
+            const uint32_t m0 = __shfl_xor_sync(mask, a0, 4);
+            const uint32_t m1 = __shfl_xor_sync(mask, a1, 4);
+            const float dm = __shfl_xor_sync(mask, ds, 4);
+            const uint32_t x00 = (sub & 1u) ? m0 : a0;
+            const uint32_t x01 = (sub & 1u) ? m1 : a1;
+            const uint32_t x10 = (sub & 1u) ? a0 : m0;
+            const uint32_t x11 = (sub & 1u) ? a1 : m1;
+            const float d0 = (sub & 1u) ? dm : ds;
+            const float d1 = (sub & 1u) ? ds : dm;
             const uint32_t g = 120u >> 5;
 #pragma unroll
             for (uint32_t u = 0; u < 4; ++u) {
