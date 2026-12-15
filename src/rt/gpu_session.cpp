@@ -159,6 +159,9 @@ struct KvVmm {
 };
 
 struct Session {
+    int prof_cat = 0;
+    std::vector<cudaEvent_t> prof_ev;
+    std::vector<int> prof_ev_cat;
     uint32_t active_mask = ~0u;
     ~Session() {
         cudaSetDevice(device);  // PP=2: два сеанса на разных картах, освобождать на своей
@@ -2205,8 +2208,44 @@ uint32_t gemm_split_count(uint32_t cols, uint32_t rows) {
     return best;
 }
 
+enum { PROF_MISC = 0, PROF_GEMM = 1, PROF_SSM = 2, PROF_ATTN = 3 };
+static bool prof_on() {
+    static const bool on = []() { const char* v = std::getenv("VELA_PREFILL_PROF"); return v && *v && *v != '0'; }();
+    return on;
+}
+struct ProfScope {
+    Session* s = nullptr; int prev = 0; bool on = false;
+    ProfScope(Session& s_, int cat) {
+        if (!prof_on()) return;
+        s = &s_; on = true; prev = s->prof_cat;
+        cudaEvent_t e = nullptr; cudaEventCreate(&e); cudaEventRecord(e, s->stream);
+        s->prof_ev.push_back(e); s->prof_ev_cat.push_back(cat); s->prof_cat = cat;
+    }
+    ~ProfScope() {
+        if (!on) return;
+        s->prof_cat = prev;
+        cudaEvent_t e = nullptr; cudaEventCreate(&e); cudaEventRecord(e, s->stream);
+        s->prof_ev.push_back(e); s->prof_ev_cat.push_back(prev);
+    }
+};
+static void prof_report(Session& s) {
+    if (!prof_on() || s.prof_ev.empty()) return;
+    cudaEvent_t last = nullptr; cudaEventCreate(&last); cudaEventRecord(last, s.stream);
+    cudaStreamSynchronize(s.stream);
+    double acc[4] = {0, 0, 0, 0};
+    for (size_t i = 0; i + 1 < s.prof_ev.size(); ++i) {
+        float ms = 0.0f; cudaEventElapsedTime(&ms, s.prof_ev[i], s.prof_ev[i + 1]);
+        acc[s.prof_ev_cat[i]] += ms;
+    }
+    float total = 0.0f; cudaEventElapsedTime(&total, s.prof_ev.front(), last);
+    std::fprintf(stderr, "prefill_prof gemm_ms=%.1f ssm_ms=%.1f attn_ms=%.1f head_misc_ms=%.1f total_ms=%.1f sum_ms=%.1f\n",
+                 acc[PROF_GEMM], acc[PROF_SSM], acc[PROF_ATTN], acc[PROF_MISC], total, acc[0]+acc[1]+acc[2]+acc[3]);
+    for (cudaEvent_t e : s.prof_ev) cudaEventDestroy(e);
+    cudaEventDestroy(last); s.prof_ev.clear(); s.prof_ev_cat.clear(); s.prof_cat = PROF_MISC;
+}
 bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
                 uint32_t n) {
+    ProfScope prof_scope(s, PROF_GEMM);
     // Split-K только в полном 16-токенном prefill-чанке: в верификации
     // спекулятивного декода порядок сумм должен совпадать с greedy-шагом.
     const uint32_t splits = n == 16 ? gemm_split_count(cols, rows) : 1;
@@ -2256,6 +2295,7 @@ bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
 
 bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0,
                uint32_t b) {
+    ProfScope prof_scope(s, PROF_SSM);
     (void)pos0;  // позиции токенов чанка лежат в s.d_chunk_pos
     float* state = state_of(L, b);
     float* hist = hist_of(L, b);
@@ -2297,6 +2337,7 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
 
 bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, uint32_t pos0,
                uint32_t b) {
+    ProfScope prof_scope(s, PROF_ATTN);
     const uint32_t heads = L.n_head * L.head;
     uint16_t* kc = kc_of(L, b);
     uint16_t* vc = vc_of(L, b);
@@ -2393,8 +2434,19 @@ bool chunk_stack(Session& s, uint32_t n, uint32_t pos0, uint32_t b, float** hidd
     return true;
 }
 
+static bool prefill_chunk_body(Session&, const std::vector<int>&, uint32_t, uint32_t*, bool, uint32_t);
 bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint32_t* pos_after,
                    bool want_logits, uint32_t b) {
+    {
+        ProfScope root(s, PROF_MISC);
+        if (!prefill_chunk_body(s, toks, pos0, pos_after, want_logits, b)) return false;
+    }
+    if (want_logits) prof_report(s);
+    return true;
+}
+
+static bool prefill_chunk_body(Session& s, const std::vector<int>& toks, uint32_t pos0,
+                              uint32_t* pos_after, bool want_logits, uint32_t b) {
     const uint32_t n = static_cast<uint32_t>(toks.size());
     if (n == 0 || n > kChunk) {
         s.err = "bad chunk size";
