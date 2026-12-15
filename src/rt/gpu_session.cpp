@@ -2213,6 +2213,21 @@ uint32_t gemm_split_count(uint32_t cols, uint32_t rows) {
     return best;
 }
 
+// Суммарный размер device-буферов, линейно зависящих от kChunk.
+static double chunk_buf_bytes(const Session& s) {
+    const double k = kChunk;
+    const double per_k =
+        static_cast<double>(kTileSplits) * s.n_head_max *
+            (1032.0 + (static_cast<double>(s.context) / kTileSplits + 2.0) * 4.0) +
+        4.0 * s.hidden * 4.0 + 4.0 + 3.0 * s.act_pad * 4.0 + 2.0 * s.max_ffn * 4.0 +
+        2.0 * s.max_hv * 4.0 + static_cast<double>(s.act_pad) +
+        static_cast<double>(s.act_pad / 32) * 4.0 + 2.0 * s.max_heads * 4.0 +
+        static_cast<double>(std::max(s.max_heads, s.act_pad)) * 4.0 +
+        static_cast<double>(s.n_head_max) * s.context * 4.0 + 12.0 +
+        static_cast<double>(s.vocab) * 4.0;
+    return k * per_k;
+}
+
 enum { PROF_MISC = 0, PROF_GEMM = 1, PROF_SSM = 2, PROF_ATTN = 3 };
 
 static bool prof_on() {
@@ -2307,12 +2322,15 @@ static void prof_report(Session& s) {
     if (s.prof_failed) {
         std::fprintf(stderr, "prefill_prof failed\n");
     } else {
+        const double mib = chunk_buf_bytes(s) / (1024.0 * 1024.0);
         std::fprintf(stderr,
                      "prefill_prof gemm_ms=%.1f ssm_ms=%.1f attn_ms=%.1f head_misc_ms=%.1f "
-                     "total_ms=%.1f sum_ms=%.1f\n",
+                     "total_ms=%.1f sum_ms=%.1f chunk_buf_mib=%.1f chunk32_mib=%.1f "
+                     "chunk64_mib=%.1f\n",
                      s.prof_acc[PROF_GEMM], s.prof_acc[PROF_SSM], s.prof_acc[PROF_ATTN],
                      s.prof_acc[PROF_MISC], s.prof_total,
-                     s.prof_acc[0] + s.prof_acc[1] + s.prof_acc[2] + s.prof_acc[3]);
+                     s.prof_acc[0] + s.prof_acc[1] + s.prof_acc[2] + s.prof_acc[3], mib,
+                     mib * 32.0 / kChunk, mib * 64.0 / kChunk);
     }
     for (cudaEvent_t e : s.prof_pool)
         if (e) cudaEventDestroy(e);
