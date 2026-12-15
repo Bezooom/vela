@@ -39,7 +39,8 @@ namespace vela::rt {
 namespace {
 
 // Срез 2b: чанк prefill. Размер выбран по регистрам аккумуляторов GEMM-ядра (8 токенов).
-constexpr uint32_t kChunk = 16;
+constexpr uint32_t kChunk = 32;
+constexpr uint32_t kTileWidth = 16;
 // Срез 7: split-K decode. До порога одноблочное ядро дешевле; дальше полосы.
 constexpr uint32_t kSplitWays = 64;
 // Prefill tile: 16 полос быстрее 8 на длинном контексте (3,35 против 3,93 мс).
@@ -899,10 +900,10 @@ bool alloc_state(Session& s, uint32_t ctx) {
     s.d_split_max = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max);
     s.d_split_sum = s.dev.alloc<float>(static_cast<size_t>(kSplitWays) * s.n_head_max);
     s.d_tile_num = s.dev.alloc<float>(
-        static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max * 256);
-    s.d_tile_max = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max);
-    s.d_tile_sum = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max);
-    s.d_tile_sc = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kChunk * s.n_head_max *
+        static_cast<size_t>(kTileSplits) * kTileWidth * s.n_head_max * 256);
+    s.d_tile_max = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kTileWidth * s.n_head_max);
+    s.d_tile_sum = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kTileWidth * s.n_head_max);
+    s.d_tile_sc = s.dev.alloc<float>(static_cast<size_t>(kTileSplits) * kTileWidth * s.n_head_max *
                                      (ctx / kTileSplits + 2));
     if (!s.d_split_num || !s.d_split_max || !s.d_split_sum) {
         // Split - ускоряющий путь, не условие корректности; без буферов идём старым ядром.
@@ -2213,20 +2214,20 @@ uint32_t gemm_split_count(uint32_t cols, uint32_t rows) {
     return best;
 }
 
-// Суммарный размер device-буферов, линейно зависящих от kChunk.
-static double chunk_buf_bytes(const Session& s) {
-    const double k = kChunk;
+// Суммарный размер device-буферов, зависящих от kChunk (tile-буферы постоянны по kTileWidth).
+static double chunk_buf_bytes_at(const Session& s, uint32_t kch) {
+    const double tile = static_cast<double>(kTileSplits) * s.n_head_max *
+                        (1032.0 + (static_cast<double>(s.context) / kTileSplits + 2.0) * 4.0);
     const double per_k =
-        static_cast<double>(kTileSplits) * s.n_head_max *
-            (1032.0 + (static_cast<double>(s.context) / kTileSplits + 2.0) * 4.0) +
         4.0 * s.hidden * 4.0 + 4.0 + 3.0 * s.act_pad * 4.0 + 2.0 * s.max_ffn * 4.0 +
         2.0 * s.max_hv * 4.0 + static_cast<double>(s.act_pad) +
         static_cast<double>(s.act_pad / 32) * 4.0 + 2.0 * s.max_heads * 4.0 +
         static_cast<double>(std::max(s.max_heads, s.act_pad)) * 4.0 +
         static_cast<double>(s.n_head_max) * s.context * 4.0 + 12.0 +
         static_cast<double>(s.vocab) * 4.0;
-    return k * per_k;
+    return tile + static_cast<double>(kch) * per_k;
 }
+static double chunk_buf_bytes(const Session& s) { return chunk_buf_bytes_at(s, kChunk); }
 
 enum { PROF_MISC = 0, PROF_GEMM = 1, PROF_SSM = 2, PROF_ATTN = 3 };
 
@@ -2330,7 +2331,8 @@ static void prof_report(Session& s) {
                      s.prof_acc[PROF_GEMM], s.prof_acc[PROF_SSM], s.prof_acc[PROF_ATTN],
                      s.prof_acc[PROF_MISC], s.prof_total,
                      s.prof_acc[0] + s.prof_acc[1] + s.prof_acc[2] + s.prof_acc[3], mib,
-                     mib * 32.0 / kChunk, mib * 64.0 / kChunk);
+                     chunk_buf_bytes_at(s, 32) / (1024.0 * 1024.0),
+                     chunk_buf_bytes_at(s, 64) / (1024.0 * 1024.0));
     }
     for (cudaEvent_t e : s.prof_pool)
         if (e) cudaEventDestroy(e);
@@ -2346,35 +2348,43 @@ static void prof_report(Session& s) {
 bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
                 uint32_t n) {
     ProfScope prof_scope(s, PROF_GEMM);
-    // Split-K только в полном 16-токенном prefill-чанке: в верификации
-    // спекулятивного декода порядок сумм должен совпадать с greedy-шагом.
-    const uint32_t splits = n == 16 ? gemm_split_count(cols, rows) : 1;
+    // Блоки по 16 строк: бит-в-бит тот же путь, что при kChunk=16 (split-K только
+    // на полном 16-строчном блоке). При n<=8 - один вызов на 8 строк.
     if (n <= 8) {
+        const uint32_t splits = 1;
         if (splits > 1 &&
             matvec_ptq1_gemm8_splitk_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, s.d_gpk, splits))
             return true;
         return matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, 8);
     }
-    if (!aux_fork(s)) return false;
-    bool a = false;
-    if (splits > 1)
-        a = matvec_ptq1_gemm8_splitk_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, s.d_gpk, splits);
-    if (!a) a = matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out, 8);
-    rt_set_stream(s.aux);
-    float* pk2 = s.d_gpk + 16ull * 8ull * s.act_pad;
-    bool b = false;
-    if (splits > 1)
-        b = matvec_ptq1_gemm8_splitk_cuda(
-            w, cols, rows, s.d_aq8 + static_cast<size_t>(8) * cols,
-            s.d_ad8 + static_cast<size_t>(8) * (cols / 32), out + static_cast<size_t>(8) * rows, pk2,
-            splits);
-    if (!b)
-        b = matvec_ptq1_gemm_cuda(w, cols, rows, s.d_aq8 + static_cast<size_t>(8) * cols,
-                                  s.d_ad8 + static_cast<size_t>(8) * (cols / 32),
-                                  out + static_cast<size_t>(8) * rows, 8);
-    rt_set_stream(s.stream);
-    if (!a || !b) return false;
-    return aux_join(s);
+    for (uint32_t off = 0; off < n; off += 16) {
+        const uint32_t sub_n = std::min(16u, n - off);
+        const uint32_t splits = sub_n == 16 ? gemm_split_count(cols, rows) : 1;
+        const int8_t* aq = s.d_aq8 + static_cast<size_t>(off) * cols;
+        const float* ad = s.d_ad8 + static_cast<size_t>(off) * (cols / 32);
+        float* o = out + static_cast<size_t>(off) * rows;
+        if (!aux_fork(s)) return false;
+        bool a = false;
+        if (splits > 1)
+            a = matvec_ptq1_gemm8_splitk_cuda(w, cols, rows, aq, ad, o, s.d_gpk, splits);
+        if (!a) a = matvec_ptq1_gemm_cuda(w, cols, rows, aq, ad, o, 8);
+        rt_set_stream(s.aux);
+        float* pk2 = s.d_gpk + 16ull * 8ull * s.act_pad;
+        bool b = false;
+        if (splits > 1)
+            b = matvec_ptq1_gemm8_splitk_cuda(
+                w, cols, rows, aq + static_cast<size_t>(8) * cols,
+                ad + static_cast<size_t>(8) * (cols / 32), o + static_cast<size_t>(8) * rows, pk2,
+                splits);
+        if (!b)
+            b = matvec_ptq1_gemm_cuda(w, cols, rows, aq + static_cast<size_t>(8) * cols,
+                                      ad + static_cast<size_t>(8) * (cols / 32),
+                                      o + static_cast<size_t>(8) * rows, 8);
+        rt_set_stream(s.stream);
+        if (!a || !b) return false;
+        if (!aux_join(s)) return false;
+    }
+    return true;
 }
 
 bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
@@ -2467,30 +2477,38 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
                                     s.context, n, s.active_mask)) {
         return false;
     }
-    if (s.kv_q) {
-        if (s.prefill_tile && s.tile_enabled && L.head % 64 == 0 && pos0 + n >= kSplitMinPos) {
-            // k8v4-плитка: те же WMMA/softmax/merge, K/V де-квантуются в half на загрузке.
-            if (!attention_tile_cuda(s.d_q8, nullptr, nullptr, kvq, L.kv_stride, L.n_head, L.n_kv,
-                                     L.head, pos0, s.d_chunk_pos, n, s.context, kTileSplits,
-                                     s.d_tile_num, s.d_tile_max, s.d_tile_sum, s.d_tile_sc,
-                                     s.d_gate8, s.d_obuf8))
+    // Подтайлы по kTileWidth=16: attention-ядра и shared остаются kTileQ=16.
+    for (uint32_t q0 = 0; q0 < n; q0 += kTileWidth) {
+        const uint32_t len = std::min(kTileWidth, n - q0);
+        const float* q_sub = s.d_q8 + static_cast<size_t>(q0) * heads;
+        const float* gate_sub = s.d_gate8 + static_cast<size_t>(q0) * heads;
+        float* out_sub = s.d_obuf8 + static_cast<size_t>(q0) * heads;
+        float* sc_sub = s.d_scores8 + static_cast<size_t>(q0) * L.n_head * s.context;
+        const uint32_t* pos_sub = s.d_chunk_pos + q0;
+        const uint32_t p0 = pos0 + q0;
+        if (s.kv_q) {
+            if (s.prefill_tile && s.tile_enabled && L.head % 64 == 0 && p0 + len >= kSplitMinPos) {
+                if (!attention_tile_cuda(q_sub, nullptr, nullptr, kvq, L.kv_stride, L.n_head, L.n_kv,
+                                         L.head, p0, pos_sub, len, s.context, kTileSplits,
+                                         s.d_tile_num, s.d_tile_max, s.d_tile_sum, s.d_tile_sc,
+                                         gate_sub, out_sub))
+                    return false;
+            } else if (!attention_q_batch_cuda(q_sub, kvq, L.n_head, L.n_kv, L.head, L.kv_stride,
+                                               p0, pos_sub, len, s.context, s.context,
+                                               gate_sub, out_sub, sc_sub)) {
                 return false;
-        } else if (!attention_q_batch_cuda(s.d_q8, kvq, L.n_head, L.n_kv, L.head, L.kv_stride,
-                                           pos0, s.d_chunk_pos, n, s.context, s.context,
-                                           s.d_gate8, s.d_obuf8, s.d_scores8)) {
+            }
+        } else if (s.prefill_tile && s.tile_enabled && L.head % 4 == 0) {
+            if (!attention_tile_cuda(q_sub, kc, vc, nullptr, 0, L.n_head, L.n_kv, L.head, p0,
+                                     pos_sub, len, s.context, kTileSplits, s.d_tile_num,
+                                     s.d_tile_max, s.d_tile_sum, s.d_tile_sc, gate_sub, out_sub)) {
+                return false;
+            }
+        } else if (!attention_batch_cuda(q_sub, kc, vc, L.n_head, L.n_kv, L.head, p0,
+                                         pos_sub, len, s.context, s.context, gate_sub,
+                                         out_sub, sc_sub)) {
             return false;
         }
-    } else if (s.prefill_tile && s.tile_enabled && L.head % 4 == 0) {
-        if (!attention_tile_cuda(s.d_q8, kc, vc, nullptr, 0, L.n_head, L.n_kv, L.head, pos0,
-                                 s.d_chunk_pos, n, s.context, kTileSplits, s.d_tile_num,
-                                 s.d_tile_max, s.d_tile_sum, s.d_tile_sc, s.d_gate8,
-                                 s.d_obuf8)) {
-            return false;
-        }
-    } else if (!attention_batch_cuda(s.d_q8, kc, vc, L.n_head, L.n_kv, L.head, pos0,
-                                     s.d_chunk_pos, n, s.context, s.context, s.d_gate8,
-                                     s.d_obuf8, s.d_scores8)) {
-        return false;
     }
     if (!hadamard_fold_q8_batch_cuda(s.d_obuf8, heads, L.so, s.hm.block_size, s.d_aq8, s.d_ad8,
                                      n)) {
@@ -3663,8 +3681,10 @@ bool prefill_step(Session& s, const std::vector<int>& pr, uint32_t b, PrefixCach
     uint32_t next = q.at;
     if (!prefill_chunk(s, part, q.at, &next, last, b)) return false;
     q.at = next;
+    const uint32_t prev_at = q.at >= take ? q.at - take : 0;
+    const bool crossed = ckpt_stride && (q.at / ckpt_stride) > (prev_at / ckpt_stride);
     if (cache && q.at > 0 && q.at < pr.size() &&
-        (q.at % ckpt_stride == 0 || q.at + kChunk >= pr.size())) {
+        (crossed || q.at % ckpt_stride == 0 || q.at + kChunk >= pr.size())) {
         PrefixCkpt c;
         if (!checkpoint_state(s, b, q.at, c, s.err)) return false;
         std::vector<int> pre(pr.begin(), pr.begin() + static_cast<std::ptrdiff_t>(q.at));
