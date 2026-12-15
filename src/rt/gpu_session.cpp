@@ -39,7 +39,7 @@ namespace vela::rt {
 namespace {
 
 // Срез 2b: чанк prefill. Размер выбран по регистрам аккумуляторов GEMM-ядра (8 токенов).
-constexpr uint32_t kChunk = 32;
+constexpr uint32_t kChunk = 64;
 constexpr uint32_t kTileWidth = 16;
 // Срез 7: split-K decode. До порога одноблочное ядро дешевле; дальше полосы.
 constexpr uint32_t kSplitWays = 64;
@@ -2231,6 +2231,14 @@ static double chunk_buf_bytes(const Session& s) { return chunk_buf_bytes_at(s, k
 
 enum { PROF_MISC = 0, PROF_GEMM = 1, PROF_SSM = 2, PROF_ATTN = 3 };
 
+static bool wmma64_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("VELA_WMMA64");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
 static bool wmma32_enabled() {
     static const bool on = []() {
         const char* v = std::getenv("VELA_WMMA32");
@@ -2364,6 +2372,14 @@ static void prof_report(Session& s) {
 bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
                 uint32_t n) {
     ProfScope prof_scope(s, PROF_GEMM);
+    if (wmma64_enabled() && n == 64 && rows % 64 == 0 && cols % 512 == 0) {
+        const uint32_t splits = gemm_split_count(cols, rows);
+        const bool ok = splits > 1
+                            ? matvec_ptq1_gemm64_wmma_splitk_cuda(w, cols, rows, s.d_aq8,
+                                                                  s.d_ad8, out, s.d_gpk, splits)
+                            : matvec_ptq1_gemm64_wmma_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out);
+        if (ok) return true;
+    }
     if (wmma32_enabled() && n == 32 && rows % 64 == 0 && cols % 512 == 0) {
         const uint32_t splits = gemm_split_count(cols, rows);
         const bool ok = splits > 1
@@ -3706,7 +3722,11 @@ bool prefill_begin(Session& s, const std::vector<int>& pr, uint32_t b, PrefixCac
 // Ровно один чанк prefill. На последнем чанке - argmax и печать замеров.
 bool prefill_step(Session& s, const std::vector<int>& pr, uint32_t b, PrefixCache* cache,
                   uint32_t ckpt_stride, Pending& q, bool* finished, int* first_id) {
-    const size_t take = std::min<size_t>(kChunk, pr.size() - q.at);
+    size_t take = std::min<size_t>(kChunk, pr.size() - q.at);
+    if (cache && ckpt_stride) {
+        const size_t to_next = ckpt_stride - (q.at % ckpt_stride);
+        if (to_next < take) take = to_next;
+    }
     const bool last = q.at + take == pr.size();
     std::vector<int> part(pr.begin() + static_cast<std::ptrdiff_t>(q.at),
                           pr.begin() + static_cast<std::ptrdiff_t>(q.at + take));
@@ -3937,8 +3957,8 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
             std::fprintf(stderr, "velart_gpu: prefix cache needs a resident arena\n");
             return 1;
         }
-        if (p.ckpt_stride == 0 || p.ckpt_stride % kChunk != 0) {
-            std::fprintf(stderr, "velart_gpu: ckpt-stride must be a multiple of %u\n", kChunk);
+        if (p.ckpt_stride == 0 || p.ckpt_stride % 16 != 0) {
+            std::fprintf(stderr, "velart_gpu: ckpt-stride must be a multiple of 16\n");
             return 2;
         }
         cache = std::make_unique<PrefixCache>();

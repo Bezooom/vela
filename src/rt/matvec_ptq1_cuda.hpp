@@ -50,6 +50,12 @@ bool matvec_ptq1_gemm32_wmma_cuda(const uint8_t* d_blocks, uint32_t cols, uint32
 bool matvec_ptq1_gemm32_wmma_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
                                          const int8_t* d_aq, const float* d_ad, float* d_out,
                                          float* d_partial, uint32_t splits);
+// 64 токена x 64 строки через WMMA s8->s32; partial [splits][64][rows].
+bool matvec_ptq1_gemm64_wmma_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                  const int8_t* d_aq, const float* d_ad, float* d_out);
+bool matvec_ptq1_gemm64_wmma_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                         const int8_t* d_aq, const float* d_ad, float* d_out,
+                                         float* d_partial, uint32_t splits);
 // Q8_0-квантование активации на GPU: d_q – cols байт, d_scale – cols/32 float.
 bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols);
 

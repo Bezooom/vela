@@ -991,6 +991,248 @@ bool matvec_ptq1_gemm32_wmma_splitk_cuda(const uint8_t* d_blocks, uint32_t cols,
     return cudaGetLastError() == cudaSuccess;
 }
 
+// 64 rows x 64 tokens через WMMA s8->s32: 8 варпов = 4 row-tile x 2 token-tile,
+// каждый варп ведёт два 16x16 выходных тайла (t_half=0/1). sW[64][144] декодируется
+// один раз на 64 токена (LUT 243 для base-3), активации 32x128 грузятся по очереди
+// в один sA[32][144]. Порядок масштабов и аккумуляции как у gemm8.
+__global__ __launch_bounds__(256, 2) void matvec_ptq1_gemm64_wmma_kernel(
+    const uint8_t* __restrict__ blocks, uint32_t cols, uint32_t col_chunk,
+    uint32_t rows, const int8_t* __restrict__ aq, const float* __restrict__ ad,
+    float* __restrict__ out) {
+    using namespace nvcuda::wmma;
+    constexpr uint32_t STR = 144;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t nblk_all = cols / kPtq1Group;
+    const uint32_t nblk = col_chunk / kPtq1Group;
+    const uint32_t ng = cols / 32u;
+    const uint32_t sp = blockIdx.y;
+    const uint32_t col_lo = sp * col_chunk;
+    const uint32_t row_base = blockIdx.x * 64u;
+
+    __shared__ __align__(16) int8_t sW[64][STR];
+    __shared__ __align__(16) int8_t sA[32][STR];
+    __shared__ float sD[64];
+    __shared__ float sAd[64][4];
+    __shared__ uint64_t sLut[243];
+
+    if (tid < 243u) {
+        uint64_t v = 0;
+#pragma unroll
+        for (uint32_t n = 0; n < 5u; ++n) {
+            v |= static_cast<uint64_t>(static_cast<uint8_t>(trit(tid, n))) << (8u * n);
+        }
+        sLut[tid] = v;
+    }
+    __syncthreads();
+
+    float h0a0[8] = {}, h0a1[8] = {}, h0a2[8] = {}, h0a3[8] = {};
+    float h1a0[8] = {}, h1a1[8] = {}, h1a2[8] = {}, h1a3[8] = {};
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t rt = warp >> 1;
+    const uint32_t tt = warp & 1u;
+    const uint32_t gid = lane >> 2;
+    const uint32_t t4 = lane & 3u;
+    const uint32_t wrow = tid >> 2;
+    const uint32_t wi = tid & 3u;
+
+    for (uint32_t b = 0; b < nblk; ++b) {
+        const uint32_t gblk = col_lo / kPtq1Group + b;
+        // Активации первого 32-токенного среза (tokens 0..31).
+        {
+            const uint32_t t = tid >> 3;
+            const uint32_t off = (tid & 7u) * 16u;
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(aq) +
+                static_cast<uint64_t>(t) * cols + col_lo +
+                static_cast<uint64_t>(b) * kPtq1Group + off;
+            *reinterpret_cast<int4*>(&sA[t][off]) = __ldg(reinterpret_cast<const int4*>(src));
+        }
+        // Масштабы активаций на все 64 токена x 4 группы (256 значений).
+        {
+            const uint32_t st = tid >> 2;
+            const uint32_t sg = tid & 3u;
+            sAd[st][sg] = ad[static_cast<uint64_t>(st) * ng + col_lo / 32u + b * 4u + sg];
+        }
+        // Декод веса: 4 потока на строку; LUT по байту -> 5 тритов.
+        {
+            const uint8_t* rp = blocks +
+                static_cast<uint64_t>(row_base + wrow) * nblk_all * kPtq1BlockBytes +
+                static_cast<uint64_t>(gblk) * kPtq1BlockBytes;
+            const uint32_t* wp = reinterpret_cast<const uint32_t*>(rp);
+            const uint32_t word = __ldg(wp + wi);
+            const uint64_t l0 = sLut[word & 0xFFu];
+            const uint64_t l1 = sLut[(word >> 8) & 0xFFu];
+            const uint64_t l2 = sLut[(word >> 16) & 0xFFu];
+            const uint64_t l3 = sLut[word >> 24];
+#pragma unroll
+            for (uint32_t n = 0; n < 5u; ++n) {
+                const uint32_t x = pack4(
+                    static_cast<int8_t>((l0 >> (8u * n)) & 0xFFu),
+                    static_cast<int8_t>((l1 >> (8u * n)) & 0xFFu),
+                    static_cast<int8_t>((l2 >> (8u * n)) & 0xFFu),
+                    static_cast<int8_t>((l3 >> (8u * n)) & 0xFFu));
+                *reinterpret_cast<uint32_t*>(&sW[wrow][16u * n + 4u * wi]) = x;
+            }
+            if (wi < 2u) {
+                const uint32_t w45 = __ldg(wp + 4u + wi);
+                const uint64_t m0 = sLut[w45 & 0xFFu];
+                const uint64_t m1 = sLut[(w45 >> 8) & 0xFFu];
+                const uint64_t m2 = sLut[(w45 >> 16) & 0xFFu];
+                const uint64_t m3 = sLut[w45 >> 24];
+#pragma unroll
+                for (uint32_t n = 0; n < 5u; ++n) {
+                    const uint32_t x = pack4(
+                        static_cast<int8_t>((m0 >> (8u * n)) & 0xFFu),
+                        static_cast<int8_t>((m1 >> (8u * n)) & 0xFFu),
+                        static_cast<int8_t>((m2 >> (8u * n)) & 0xFFu),
+                        static_cast<int8_t>((m3 >> (8u * n)) & 0xFFu));
+                    *reinterpret_cast<uint32_t*>(&sW[wrow][80u + 8u * n + 4u * wi]) = x;
+                }
+            }
+            if (wi == 0u) {
+                const uint32_t w6 = __ldg(wp + 6);
+                const uint16_t hb = static_cast<uint16_t>(w6 >> 16);
+                sD[wrow] = __half2float(*reinterpret_cast<const __half*>(&hb));
+                const uint64_t q0 = sLut[w6 & 0xFFu];
+                const uint64_t q1 = sLut[(w6 >> 8) & 0xFFu];
+                const uint32_t a0 = pack4(
+                    static_cast<int8_t>(q0 & 0xFFu), static_cast<int8_t>(q1 & 0xFFu),
+                    static_cast<int8_t>((q0 >> 8) & 0xFFu),
+                    static_cast<int8_t>((q1 >> 8) & 0xFFu));
+                const uint32_t a1 = pack4(
+                    static_cast<int8_t>((q0 >> 16) & 0xFFu),
+                    static_cast<int8_t>((q1 >> 16) & 0xFFu),
+                    static_cast<int8_t>((q0 >> 24) & 0xFFu),
+                    static_cast<int8_t>((q1 >> 24) & 0xFFu));
+                *reinterpret_cast<uint32_t*>(&sW[wrow][120]) = a0;
+                *reinterpret_cast<uint32_t*>(&sW[wrow][124]) = a1;
+            }
+        }
+        __syncthreads();
+        {
+            float v[8];
+#pragma unroll 1
+            for (uint32_t g = 0; g < 4u; ++g) {
+                fragment<matrix_a, 16, 16, 16, signed char, row_major> fa;
+                fragment<matrix_b, 16, 16, 16, signed char, col_major> fb;
+                fragment<accumulator, 16, 16, 16, int> fc;
+                fill_fragment(fc, 0);
+#pragma unroll
+                for (uint32_t ks = 0; ks < 2u; ++ks) {
+                    const uint32_t k0 = g * 32u + ks * 16u;
+                    load_matrix_sync(fa, sW[rt * 16u] + k0, STR);
+                    load_matrix_sync(fb, sA[tt * 16u] + k0, STR);
+                    mma_sync(fc, fa, fb, fc);
+                }
+#pragma unroll
+                for (uint32_t j = 0; j < 8u; ++j) {
+                    const uint32_t col = 0u + tt * 16u + t4 * 2u + (j & 1u) +
+                                         ((j & 4u) ? 8u : 0u);
+                    const float term = static_cast<float>(fc.x[j]) * sAd[col][g];
+                    if (g == 0) v[j] = term; else v[j] += term;
+                }
+            }
+            const uint32_t ph = b & 3u;
+#pragma unroll
+            for (uint32_t j = 0; j < 8u; ++j) {
+                const uint32_t rowl = rt * 16u + gid + ((j & 2u) ? 8u : 0u);
+                const float val = v[j] * sD[rowl];
+                if (ph == 0u) h0a0[j] += val;
+                else if (ph == 1u) h0a1[j] += val;
+                else if (ph == 2u) h0a2[j] += val;
+                else h0a3[j] += val;
+            }
+        }
+
+        __syncthreads();
+        // Активации второго среза (tokens 32..63) в тот же sA.
+        {
+            const uint32_t t = tid >> 3;
+            const uint32_t off = (tid & 7u) * 16u;
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(aq) +
+                static_cast<uint64_t>(32u + t) * cols + col_lo +
+                static_cast<uint64_t>(b) * kPtq1Group + off;
+            *reinterpret_cast<int4*>(&sA[t][off]) = __ldg(reinterpret_cast<const int4*>(src));
+        }
+        __syncthreads();
+        {
+            float v[8];
+#pragma unroll 1
+            for (uint32_t g = 0; g < 4u; ++g) {
+                fragment<matrix_a, 16, 16, 16, signed char, row_major> fa;
+                fragment<matrix_b, 16, 16, 16, signed char, col_major> fb;
+                fragment<accumulator, 16, 16, 16, int> fc;
+                fill_fragment(fc, 0);
+#pragma unroll
+                for (uint32_t ks = 0; ks < 2u; ++ks) {
+                    const uint32_t k0 = g * 32u + ks * 16u;
+                    load_matrix_sync(fa, sW[rt * 16u] + k0, STR);
+                    load_matrix_sync(fb, sA[tt * 16u] + k0, STR);
+                    mma_sync(fc, fa, fb, fc);
+                }
+#pragma unroll
+                for (uint32_t j = 0; j < 8u; ++j) {
+                    const uint32_t col = 32u + tt * 16u + t4 * 2u + (j & 1u) +
+                                         ((j & 4u) ? 8u : 0u);
+                    const float term = static_cast<float>(fc.x[j]) * sAd[col][g];
+                    if (g == 0) v[j] = term; else v[j] += term;
+                }
+            }
+            const uint32_t ph = b & 3u;
+#pragma unroll
+            for (uint32_t j = 0; j < 8u; ++j) {
+                const uint32_t rowl = rt * 16u + gid + ((j & 2u) ? 8u : 0u);
+                const float val = v[j] * sD[rowl];
+                if (ph == 0u) h1a0[j] += val;
+                else if (ph == 1u) h1a1[j] += val;
+                else if (ph == 2u) h1a2[j] += val;
+                else h1a3[j] += val;
+            }
+        }
+
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (uint32_t j = 0; j < 8u; ++j) {
+        const uint32_t rowl = rt * 16u + gid + ((j & 2u) ? 8u : 0u);
+        const uint32_t cin = t4 * 2u + (j & 1u) + ((j & 4u) ? 8u : 0u);
+        const uint32_t rowg = row_base + rowl;
+        out[static_cast<uint64_t>(sp * 64u + tt * 16u + cin) * rows + rowg] =
+            ((h0a0[j] + h0a1[j]) + h0a2[j]) + h0a3[j];
+        out[static_cast<uint64_t>(sp * 64u + 32u + tt * 16u + cin) * rows + rowg] =
+            ((h1a0[j] + h1a1[j]) + h1a2[j]) + h1a3[j];
+    }
+}
+
+bool matvec_ptq1_gemm64_wmma_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                  const int8_t* d_aq, const float* d_ad, float* d_out) {
+    if (!d_blocks || !d_aq || !d_ad || !d_out || rows == 0 || cols == 0 ||
+        cols % 512 != 0 || rows % 64 != 0) {
+        return false;
+    }
+    matvec_ptq1_gemm64_wmma_kernel<<<rows / 64, 256, 0, rt_stream()>>>(
+        d_blocks, cols, cols, rows, d_aq, d_ad, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool matvec_ptq1_gemm64_wmma_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                         const int8_t* d_aq, const float* d_ad, float* d_out,
+                                         float* d_partial, uint32_t splits) {
+    if (!d_blocks || !d_aq || !d_ad || !d_out || !d_partial || rows == 0 || cols == 0 ||
+        cols % 512 != 0 || rows % 64 != 0 || splits < 2 || splits > 16 ||
+        (cols / 512) % splits != 0) {
+        return false;
+    }
+    const uint32_t chunk = cols / splits;
+    matvec_ptq1_gemm64_wmma_kernel<<<dim3(rows / 64, splits), 256, 0, rt_stream()>>>(
+        d_blocks, cols, chunk, rows, d_aq, d_ad, d_partial);
+    const uint32_t total = 64u * rows;
+    gemm8_reduce_kernel<<<(total + 255) / 256, 256, 0, rt_stream()>>>(d_partial, d_out, rows, 64,
+                                                                      splits);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 // Q8_0-квантование активации на GPU: блок 32, тот же порядок, что host quantize_q8.
 __global__ void quantize_q8_kernel(const float* x, int8_t* q, float* d, uint32_t cols) {
     const uint32_t b = blockIdx.x;
