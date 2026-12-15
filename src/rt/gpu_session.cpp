@@ -3440,93 +3440,120 @@ bool reset_slot_state(Session& s, uint32_t b) {
     return true;
 }
 
-// Prefill одного слота b с prefix-cache (не-pp2): сброс состояния до lookup,
-// restore/xproc, при miss - свой KV-лейаут для shared_kv, чанковый tail и
-// публикация чекпойнтов. Возвращает pos и id первого токена.
+// Незавершённый prefill слота: между шагами планировщика хранит позицию,
+// восстановленный hit и открытые события замера.
+struct Pending {
+    bool active = false;
+    bool restored = false;
+    uint32_t at = 0;
+    uint32_t cache_hit = 0;
+    uint32_t tail_tokens = 0;
+    double t_begin = 0.0;
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    cudaEvent_t ev2 = nullptr;
+};
+
+// Подготовка prefill: сброс состояния, lookup/restore prefix-cache, свой KV-лейаут.
+bool prefill_begin(Session& s, const std::vector<int>& pr, uint32_t b, PrefixCache* cache,
+                   Pending& q) {
+    q = Pending{};
+    if (!reset_slot_state(s, b)) return false;
+    q.t_begin = now_ms();
+    if (!cache) return true;
+    cudaEventCreate(&q.ev0);
+    cudaEventCreate(&q.ev1);
+    cudaEventCreate(&q.ev2);
+    cudaEventRecord(q.ev0, s.stream);
+    PrefixCkpt* ck = cache->get(pr, &q.cache_hit);
+    if (q.cache_hit >= pr.size()) q.cache_hit = 0;
+    PrefixCkpt remote;
+    uint32_t rpos = 0;
+    const bool have_remote = cache->xproc_enabled() && q.cache_hit < pr.size() &&
+                             xproc_find(*cache, s, pr, remote, &rpos, q.cache_hit, s.err);
+    if (have_remote && (q.cache_hit == 0 || rpos > q.cache_hit)) {
+        if (!restore_state(s, b, remote, s.err)) return false;
+        std::vector<int> pre(pr.begin(), pr.begin() + static_cast<std::ptrdiff_t>(rpos));
+        cache->put(pre, std::move(remote));
+        q.cache_hit = rpos;
+        q.restored = true;
+    } else if (ck && q.cache_hit > 0 && q.cache_hit < pr.size()) {
+        if (!cache->ensure(*ck)) {
+            s.err = "ckpt: L3 prefetch failed";
+            return false;
+        }
+        if (!restore_state(s, b, *ck, s.err)) return false;
+        q.restored = true;
+    } else {
+        q.cache_hit = 0;
+    }
+    if (q.restored && q.cache_hit > 0) q.at = q.cache_hit;
+    if (!q.restored && s.shared_kv) {
+        for (size_t li = 0; li < s.layers.size(); ++li) {
+            if (s.layers[li].attn && !kv_layout_own(s, li, b)) return false;
+        }
+    }
+    q.tail_tokens = static_cast<uint32_t>(pr.size() - q.at);
+    cudaEventRecord(q.ev1, s.stream);
+    return true;
+}
+
+// Ровно один чанк prefill. На последнем чанке - argmax и печать замеров.
+bool prefill_step(Session& s, const std::vector<int>& pr, uint32_t b, PrefixCache* cache,
+                  uint32_t ckpt_stride, Pending& q, bool* finished, int* first_id) {
+    const size_t take = std::min<size_t>(kChunk, pr.size() - q.at);
+    const bool last = q.at + take == pr.size();
+    std::vector<int> part(pr.begin() + static_cast<std::ptrdiff_t>(q.at),
+                          pr.begin() + static_cast<std::ptrdiff_t>(q.at + take));
+    uint32_t next = q.at;
+    if (!prefill_chunk(s, part, q.at, &next, last, b)) return false;
+    q.at = next;
+    if (cache && q.at > 0 && q.at < pr.size() &&
+        (q.at % ckpt_stride == 0 || q.at + kChunk >= pr.size())) {
+        PrefixCkpt c;
+        if (!checkpoint_state(s, b, q.at, c, s.err)) return false;
+        std::vector<int> pre(pr.begin(), pr.begin() + static_cast<std::ptrdiff_t>(q.at));
+        cache->put(pre, std::move(c));
+        if (cache->xproc_enabled() && !xproc_publish(*cache, s, b, q.at, pre, s.err)) {
+            std::fprintf(stderr, "velart_gpu: xproc publish: %s\n", s.err.c_str());
+        }
+    }
+    *finished = q.at >= pr.size();
+    if (*finished) {
+        if (cache) {
+            cudaEventRecord(q.ev2, s.stream);
+            cudaEventSynchronize(q.ev2);
+            float cms = 0.0f, tms = 0.0f;
+            cudaEventElapsedTime(&cms, q.ev0, q.ev1);
+            cudaEventElapsedTime(&tms, q.ev1, q.ev2);
+            const float resume = q.cache_hit > 0 ? cms + tms : 0.0f;
+            std::fprintf(stderr,
+                         "b%u prefill_ms=%.1f cache_hit=%u cache_ms=%.1f tail_tokens=%u "
+                         "tail_ms=%.1f resume_ms=%.1f\n",
+                         b, now_ms() - q.t_begin, q.cache_hit, cms, q.tail_tokens, tms, resume);
+            cudaEventDestroy(q.ev0);
+            cudaEventDestroy(q.ev1);
+            cudaEventDestroy(q.ev2);
+            q.ev0 = q.ev1 = q.ev2 = nullptr;
+        }
+        *first_id = static_cast<int>(argmax(s.host_logits));
+    }
+    return true;
+}
+
+// Prefill одного слота b с prefix-cache (не-pp2): полный проход до готового токена.
 bool prefill_slot(Session& s, const std::vector<int>& pr, uint32_t b,
                   PrefixCache* cache, uint32_t ckpt_stride,
                   uint32_t* pos_out, int* id_out) {
-    if (!reset_slot_state(s, b)) return false;
-    uint32_t at = 0;
-    uint32_t cache_hit = 0;
-    const double pb_t0 = now_ms();
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr;
-    if (cache) {
-        cudaEventCreate(&ev0);
-        cudaEventCreate(&ev1);
-        cudaEventCreate(&ev2);
-        cudaEventRecord(ev0, s.stream);
-    }
-    if (cache) {
-        PrefixCkpt* ck = cache->get(pr, &cache_hit);
-        if (cache_hit >= pr.size()) cache_hit = 0;
-        bool restored = false;
-        PrefixCkpt remote;
-        uint32_t rpos = 0;
-        const bool have_remote = cache->xproc_enabled() && cache_hit < pr.size() &&
-                                 xproc_find(*cache, s, pr, remote, &rpos, cache_hit, s.err);
-        if (have_remote && (cache_hit == 0 || rpos > cache_hit)) {
-            if (!restore_state(s, b, remote, s.err)) return false;
-            std::vector<int> pre(pr.begin(), pr.begin() + static_cast<std::ptrdiff_t>(rpos));
-            cache->put(pre, std::move(remote));
-            cache_hit = rpos;
-            restored = true;
-        } else if (ck && cache_hit > 0 && cache_hit < pr.size()) {
-            if (!cache->ensure(*ck)) {
-                s.err = "ckpt: L3 prefetch failed";
-                return false;
-            }
-            if (!restore_state(s, b, *ck, s.err)) return false;
-            restored = true;
-        } else {
-            cache_hit = 0;
-        }
-        if (restored && cache_hit > 0) at = cache_hit;
-        if (!restored && s.shared_kv) {
-            for (size_t li = 0; li < s.layers.size(); ++li) {
-                if (s.layers[li].attn && !kv_layout_own(s, li, b)) return false;
-            }
-        }
-    }
-    const uint32_t tail_tokens = static_cast<uint32_t>(pr.size() - at);
-    if (cache) cudaEventRecord(ev1, s.stream);
-    while (at < pr.size()) {
-        const size_t take = std::min<size_t>(kChunk, pr.size() - at);
-        const bool last = at + take == pr.size();
-        std::vector<int> part(pr.begin() + static_cast<std::ptrdiff_t>(at),
-                              pr.begin() + static_cast<std::ptrdiff_t>(at + take));
-        uint32_t next = at;
-        if (!prefill_chunk(s, part, at, &next, last, b)) return false;
-        at = next;
-        if (cache && at > 0 && at < pr.size() &&
-            (at % ckpt_stride == 0 || at + kChunk >= pr.size())) {
-            PrefixCkpt c;
-            if (!checkpoint_state(s, b, at, c, s.err)) return false;
-            std::vector<int> pre(pr.begin(), pr.begin() + static_cast<std::ptrdiff_t>(at));
-            cache->put(pre, std::move(c));
-            if (cache->xproc_enabled() &&
-                !xproc_publish(*cache, s, b, at, pre, s.err)) {
-                std::fprintf(stderr, "velart_gpu: xproc publish: %s\n", s.err.c_str());
-            }
-        }
-    }
-    if (cache) {
-        cudaEventRecord(ev2, s.stream);
-        cudaEventSynchronize(ev2);
-        float cms = 0.0f, tms = 0.0f;
-        cudaEventElapsedTime(&cms, ev0, ev1);
-        cudaEventElapsedTime(&tms, ev1, ev2);
-        const float resume = cache_hit > 0 ? cms + tms : 0.0f;
-        std::fprintf(stderr,
-                     "b%u prefill_ms=%.1f cache_hit=%u cache_ms=%.1f tail_tokens=%u "
-                     "tail_ms=%.1f resume_ms=%.1f\n",
-                     b, now_ms() - pb_t0, cache_hit, cms, tail_tokens, tms, resume);
-        cudaEventDestroy(ev0);
-        cudaEventDestroy(ev1);
-        cudaEventDestroy(ev2);
+    Pending q;
+    if (!prefill_begin(s, pr, b, cache, q)) return false;
+    bool finished = false;
+    int first_id = 0;
+    while (!finished) {
+        if (!prefill_step(s, pr, b, cache, ckpt_stride, q, &finished, &first_id)) return false;
     }
     *pos_out = static_cast<uint32_t>(pr.size());
-    *id_out = static_cast<int>(argmax(s.host_logits));
+    *id_out = first_id;
     return true;
 }
 
