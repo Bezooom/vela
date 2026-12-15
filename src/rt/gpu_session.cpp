@@ -2736,7 +2736,7 @@ bool capture_batch_graph(Session& s) {
 // Половина стека без головы: replay графа или прямой проход.
 bool batch_step(Session& s, uint32_t n) {
     if (!activate(s)) return false;
-    if (s.batch_graph && n == s.batch) {
+    if (s.batch_graph && n == s.batch && s.active_mask == ~0u) {
         if (cudaGraphLaunch(s.batch_graph, s.stream) != cudaSuccess) {
             s.err = "batch graph launch failed";
             return false;
@@ -3952,7 +3952,9 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     uint32_t max_all = static_cast<uint32_t>(p.max_new);
     if (!p.max_new_per.empty())
         for (int v : p.max_new_per) max_all = std::max(max_all, static_cast<uint32_t>(v));
-    const int step_cap = static_cast<int>(total * max_all) + 2;
+    const uint32_t chunk_count =
+        (max_prompt + static_cast<uint32_t>(kChunk) - 1) / static_cast<uint32_t>(kChunk);
+    const int step_cap = static_cast<int>(total * (max_all + chunk_count + 2)) + 2;
     uint32_t active = B;
     for (uint32_t b = 0; b < B; ++b) {
         if (gen[b] >= static_cast<uint32_t>(mmax[b]) || (eos >= 0 && ids[b] == eos)) {
@@ -3967,15 +3969,25 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
     int steps = 0;
 
     if (!tail) {
+        std::vector<Pending> pend(B);
+        auto has_pending = [&]() {
+            for (uint32_t b = 0; b < B; ++b)
+                if (pend[b].active) return true;
+            return false;
+        };
         const std::vector<uint32_t>* arg_src = &s.host_arg;
-        while ((active > 0 || next_req < total) && steps < step_cap) {
+        while ((active > 0 || next_req < total || has_pending()) && steps < step_cap) {
             const double st0 = now_ms();
-            if (!decode_batch(s, ids.data(), pos.data(), B)) {
+            uint32_t active_mask = 0;
+            for (uint32_t b = 0; b < B; ++b)
+                if (!done[b] && !pend[b].active) active_mask |= (1u << b);
+            if (active_mask != 0 &&
+                !decode_batch(s, ids.data(), pos.data(), B, active_mask)) {
                 std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                 return 1;
             }
             for (uint32_t b = 0; b < B; ++b) {
-                if (done[b]) continue;
+                if (!(active_mask & (1u << b))) continue;
                 const uint32_t req = slot_req[b];
                 ids[b] = static_cast<int>((*arg_src)[b]);
                 ++pos[b];
@@ -3991,31 +4003,48 @@ int gpu_generate_batch(const char* path, const GpuBatchParams& p, std::FILE* out
                 }
             }
             for (uint32_t b = 0; b < B; ++b) {
-                if (!done[b] || next_req >= total) continue;
+                if (!done[b] || pend[b].active || next_req >= total) continue;
                 const uint32_t req = next_req++;
                 slot_req[b] = req;
-                int first_id = 0;
-                if (!prefill_slot(s, p.prompts[req], b, cache.get(), p.ckpt_stride,
-                                  &pos[b], &first_id)) {
+                if (!prefill_begin(s, p.prompts[req], b, cache.get(), pend[b])) {
                     std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
                     return 1;
                 }
-                ids[b] = first_id;
-                gen[b] = 1;
-                done[b] = 0;
-                ++active;
-                mmax[b] = p.max_new_per.empty()
-                              ? p.max_new
-                              : p.max_new_per[req % p.max_new_per.size()];
-                std::string text;
-                if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
-                    text = tk->strs[ids[b]];
-                std::fprintf(out, "req%u slot%u token %d \"%s\"\n", req, b, ids[b], text.c_str());
-            ++emitted;
-                if (gen[b] >= static_cast<uint32_t>(mmax[b]) || (eos >= 0 && ids[b] == eos)) {
-                    done[b] = 1;
-                    --active;
+                pend[b].active = true;
+            }
+            for (uint32_t b = 0; b < B; ++b) {
+                if (!pend[b].active) continue;
+                const uint32_t req = slot_req[b];
+                bool finished = false;
+                int first_id = 0;
+                if (!prefill_step(s, p.prompts[req], b, cache.get(), p.ckpt_stride,
+                                  pend[b], &finished, &first_id)) {
+                    std::fprintf(stderr, "velart_gpu: %s\n", s.err.c_str());
+                    return 1;
                 }
+                if (finished) {
+                    pend[b].active = false;
+                    ids[b] = first_id;
+                    pos[b] = static_cast<uint32_t>(p.prompts[req].size());
+                    gen[b] = 1;
+                    done[b] = 0;
+                    ++active;
+                    mmax[b] = p.max_new_per.empty()
+                                  ? p.max_new
+                                  : p.max_new_per[req % p.max_new_per.size()];
+                    std::string text;
+                    if (tk && static_cast<uint32_t>(ids[b]) < tk->strs.size())
+                        text = tk->strs[ids[b]];
+                    std::fprintf(out, "req%u slot%u token %d \"%s\"\n", req, b, ids[b],
+                                 text.c_str());
+                    ++emitted;
+                    if (gen[b] >= static_cast<uint32_t>(mmax[b]) ||
+                        (eos >= 0 && ids[b] == eos)) {
+                        done[b] = 1;
+                        --active;
+                    }
+                }
+                break;
             }
             if (trace_steps) step_ms.push_back(now_ms() - st0);
             std::fflush(out);
