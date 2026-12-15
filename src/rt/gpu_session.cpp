@@ -2231,6 +2231,14 @@ static double chunk_buf_bytes(const Session& s) { return chunk_buf_bytes_at(s, k
 
 enum { PROF_MISC = 0, PROF_GEMM = 1, PROF_SSM = 2, PROF_ATTN = 3 };
 
+static bool gemm16_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("VELA_GEMM16");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
 static bool prof_on() {
     static const bool on = []() {
         const char* v = std::getenv("VELA_PREFILL_PROF");
@@ -2363,7 +2371,7 @@ bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, floa
         const int8_t* aq = s.d_aq8 + static_cast<size_t>(off) * cols;
         const float* ad = s.d_ad8 + static_cast<size_t>(off) * (cols / 32);
         float* o = out + static_cast<size_t>(off) * rows;
-        if (sub_n == 16 && cols % 512 == 0 && rows % 32 == 0) {
+        if (gemm16_enabled() && sub_n == 16 && cols % 512 == 0 && rows % 32 == 0) {
             bool ok = false;
             if (splits > 1)
                 ok = matvec_ptq1_gemm16_splitk_cuda(w, cols, rows, aq, ad, o, s.d_gpk, splits);
