@@ -226,3 +226,18 @@ Parity (`VELA_WMMA64=1` и дефолт): 64, 200, 4096 токенов - ток�
 - fallback VELA_WMMA64=0 (kChunk=64, gemm8): prof gemm 9331,1, total 13451,5.
 
 Вывод: устойчивого ускорения нет; WMMA64 ~равен gemm8-fallback и медленнее прежнего kChunk=32/gemm8 (ttft 12,14-12,47 с, gemm 8,9-9,0 с). Вероятные причины: LUT в shared с рассеянными обращениями (банк-конфликты), occupancy 2 блока/SM из-за 8 наборов аккумуляторов, 4 барьера на 128-блок. `VELA_WMMA64` оставлен выключенным по умолчанию (включается `VELA_WMMA64=1`); kChunk=64 оставлен как условие шага, но без выигрыша его стоит вернуть к 32 при следующей правке.
+
+## Step 3e (2026-12-15): kChunk=32, суб-профиль GEMM, поправка методики
+
+Методическая поправка: `velart_gpu generate` по умолчанию использует `GpuParams.chunk=16`, поэтому прежние 4k-замеры `generate` (kChunk=32/64, WMMA32/WMMA64) фактически гоняли 16-токенные чанки через gemm8 - WMMA-ветки не вызывались, все "~8,8-9,3 с" были одним и тем же gemm8/chunk16. Для реального чанка теперь обязателен `--chunk 32` (или `batch`).
+
+`kChunk` возвращён к 32; `VELA_WMMA32/64` остаются env-флагами (дефолт gemm8); `ckpt_stride % 16 == 0` и stride-cap сохранены. `chunk_buf_mib=61,1`.
+
+Профиль (`VELA_PREFILL_PROF=1`, 4096 токенов, `--chunk 32`, B=1, f16): `PROF_GEMM` разбит на `gemm_quant_ms` (hadamard_fold_q8 перед gemm), `gemm_kern_ms` (ядра matvec/split-K + aux/join), `gemm_red_ms` (gemm8_reduce; под профилем ядра A/B и редукции разделены) - при профиле `gemm_quant + gemm_kern + gemm_red == gemm_ms`.
+- без prof: ttft 12110,1 мс (wall 13,66 с с load 1,13 с);
+- с prof: gemm_ms=10040,8 (quant=493,4 + kern=8892,3 + red=655,1), ssm=1119,4, attn=1679,1, head_misc=198,8, total=13038,0, sum_ms=13038,0.
+
+Head: `prefill_chunk` на последнем чанке вызывает `head_gpu(in+(n-1)*hidden)` - только последний токен (1-токенный профиль head_misc=0,8 мс). Рост `head_misc_ms` до ~199 мс - это не голова на kChunk строк, а CPU-embed (PTQ1 dequant+hadamard unfold на токен) в пуле синхронизации на границе чанка; кода head не меняли.
+Потоковый sub-breakdown подтверждает: в gemm_kern основной вес.
+
+Методическая проверка реального WMMA32 с `--chunk 32` (флаг `VELA_WMMA32=1`, 4096 токенов, f16, прогрев): parity токенов 64, 200, 4096 - OK; prof: gemm_ms=6635,0 (quant=463,5 + kern=6171,5 + red=0,0), ssm=1076,3, attn=1556,6, head_misc=197,5, total=9465,3, ttft=9563,8 мс - реальное ускорение gemm ~34% против chunk32/gemm8 (10040,8 -> 6635,0), total 13038 -> 9465. В этом шаге флаг оставлен экспериментальным (дефолт gemm8) по условию задачи; следующий шаг - проверить ctest и включить WMMA32 по умолчанию с откатом `VELA_WMMA32=0`. WMMA64 требует переснятия на `kChunk=64` + `--chunk 64`.

@@ -766,10 +766,10 @@ __global__ void gemm8_reduce_kernel(const float* __restrict__ part, float* __res
     out[i] = sum;
 }
 
-bool matvec_ptq1_gemm8_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
-                                   const int8_t* d_aq, const float* d_ad, float* d_out,
-                                   float* d_partial, uint32_t splits) {
-    if (!d_blocks || !d_aq || !d_ad || !d_out || !d_partial || rows == 0 || cols == 0 ||
+bool matvec_ptq1_gemm8_splitk_part_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                        const int8_t* d_aq, const float* d_ad, float* d_partial,
+                                        uint32_t splits) {
+    if (!d_blocks || !d_aq || !d_ad || !d_partial || rows == 0 || cols == 0 ||
         cols % 512 != 0 || rows % 64 != 0 || splits < 2 || splits > 16 ||
         (cols / 512) % splits != 0) {
         return false;
@@ -777,10 +777,24 @@ bool matvec_ptq1_gemm8_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint3
     const uint32_t chunk = cols / splits;
     matvec_ptq1_gemm8_row2_kernel<64><<<dim3(rows / 64, splits), 256, 0, rt_stream()>>>(
         d_blocks, cols, chunk, rows, d_aq, d_ad, d_partial);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool matvec_ptq1_gemm8_reduce_cuda(const float* d_partial, float* d_out, uint32_t rows,
+                                   uint32_t splits) {
+    if (!d_partial || !d_out || rows == 0 || splits < 2 || splits > 16) return false;
     const uint32_t total = 8u * rows;
     gemm8_reduce_kernel<<<(total + 255) / 256, 256, 0, rt_stream()>>>(d_partial, d_out, rows, 8,
                                                                       splits);
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool matvec_ptq1_gemm8_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                   const int8_t* d_aq, const float* d_ad, float* d_out,
+                                   float* d_partial, uint32_t splits) {
+    if (!matvec_ptq1_gemm8_splitk_part_cuda(d_blocks, cols, rows, d_aq, d_ad, d_partial, splits))
+        return false;
+    return matvec_ptq1_gemm8_reduce_cuda(d_partial, d_out, rows, splits);
 }
 
 bool matvec_ptq1_gemm16_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,

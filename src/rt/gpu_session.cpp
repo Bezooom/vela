@@ -39,7 +39,7 @@ namespace vela::rt {
 namespace {
 
 // Срез 2b: чанк prefill. Размер выбран по регистрам аккумуляторов GEMM-ядра (8 токенов).
-constexpr uint32_t kChunk = 64;
+constexpr uint32_t kChunk = 32;
 constexpr uint32_t kTileWidth = 16;
 // Срез 7: split-K decode. До порога одноблочное ядро дешевле; дальше полосы.
 constexpr uint32_t kSplitWays = 64;
@@ -164,7 +164,7 @@ struct Session {
     bool prof_pool_ready = false;
     bool prof_failed = false;
     uint32_t prof_n = 0;
-    double prof_acc[4] = {0, 0, 0, 0};
+    double prof_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     double prof_total = 0.0;
     std::vector<cudaEvent_t> prof_pool;
     std::vector<int> prof_ev_cat;
@@ -2229,7 +2229,14 @@ static double chunk_buf_bytes_at(const Session& s, uint32_t kch) {
 }
 static double chunk_buf_bytes(const Session& s) { return chunk_buf_bytes_at(s, kChunk); }
 
-enum { PROF_MISC = 0, PROF_GEMM = 1, PROF_SSM = 2, PROF_ATTN = 3 };
+enum {
+    PROF_MISC = 0,
+    PROF_GKERN = 1,
+    PROF_SSM = 2,
+    PROF_ATTN = 3,
+    PROF_GQUANT = 4,
+    PROF_GRED = 5
+};
 
 static bool wmma64_enabled() {
     static const bool on = []() {
@@ -2263,7 +2270,7 @@ static bool prof_on() {
     return on;
 }
 
-static constexpr uint32_t kProfPool = 2048;
+static constexpr uint32_t kProfPool = 8192;
 
 static bool prof_ensure(Session& s) {
     if (s.prof_pool_ready) return !s.prof_failed;
@@ -2288,6 +2295,9 @@ struct ProfScope {
         if (!prof_on() || s_.prof_failed) return;
         s = &s_;
         prev = s->prof_cat;
+        // Вложенный/соседний скоуп той же категории не создаёт лишних событий;
+        // исключение - самый первый скоуп чанка (prof_n == 0): он задаёт старт.
+        if (s->prof_n > 0 && s->prof_cat == cat) return;
         if (!prof_ensure(*s) || s->prof_n >= kProfPool) {
             s->prof_failed = true;
             return;
@@ -2348,13 +2358,18 @@ static void prof_report(Session& s) {
         std::fprintf(stderr, "prefill_prof failed\n");
     } else {
         const double mib = chunk_buf_bytes(s) / (1024.0 * 1024.0);
+        const double gq = s.prof_acc[PROF_GQUANT];
+        const double gk = s.prof_acc[PROF_GKERN];
+        const double gr = s.prof_acc[PROF_GRED];
+        const double sum = gq + gk + gr + s.prof_acc[PROF_SSM] + s.prof_acc[PROF_ATTN] +
+                           s.prof_acc[PROF_MISC];
         std::fprintf(stderr,
-                     "prefill_prof gemm_ms=%.1f ssm_ms=%.1f attn_ms=%.1f head_misc_ms=%.1f "
+                     "prefill_prof gemm_ms=%.1f gemm_quant_ms=%.1f gemm_kern_ms=%.1f "
+                     "gemm_red_ms=%.1f ssm_ms=%.1f attn_ms=%.1f head_misc_ms=%.1f "
                      "total_ms=%.1f sum_ms=%.1f chunk_buf_mib=%.1f chunk32_mib=%.1f "
                      "chunk64_mib=%.1f\n",
-                     s.prof_acc[PROF_GEMM], s.prof_acc[PROF_SSM], s.prof_acc[PROF_ATTN],
-                     s.prof_acc[PROF_MISC], s.prof_total,
-                     s.prof_acc[0] + s.prof_acc[1] + s.prof_acc[2] + s.prof_acc[3], mib,
+                     gq + gk + gr, gq, gk, gr, s.prof_acc[PROF_SSM], s.prof_acc[PROF_ATTN],
+                     s.prof_acc[PROF_MISC], s.prof_total, sum, mib,
                      chunk_buf_bytes_at(s, 32) / (1024.0 * 1024.0),
                      chunk_buf_bytes_at(s, 64) / (1024.0 * 1024.0));
     }
@@ -2371,7 +2386,8 @@ static void prof_report(Session& s) {
 
 bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
                 uint32_t n) {
-    ProfScope prof_scope(s, PROF_GEMM);
+    ProfScope prof_scope(s, PROF_GKERN);
+    const bool prof = prof_on();
     if (wmma64_enabled() && n == 64 && rows % 64 == 0 && cols % 512 == 0) {
         const uint32_t splits = gemm_split_count(cols, rows);
         const bool ok = splits > 1
@@ -2411,6 +2427,26 @@ bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, floa
                 ok = matvec_ptq1_gemm16_cuda(w, cols, rows, aq, ad, o);
             if (ok) continue;
         }
+        if (splits > 1 && prof) {
+            // Профильный путь: ядра A/B параллельно, затем редукции на main-стриме
+            // под отдельной категорией PROF_GRED; порядок значений не меняется.
+            float* pk2 = s.d_gpk + 16ull * 8ull * s.act_pad;
+            if (!aux_fork(s)) return false;
+            bool a = matvec_ptq1_gemm8_splitk_part_cuda(w, cols, rows, aq, ad, s.d_gpk, splits);
+            rt_set_stream(s.aux);
+            bool b = matvec_ptq1_gemm8_splitk_part_cuda(
+                w, cols, rows, aq + static_cast<size_t>(8) * cols,
+                ad + static_cast<size_t>(8) * (cols / 32), pk2, splits);
+            rt_set_stream(s.stream);
+            if (!a || !b) return false;
+            if (!aux_join(s)) return false;
+            ProfScope rs(s, PROF_GRED);
+            if (!matvec_ptq1_gemm8_reduce_cuda(s.d_gpk, o, rows, splits)) return false;
+            if (!matvec_ptq1_gemm8_reduce_cuda(pk2, o + static_cast<size_t>(8) * rows, rows,
+                                               splits))
+                return false;
+            continue;
+        }
         if (!aux_fork(s)) return false;
         bool a = false;
         if (splits > 1)
@@ -2438,15 +2474,22 @@ bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, floa
 bool chunk_ffn(Session& s, Layer& L, float* x, uint32_t n) {
     if (!copy_dev(s.d_post8, x, static_cast<size_t>(n) * s.hidden)) return false;
     if (!rms_inv_batch_cuda(s.d_post8, s.hidden, s.eps, s.d_inv8, n, s.hidden)) return false;
-    if (!hadamard_fold_q8_scaled_batch_cuda(s.d_post8, s.hidden, L.sh, L.pn, s.d_inv8,
-                                            s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
-        return false;
+    {
+        ProfScope prof_q(s, PROF_GQUANT);
+        if (!hadamard_fold_q8_scaled_batch_cuda(s.d_post8, s.hidden, L.sh, L.pn, s.d_inv8,
+                                                s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
+            return false;
+        }
     }
     if (!gemm_chunk(s, L.fgt, s.hidden, L.ffn, s.d_g8, n)) return false;
     if (!gemm_chunk(s, L.fup, s.hidden, L.ffn, s.d_u8, n)) return false;
     if (!swiglu_batch_cuda(s.d_g8, s.d_u8, s.d_s8, L.ffn, n)) return false;
-    if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.ffn, L.sf, s.hm.block_size, s.d_aq8, s.d_ad8, n))
-        return false;
+    {
+        ProfScope prof_q(s, PROF_GQUANT);
+        if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.ffn, L.sf, s.hm.block_size, s.d_aq8, s.d_ad8,
+                                         n))
+            return false;
+    }
     if (!gemm_chunk(s, L.fdn, L.ffn, s.hidden, s.d_dn8, n)) return false;
     return add_batch_cuda(x, s.d_dn8, x, s.hidden, n);
 }
@@ -2466,9 +2509,12 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
                                             s.d_dec8, s.d_bet8, n)) {
         return false;
     }
-    if (!hadamard_fold_q8_batch_cuda(s.d_post8, s.hidden, L.sh, s.hm.block_size, s.d_aq8,
-                                     s.d_ad8, n)) {
-        return false;
+    {
+        ProfScope prof_q(s, PROF_GQUANT);
+        if (!hadamard_fold_q8_batch_cuda(s.d_post8, s.hidden, L.sh, s.hm.block_size, s.d_aq8,
+                                         s.d_ad8, n)) {
+            return false;
+        }
     }
     if (!gemm_chunk(s, L.wqkv, s.hidden, L.conv_out, s.d_p8, n))
         return false;
@@ -2485,8 +2531,12 @@ bool chunk_ssm(Session& s, Layer& L, const float* in, float* out, uint32_t n, ui
         return false;
     if (!gdn_gate_batch_cuda(s.d_obuf8, s.d_r8, L.gn, s.d_s8, L.hv, L.hk, L.s, s.eps, n))
         return false;
-    if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.inner, L.si, s.hm.block_size, s.d_aq8, s.d_ad8, n))
-        return false;
+    {
+        ProfScope prof_q(s, PROF_GQUANT);
+        if (!hadamard_fold_q8_batch_cuda(s.d_s8, L.inner, L.si, s.hm.block_size, s.d_aq8,
+                                         s.d_ad8, n))
+            return false;
+    }
     if (!gemm_chunk(s, L.wo_ssm, L.inner, s.hidden, s.d_dn8, n))
         return false;
     if (!add_batch_cuda(in, s.d_dn8, out, s.hidden, n)) return false;
@@ -2502,9 +2552,12 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
     uint8_t* kvq = kvq_of(L, b);
     if (!copy_dev(s.d_post8, in, static_cast<size_t>(n) * s.hidden)) return false;
     if (!rms_inv_batch_cuda(s.d_post8, s.hidden, s.eps, s.d_inv8, n, s.hidden)) return false;
-    if (!hadamard_fold_q8_scaled_batch_cuda(s.d_post8, s.hidden, L.sh, L.an, s.d_inv8,
-                                            s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
-        return false;
+    {
+        ProfScope prof_q(s, PROF_GQUANT);
+        if (!hadamard_fold_q8_scaled_batch_cuda(s.d_post8, s.hidden, L.sh, L.an, s.d_inv8,
+                                                s.hm.block_size, s.d_aq8, s.d_ad8, n)) {
+            return false;
+        }
     }
     if (!gemm_chunk(s, L.wq, s.hidden, L.q_out, s.d_p8, n)) return false;
     if (!gemm_chunk(s, L.wk, s.hidden, L.kv_out, s.d_r8, n)) return false;
@@ -2558,9 +2611,12 @@ bool chunk_attn(Session& s, Layer& L, const float* in, float* out, uint32_t n, u
             return false;
         }
     }
-    if (!hadamard_fold_q8_batch_cuda(s.d_obuf8, heads, L.so, s.hm.block_size, s.d_aq8, s.d_ad8,
-                                     n)) {
-        return false;
+    {
+        ProfScope prof_q(s, PROF_GQUANT);
+        if (!hadamard_fold_q8_batch_cuda(s.d_obuf8, heads, L.so, s.hm.block_size, s.d_aq8,
+                                         s.d_ad8, n)) {
+            return false;
+        }
     }
     if (!gemm_chunk(s, L.wo_attn, heads, s.hidden, s.d_dn8, n))
         return false;

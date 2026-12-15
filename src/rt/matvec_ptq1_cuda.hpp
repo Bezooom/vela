@@ -56,6 +56,12 @@ bool matvec_ptq1_gemm64_wmma_cuda(const uint8_t* d_blocks, uint32_t cols, uint32
 bool matvec_ptq1_gemm64_wmma_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
                                          const int8_t* d_aq, const float* d_ad, float* d_out,
                                          float* d_partial, uint32_t splits);
+// Раздельные запуск и редукция split-K gemm8 (для суб-профиля PROF_GEMM).
+bool matvec_ptq1_gemm8_splitk_part_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                        const int8_t* d_aq, const float* d_ad, float* d_partial,
+                                        uint32_t splits);
+bool matvec_ptq1_gemm8_reduce_cuda(const float* d_partial, float* d_out, uint32_t rows,
+                                   uint32_t splits);
 // Q8_0-квантование активации на GPU: d_q – cols байт, d_scale – cols/32 float.
 bool quantize_q8_cuda(const float* d_x, int8_t* d_q, float* d_scale, uint32_t cols);
 
