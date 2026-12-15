@@ -160,7 +160,12 @@ struct KvVmm {
 
 struct Session {
     int prof_cat = 0;
-    std::vector<cudaEvent_t> prof_ev;
+    bool prof_pool_ready = false;
+    bool prof_failed = false;
+    uint32_t prof_n = 0;
+    double prof_acc[4] = {0, 0, 0, 0};
+    double prof_total = 0.0;
+    std::vector<cudaEvent_t> prof_pool;
     std::vector<int> prof_ev_cat;
     uint32_t active_mask = ~0u;
     ~Session() {
@@ -2209,40 +2214,117 @@ uint32_t gemm_split_count(uint32_t cols, uint32_t rows) {
 }
 
 enum { PROF_MISC = 0, PROF_GEMM = 1, PROF_SSM = 2, PROF_ATTN = 3 };
+
 static bool prof_on() {
-    static const bool on = []() { const char* v = std::getenv("VELA_PREFILL_PROF"); return v && *v && *v != '0'; }();
+    static const bool on = []() {
+        const char* v = std::getenv("VELA_PREFILL_PROF");
+        return v && *v && *v != '0';
+    }();
     return on;
 }
+
+static constexpr uint32_t kProfPool = 2048;
+
+static bool prof_ensure(Session& s) {
+    if (s.prof_pool_ready) return !s.prof_failed;
+    s.prof_pool_ready = true;
+    s.prof_pool.assign(kProfPool, nullptr);
+    s.prof_ev_cat.assign(kProfPool, PROF_MISC);
+    for (uint32_t i = 0; i < kProfPool; ++i) {
+        if (cudaEventCreate(&s.prof_pool[i]) != cudaSuccess) {
+            s.prof_failed = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Пул событий на чанк: повторно используется между чанками, живёт <= kProfPool.
 struct ProfScope {
-    Session* s = nullptr; int prev = 0; bool on = false;
+    Session* s = nullptr;
+    int prev = 0;
+    bool on = false;
     ProfScope(Session& s_, int cat) {
-        if (!prof_on()) return;
-        s = &s_; on = true; prev = s->prof_cat;
-        cudaEvent_t e = nullptr; cudaEventCreate(&e); cudaEventRecord(e, s->stream);
-        s->prof_ev.push_back(e); s->prof_ev_cat.push_back(cat); s->prof_cat = cat;
+        if (!prof_on() || s_.prof_failed) return;
+        s = &s_;
+        prev = s->prof_cat;
+        if (!prof_ensure(*s) || s->prof_n >= kProfPool) {
+            s->prof_failed = true;
+            return;
+        }
+        const uint32_t i = s->prof_n++;
+        if (cudaEventRecord(s->prof_pool[i], s->stream) != cudaSuccess) {
+            s->prof_failed = true;
+            return;
+        }
+        s->prof_ev_cat[i] = cat;
+        s->prof_cat = cat;
+        on = true;
     }
     ~ProfScope() {
         if (!on) return;
         s->prof_cat = prev;
-        cudaEvent_t e = nullptr; cudaEventCreate(&e); cudaEventRecord(e, s->stream);
-        s->prof_ev.push_back(e); s->prof_ev_cat.push_back(prev);
+        if (s->prof_n >= kProfPool) {
+            s->prof_failed = true;
+            return;
+        }
+        const uint32_t i = s->prof_n++;
+        if (cudaEventRecord(s->prof_pool[i], s->stream) != cudaSuccess) {
+            s->prof_failed = true;
+            return;
+        }
+        s->prof_ev_cat[i] = prev;
     }
 };
-static void prof_report(Session& s) {
-    if (!prof_on() || s.prof_ev.empty()) return;
-    cudaEvent_t last = nullptr; cudaEventCreate(&last); cudaEventRecord(last, s.stream);
-    cudaStreamSynchronize(s.stream);
-    double acc[4] = {0, 0, 0, 0};
-    for (size_t i = 0; i + 1 < s.prof_ev.size(); ++i) {
-        float ms = 0.0f; cudaEventElapsedTime(&ms, s.prof_ev[i], s.prof_ev[i + 1]);
-        acc[s.prof_ev_cat[i]] += ms;
+
+static void prof_chunk_end(Session& s) {
+    if (!prof_on() || s.prof_failed || s.prof_n < 2) {
+        s.prof_n = 0;
+        return;
     }
-    float total = 0.0f; cudaEventElapsedTime(&total, s.prof_ev.front(), last);
-    std::fprintf(stderr, "prefill_prof gemm_ms=%.1f ssm_ms=%.1f attn_ms=%.1f head_misc_ms=%.1f total_ms=%.1f sum_ms=%.1f\n",
-                 acc[PROF_GEMM], acc[PROF_SSM], acc[PROF_ATTN], acc[PROF_MISC], total, acc[0]+acc[1]+acc[2]+acc[3]);
-    for (cudaEvent_t e : s.prof_ev) cudaEventDestroy(e);
-    cudaEventDestroy(last); s.prof_ev.clear(); s.prof_ev_cat.clear(); s.prof_cat = PROF_MISC;
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
+        s.prof_failed = true;
+        s.prof_n = 0;
+        return;
+    }
+    for (uint32_t i = 0; i + 1 < s.prof_n; ++i) {
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, s.prof_pool[i], s.prof_pool[i + 1]) != cudaSuccess) {
+            s.prof_failed = true;
+            break;
+        }
+        s.prof_acc[s.prof_ev_cat[i]] += ms;
+    }
+    float tot = 0.0f;
+    if (!s.prof_failed &&
+        cudaEventElapsedTime(&tot, s.prof_pool[0], s.prof_pool[s.prof_n - 1]) == cudaSuccess)
+        s.prof_total += tot;
+    s.prof_n = 0;
 }
+
+static void prof_report(Session& s) {
+    if (!prof_on()) return;
+    if (s.prof_failed) {
+        std::fprintf(stderr, "prefill_prof failed\n");
+    } else {
+        std::fprintf(stderr,
+                     "prefill_prof gemm_ms=%.1f ssm_ms=%.1f attn_ms=%.1f head_misc_ms=%.1f "
+                     "total_ms=%.1f sum_ms=%.1f\n",
+                     s.prof_acc[PROF_GEMM], s.prof_acc[PROF_SSM], s.prof_acc[PROF_ATTN],
+                     s.prof_acc[PROF_MISC], s.prof_total,
+                     s.prof_acc[0] + s.prof_acc[1] + s.prof_acc[2] + s.prof_acc[3]);
+    }
+    for (cudaEvent_t e : s.prof_pool)
+        if (e) cudaEventDestroy(e);
+    s.prof_pool.clear();
+    s.prof_ev_cat.clear();
+    s.prof_pool_ready = false;
+    s.prof_failed = false;
+    s.prof_n = 0;
+    s.prof_total = 0.0;
+    for (double& v : s.prof_acc) v = 0.0;
+}
+
 bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
                 uint32_t n) {
     ProfScope prof_scope(s, PROF_GEMM);
@@ -2437,10 +2519,13 @@ bool chunk_stack(Session& s, uint32_t n, uint32_t pos0, uint32_t b, float** hidd
 static bool prefill_chunk_body(Session&, const std::vector<int>&, uint32_t, uint32_t*, bool, uint32_t);
 bool prefill_chunk(Session& s, const std::vector<int>& toks, uint32_t pos0, uint32_t* pos_after,
                    bool want_logits, uint32_t b) {
+    bool ok = false;
     {
         ProfScope root(s, PROF_MISC);
-        if (!prefill_chunk_body(s, toks, pos0, pos_after, want_logits, b)) return false;
+        ok = prefill_chunk_body(s, toks, pos0, pos_after, want_logits, b);
     }
+    prof_chunk_end(s);
+    if (!ok) return false;
     if (want_logits) prof_report(s);
     return true;
 }
