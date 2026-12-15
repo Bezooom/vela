@@ -2231,6 +2231,14 @@ static double chunk_buf_bytes(const Session& s) { return chunk_buf_bytes_at(s, k
 
 enum { PROF_MISC = 0, PROF_GEMM = 1, PROF_SSM = 2, PROF_ATTN = 3 };
 
+static bool wmma32_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("VELA_WMMA32");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
 static bool gemm16_enabled() {
     static const bool on = []() {
         const char* v = std::getenv("VELA_GEMM16");
@@ -2356,6 +2364,14 @@ static void prof_report(Session& s) {
 bool gemm_chunk(Session& s, const uint8_t* w, uint32_t cols, uint32_t rows, float* out,
                 uint32_t n) {
     ProfScope prof_scope(s, PROF_GEMM);
+    if (wmma32_enabled() && n == 32 && rows % 64 == 0 && cols % 512 == 0) {
+        const uint32_t splits = gemm_split_count(cols, rows);
+        const bool ok = splits > 1
+                            ? matvec_ptq1_gemm32_wmma_splitk_cuda(w, cols, rows, s.d_aq8,
+                                                                  s.d_ad8, out, s.d_gpk, splits)
+                            : matvec_ptq1_gemm32_wmma_cuda(w, cols, rows, s.d_aq8, s.d_ad8, out);
+        if (ok) return true;
+    }
     // Блоки по 16 строк: бит-в-бит тот же путь, что при kChunk=16 (split-K только
     // на полном 16-строчном блоке). При n<=8 - один вызов на 8 строк.
     if (n <= 8) {

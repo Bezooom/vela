@@ -6,6 +6,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 namespace vela::rt {
 namespace {
@@ -806,6 +807,170 @@ bool matvec_ptq1_gemm16_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint
         d_blocks, cols, chunk, rows, d_aq, d_ad, d_partial);
     const uint32_t total = 16u * rows;
     gemm8_reduce_kernel<<<(total + 255) / 256, 256, 0, rt_stream()>>>(d_partial, d_out, rows, 16,
+                                                                      splits);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// 64 rows x 32 tokens через WMMA s8 x s8 -> s32 (16x16x16). 256 потоков = 8 варпов,
+// один выходной 16x16 тайл на варп (4 row-tile x 2 token-tile). K-блок 128:
+// sW[64][128] и sA[32][128] декодируются/грузятся кооперативно, веса читаются один
+// раз на 32 токена; масштабы применяются в порядке gemm8: S_g по 32-группам ->
+// v=(((S0*ad0+S1*ad1)+S2*ad2)+S3*ad3)*d, 4 float-аккумулятора по b%4 и дерево
+// ((A0+A1)+A2)+A3.
+__global__ void matvec_ptq1_gemm32_wmma_kernel(
+    const uint8_t* __restrict__ blocks, uint32_t cols, uint32_t col_chunk,
+    uint32_t rows, const int8_t* __restrict__ aq, const float* __restrict__ ad,
+    float* __restrict__ out) {
+    using namespace nvcuda::wmma;
+    constexpr uint32_t STR = 144;  // 128 + 16: ldm кратен 16 байт, без банк-конфликтов
+    const uint32_t tid = threadIdx.x;
+    const uint32_t nblk_all = cols / kPtq1Group;
+    const uint32_t nblk = col_chunk / kPtq1Group;
+    const uint32_t ng = cols / 32u;
+    const uint32_t sp = blockIdx.y;
+    const uint32_t col_lo = sp * col_chunk;
+    const uint32_t row_base = blockIdx.x * 64u;
+
+    __shared__ __align__(16) int8_t sW[64][STR];
+    __shared__ __align__(16) int8_t sA[32][STR];
+    __shared__ uint32_t sRaw[64][7];
+    __shared__ float sD[64];
+    __shared__ float sAd[32][4];
+    __shared__ int32_t sC[8][256];
+
+    float acc4[4][8] = {};
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t rt = warp >> 1;   // row tile 0..3
+    const uint32_t tt = warp & 1u;   // token tile 0..1
+
+    for (uint32_t b = 0; b < nblk; ++b) {
+        const uint32_t gblk = col_lo / kPtq1Group + b;
+        for (uint32_t idx = tid; idx < 448u; idx += 256u) {
+            const uint32_t row = idx / 7u;
+            const uint32_t w = idx % 7u;
+            const uint8_t* src = blocks +
+                static_cast<uint64_t>(row_base + row) * nblk_all * kPtq1BlockBytes +
+                static_cast<uint64_t>(gblk) * kPtq1BlockBytes;
+            sRaw[row][w] = __ldg(reinterpret_cast<const uint32_t*>(src) + w);
+        }
+        for (uint32_t idx = tid; idx < 1024u; idx += 256u) {
+            const uint32_t t = idx >> 5;
+            const uint32_t j = idx & 31u;
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(aq) +
+                static_cast<uint64_t>(t) * cols + col_lo + static_cast<uint64_t>(b) * kPtq1Group +
+                static_cast<uint64_t>(j) * 4u;
+            *reinterpret_cast<uint32_t*>(&sA[t][j * 4u]) = __ldg(reinterpret_cast<const uint32_t*>(src));
+        }
+        if (tid < 128u) {
+            const uint32_t t = tid >> 2;
+            const uint32_t g = tid & 3u;
+            const uint32_t kg = col_lo / 32u + b * 4u + g;
+            sAd[t][g] = ad[static_cast<uint64_t>(t) * ng + kg];
+        }
+        __syncthreads();
+        if (tid < 64u) {
+            const uint32_t w6 = sRaw[tid][6];
+            const uint16_t hb = static_cast<uint16_t>(w6 >> 16);
+            sD[tid] = __half2float(*reinterpret_cast<const __half*>(&hb));
+        }
+        for (uint32_t idx = tid; idx < 2048u; idx += 256u) {
+            const uint32_t row = idx >> 5;
+            const uint32_t chunk = idx & 31u;
+            const uint32_t o = chunk * 4u;
+            const uint32_t* rw = sRaw[row];
+            uint32_t x;
+            if (o < 80u) {
+                const uint32_t n = o >> 4;
+                const uint32_t i = (o & 15u) >> 2;
+                x = trit_word(rw[i], n);
+            } else if (o < 120u) {
+                const uint32_t q = o - 80u;
+                const uint32_t n = q >> 3;
+                const uint32_t i = (q & 7u) >> 2;
+                x = trit_word(rw[4 + i], n);
+            } else {
+                const uint32_t w6 = rw[6];
+                const uint32_t qh0 = w6 & 0xFF, qh1 = (w6 >> 8) & 0xFF;
+                if (o == 120u)
+                    x = pack4(trit(qh0, 0), trit(qh1, 0), trit(qh0, 1), trit(qh1, 1));
+                else
+                    x = pack4(trit(qh0, 2), trit(qh1, 2), trit(qh0, 3), trit(qh1, 3));
+            }
+            *reinterpret_cast<uint32_t*>(&sW[row][o]) = x;
+        }
+        __syncthreads();
+
+        float v[8];
+#pragma unroll
+        for (uint32_t g = 0; g < 4u; ++g) {
+            fragment<matrix_a, 16, 16, 16, signed char, row_major> fa;
+            fragment<matrix_b, 16, 16, 16, signed char, col_major> fb;
+            fragment<accumulator, 16, 16, 16, int> fc;
+            fill_fragment(fc, 0);
+#pragma unroll
+            for (uint32_t ks = 0; ks < 2u; ++ks) {
+                const uint32_t k0 = g * 32u + ks * 16u;
+                load_matrix_sync(fa, sW[rt * 16u] + k0, STR);
+                load_matrix_sync(fb, sA[tt * 16u] + k0, STR);
+                mma_sync(fc, fa, fb, fc);
+            }
+            store_matrix_sync(sC[warp], fc, 16, mem_row_major);
+            __syncwarp();
+#pragma unroll
+            for (uint32_t i = 0; i < 8u; ++i) {
+                const uint32_t e = lane + 32u * i;
+                const uint32_t tokl = e & 15u;
+                const float term = static_cast<float>(sC[warp][e]) * sAd[tt * 16u + tokl][g];
+                if (g == 0) v[i] = term; else v[i] += term;
+            }
+            __syncwarp();
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t e = lane + 32u * i;
+            const uint32_t rowl = e >> 4;
+            const float d = sD[rt * 16u + rowl];
+            acc4[b & 3u][i] += v[i] * d;
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const uint32_t e = lane + 32u * i;
+        const uint32_t rowl = e >> 4;
+        const uint32_t tokl = e & 15u;
+        const uint32_t rowg = row_base + rt * 16u + rowl;
+        const float sum = ((acc4[0][i] + acc4[1][i]) + acc4[2][i]) + acc4[3][i];
+        out[static_cast<uint64_t>(sp * 32u + tt * 16u + tokl) * rows + rowg] = sum;
+    }
+}
+
+bool matvec_ptq1_gemm32_wmma_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                  const int8_t* d_aq, const float* d_ad, float* d_out) {
+    if (!d_blocks || !d_aq || !d_ad || !d_out || rows == 0 || cols == 0 ||
+        cols % 512 != 0 || rows % 64 != 0) {
+        return false;
+    }
+    matvec_ptq1_gemm32_wmma_kernel<<<rows / 64, 256, 0, rt_stream()>>>(
+        d_blocks, cols, cols, rows, d_aq, d_ad, d_out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool matvec_ptq1_gemm32_wmma_splitk_cuda(const uint8_t* d_blocks, uint32_t cols, uint32_t rows,
+                                         const int8_t* d_aq, const float* d_ad, float* d_out,
+                                         float* d_partial, uint32_t splits) {
+    if (!d_blocks || !d_aq || !d_ad || !d_out || !d_partial || rows == 0 || cols == 0 ||
+        cols % 512 != 0 || rows % 64 != 0 || splits < 2 || splits > 16 ||
+        (cols / 512) % splits != 0) {
+        return false;
+    }
+    const uint32_t chunk = cols / splits;
+    matvec_ptq1_gemm32_wmma_kernel<<<dim3(rows / 64, splits), 256, 0, rt_stream()>>>(
+        d_blocks, cols, chunk, rows, d_aq, d_ad, d_partial);
+    const uint32_t total = 32u * rows;
+    gemm8_reduce_kernel<<<(total + 255) / 256, 256, 0, rt_stream()>>>(d_partial, d_out, rows, 32,
                                                                       splits);
     return cudaGetLastError() == cudaSuccess;
 }
