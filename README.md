@@ -13,7 +13,7 @@
 ![C++20](https://img.shields.io/badge/c%2B%2B-20-00599C)
 ![CUDA sm_86](https://img.shields.io/badge/CUDA-sm__86-76B900)
 ![Ubuntu 26.04](https://img.shields.io/badge/Ubuntu-26.04-E95420)
-![tests 27/27](https://img.shields.io/badge/tests-27%2F27%20host%2C%2049%2F49%20CUDA-2EA44F)
+![tests 27/27](https://img.shields.io/badge/tests-27%2F27%20host%2C%2049%20CUDA-2EA44F)
 ![public repository](https://img.shields.io/badge/repository-public-2EA44F)
 
 <br/>
@@ -47,6 +47,18 @@
 | B=8, 12k | 84,7 tok/s (f16), 90,7–91,8 tok/s (k8v4) |
 | B=8, TTFT 12k | 335 с (k8v4, tile-префилл) |
 | KV на агента, 12k | 786 МБ (f16), 301 МБ (k8v4) |
+
+Последние замеры 2026-12-15 (Bonsai, одна 3090, f16, промпт 4096 токенов, если не указано иное) - в
+[docs/stand.md](docs/stand.md):
+
+- **Очередь и chunked prefill** (16 агентов, промпт 200 токенов, ctx 512, `max_batch=8`): статика 61,7 tok/s
+  (makespan 26,24 с, p99 шага 36,2 мс); continuous admission 84,2 tok/s (19,25 с, p99 613,8 мс); chunked
+  prefill 77,7 tok/s (20,86 с, p99 98,5 мс, max 102,6 мс). Parity 16/16 bit-exact.
+- **Холодный prefill 4k** (`--chunk 32`, дефолтный gemm8): TTFT 12,11 с (wall 13,66 с); в профиле gemm
+  10,04 с, ssm 1,12 с, attention 1,68 с, head_misc 0,20 с.
+- **WMMA32** (`VELA_WMMA32=1`, `--chunk 32`): gemm 6,64 с против 10,04 с (-34%), TTFT 9,56 с против
+  12,11 с; parity токенов 64/200/4096 совпал. Флаг пока экспериментальный: по умолчанию остаётся gemm8.
+  WMMA64 (`VELA_WMMA64=1`) ускорения не дал; `kChunk` возвращён к 32.
 
 ## Как устроено
 
@@ -87,7 +99,7 @@ GPU1 и по шине не ездит.
 
 | Проверка | Результат |
 | --- | --- |
-| Тесты | 27/27 на хосте, 46/46 в CUDA-сборке (4 двухкарточных пропуска при одной видимой карте), 22/22 под TSan, ASan/UBSan чисто |
+| Тесты | 27/27 на хосте; CUDA-сборка: 49 тестов, без провалов (4 двухкарточных теста пропускаются при одной видимой карте); 22/22 под TSan; ASan/UBSan чисто |
 | Слой 0 Bonsai | все узлы в бюджете; `l_out-0` 0,04 при L1 1068 |
 | Attention-слои 3 и 7 | суммы в бюджете на 1, 2 и 6 токенах, значения по полосе `1% + max(0.02, 2·|cpu−gpu|)` |
 | Логиты и top-1 | суммы 0,009–0,18% от L1, значения ≤ 0,026; argmax `xml` совпал с движком |
@@ -141,6 +153,7 @@ tools/logits_parity.sh MODEL "Hello world"
 
 <div align="center">
 
-<sub>Репозиторий приватный. Веса моделей и бинарники эталона в него не входят: пути и sha256 в <a href="docs/stand.md">docs/stand.md</a>.</sub>
+<sub>Репозиторий публичный. Веса моделей и бинарники эталона в него не входят: пути и sha256 в <a href="docs/stand.md">docs/stand.md</a>.</sub>
+
 
 </div>
